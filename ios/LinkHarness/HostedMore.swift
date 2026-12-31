@@ -736,3 +736,57 @@ func saveWithoutEnd(_ folder: String) -> Never {
         }
     }
 }
+
+/// The sample that calls an API, against a stand-in for it, drawn by the firmware's code.
+@MainActor func hostedAsteroids() async {
+    guard let folder = ProcessInfo.processInfo.environment["LENS_HOSTED_APPS"] else { return }
+    await test("hosted apps on the glasses: the sample that calls an API shows a list, a refused key, a full quota and an empty answer") {
+        let package = try HostedPackage(Data(contentsOf: URL(filePath: folder).appending(path: "asteroids.rpk"))), key = "STAND-IN-KEY", feed = "/neo/rest/v1/feed", journal = Lines()
+        let runner = Stage.shared.play(journal: journal)
+        let clock = Task { while !Task.isCancelled { await responder.command("T 50"); try? await Task.sleep(for: .milliseconds(50)) } }
+        defer { clock.cancel(); FakeInternet.answers = [:] }
+        func offer(_ typed: [String: String], on: Bool) async throws {
+            let (values, wrong) = HostedField.accept(typed, package.fields)
+            try expect(wrong.isEmpty, "\(wrong)")
+            await runner.offer([.init(offer: .init(id: 1, icon: 0, name: package.name), package: package, grants: .init(hosts: on ? ["api.nasa.gov"] : [], settings: HostedSettings(package.fields, kept: values)))])
+        }
+        func words(_ screen: [String]) -> String { screen.joined(separator: " ") }
+        func pass(_ name: String, _ hours: Double, _ moons: String) -> String {
+            #"{"name":"\#(name)","close_approach_data":[{"epoch_date_close_approach":\#(Int((Date().timeIntervalSince1970 + hours * 3600) * 1000)),"miss_distance":{"lunar":"\#(moons)"}}]}"#
+        }
+        (FakeInternet.redirects, FakeInternet.answers) = ([:], [feed: (403, #"{"error":{"code":"API_KEY_INVALID"}}"#)])
+        for lines in [FakeInternet.asked, FakeInternet.addresses, FakeInternet.apiKeys] { lines.clear() }
+        try await offer([:], on: false)
+        await wearer("apps", "press")
+        try await shows("what to fill in") { words($0).contains("Fill in on your phone") && words($0).contains("NASA API key") }
+        try await offer(["key": key, "near": "20"], on: false)
+        try await shows("what to switch on") { words($0).contains("Switch on api.nasa.gov") }
+        try expect(FakeInternet.asked.all.isEmpty, "\(FakeInternet.asked.all)")
+        try await offer(["key": key, "near": "20"], on: true)
+        try await shows("closed, as it may do more now") { $0[0].hasPrefix("Dashboard") }
+        await wearer("apps", "press")
+        try await shows("a refused key") { words($0).contains("does not accept the key") }
+        FakeInternet.answers[feed] = (429, "{}")
+        await wearer("press")
+        try await shows("a full quota") { words($0).contains("Too many requests") }
+        FakeInternet.answers[feed] = (200, #"{"element_count":0,"near_earth_objects":{}}"#)
+        await wearer("press")
+        try await shows("nothing") { words($0).contains("Nothing passes closer than 20") }
+        FakeInternet.answers[feed] = (200, "<html>")
+        await wearer("press")
+        try await shows("no JSON") { !words($0).contains("Nothing passes") && !words($0).contains("Reading") }
+        // One that has passed and one that is too far are left out; the rest come in the order of time.
+        FakeInternet.answers[feed] = (200, "{\"near_earth_objects\":{\"b\":[\(pass("5693 (1993 EA)", 30, "19.96"))],\"a\":[\(pass("(2026 AB)", 2, "3.21")),\(pass("(2026 GONE)", -2, "1")),\(pass("(2026 FAR)", 3, "20.1"))]}}")
+        await wearer("press")
+        let screen = try await shows("two") { $0.contains("1 of 2") }
+        try expect(screen.contains("2026 AB") && screen.contains("3.2 x Moon") && screen.contains("5693 (1993 EA)") && screen.contains("20.0 x Moon") && !words(screen).contains("GONE") && !words(screen).contains("FAR"), "\(screen)")
+        await responder.command("T 700")
+        await responder.command("V asteroids")
+        await wearer("down")
+        try await shows("the second") { $0.contains("2 of 2") }
+        try expect(FakeInternet.addresses.all.count == 5 && FakeInternet.addresses.all.allSatisfy { $0.wholeMatch(of: /https:\/\/api\.nasa\.gov\/neo\/rest\/v1\/feed\?start_date=\d{4}-\d\d-\d\d&end_date=\d{4}-\d\d-\d\d/) != nil }, "\(FakeInternet.addresses.all)")
+        try expect(Set(FakeInternet.apiKeys.all) == [key] && !journal.all.joined().contains(key), "the key goes in the header only, and to no log")
+        await wearer("long")
+        await runner.offer([])
+    }
+}

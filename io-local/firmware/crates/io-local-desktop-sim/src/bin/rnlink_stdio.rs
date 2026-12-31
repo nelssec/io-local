@@ -1229,6 +1229,8 @@ fn main() {
     let _ = shell.drain_outbound();
     // How long the glasses have been running: it moves only when `T` says time passes.
     let mut uptime_ms = 0u32;
+    let mut stream = io_local_protocol::hosted_motion::MotionStream::default();
+    let mut samples = [0u8; io_local_protocol::hosted_motion::SAMPLES_BYTES];
     let mut backend = None;
     let mut mirror = SimMirror { mirror: Box::default(), frame: Box::new([0; io_local_protocol::mirror::FRAME_MAX]), picture: Vec::new(), trouble: "fine".into(), connected: true };
     let mut clock = SimClock::default();
@@ -1379,6 +1381,10 @@ fn main() {
                     "double" => &[ShellInput::CrownFirstPress, ShellInput::CrownDoubleClick],
                     "shake" => &[ShellInput::ShakeSleep],
                     "wake" => &[ShellInput::WakeGesture],
+                    "nod" => &[ShellInput::NodConfirm],
+                    // Looked for only while the app in front asked, as in the firmware.
+                    "glance" if apps.hosted.motion_events() & io_local_protocol::hosted::GLANCES_UP != 0 => &[ShellInput::GlanceUp],
+                    "glance" => &[],
                     // Held well past the charge ring's time (below).
                     "long" => &[ShellInput::CrownLongPressStart],
                     "up" => &[Turn(-1)],
@@ -1528,6 +1534,16 @@ fn main() {
                     }
                     clock.tell(uptime_ms, &mut shell);
                     shell.tick(step as f32 / 1000.0, &mut apps);
+                    // The motion sensor's task: a reading every 5 ms, a head that lies still.
+                    let [session, _, rate, _] = if shell.should_power_display() && shell.hosted_in_front() { apps.hosted.motion() } else { [0; 4] };
+                    for at in (0..step).step_by(5) {
+                        if stream.push([session, rate], &[0.0, 0.0, 1.0, 0.5, 0.0, -20.0], uptime_ms.wrapping_add(at)) {
+                            let mut frame = [0u8; MAX_LINK_REPLY_BYTES];
+                            let len = stream.message([session, rate], &mut samples);
+                            let n = rnlink::encode_data_frame(link.next_sequence(), Business::NativeAppData, false, &samples[..len], &mut frame).unwrap();
+                            writeln!(out, "N {}", hex(&frame[..n])).unwrap();
+                        }
+                    }
                     for answer in prompter_round(&mut scripts, &mut dashboards, provider.store.as_mut(), &mut apps) {
                         send_dashboards(&answer.encode(), &mut link, &mut out);
                     }

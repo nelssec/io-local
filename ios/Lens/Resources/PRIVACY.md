@@ -73,6 +73,8 @@ The glasses can hear people around you. You decide when Lens listens. You must t
 
 You can add small apps of your own for the glasses. An app gets your calendar entries, or reaches an address on the internet, a device on your home network or a device of yours over Tailscale, only if you allow it for that app in Lens. What it sends there is up to whoever wrote it.
 
+An app can also ask for your position, for the way you face, and for words said near you. Each has its own switch for each app, and each switch is off at first. The app gets these only while it is open on the glasses. For words, you must press in the app first. Then the app gets what anybody near you says, as text, for at most 30 seconds. The sound is made into text in the same way as a question. The app never gets the sound. Lens does not save the text and does not write any of this to its log. The app can save what it gets on your iPhone, and it can send it to the addresses you allowed. An app can ask to be told how you move your head: when you nod or look up, and the raw movement. That is a switch of its own too, and it is off at first. The app gets it only while it is open on the glasses.
+
 An app can ask you to fill in a form in Lens, and it can save data of its own. Both stay on your iPhone. Passwords and access tokens from the form are in the iPhone's keychain, are in no backup, and are not written to the log of Lens. The app gets what you fill in and can send it to the addresses you allowed. If you remove the app, all this is deleted.
 
 ## TestFlight

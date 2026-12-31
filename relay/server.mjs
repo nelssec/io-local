@@ -12,7 +12,7 @@ import { languageModel } from "./llm.mjs";
 import { readAiSettings } from "./llm-config.mjs";
 import { loudest } from "./loudness.mjs";
 import { SHARED, prompt, rules } from "./shared.mjs";
-import { DEFAULT_PHRASE, checkPhrase, firstPhrase, onlyCalled, wake } from "./wake.mjs";
+import { DEFAULT_PHRASE, checkPhrase, firstPhrase, onlyCalled, opening, wake } from "./wake.mjs";
 import { CARD_MAX, cardKind, cardMaterial, fitCard, isNone, lookupIn } from "./cards.mjs";
 import { Voices, listener, attribute, chunks, turnsIn, MIN_SPEECH } from "./voices.mjs";
 import { alarmSaid, timerSaid } from "./timers.mjs";
@@ -1409,7 +1409,11 @@ async function proactive(packed, { line: to = {}, meeting = "", wait = false, kn
   const asked = known ? { ignored: false } : {};
   // How much came and how loud, never what was said.
   const seconds = Math.max(0, (audio.length - 44) / 32000).toFixed(1);
-  console.log(`proactive heard ${seconds}s peak=${loudest(audio).toFixed(0)}dB ${heard.length} chars in ${Date.now() - began}ms`);
+  // `waited` is from the end of speech until the phone took the sentence for finished; `wake box` how long the last box
+  // for the wake phrase took from the first sound of it to the glasses. Both are the phone's own numbers.
+  const waited = msOf(about?.get("waited")), box = msOf(about?.get("box"));
+  console.log(`proactive heard ${seconds}s peak=${loudest(audio).toFixed(0)}dB ${heard.length} chars in ${Date.now() - began}ms` +
+    (waited === null ? "" : ` waited=${waited}ms`) + (box === null ? "" : ` wake box(the last)=${box}ms`));
   if (sound && music) heard ? (sound.under = 1) : broadcast.wordless(ID.test(meeting) ? meeting : "", { at, sound });
   if (!heard) return { heard: "", card: "", kind: "", speaker: "", ...asked };
   // Not kept, not shown a card, and not part of what later cards are judged against. It is gone on purpose.
@@ -3379,6 +3383,22 @@ const routes = [
     return { heard, english: isNone(english) ? "" : english };
   })],
   ["GET", /^\/api\/translate\/rest\/([0-9a-f]{12})$/, async (_request, [id]) => translateFirst.rest(id)],
+
+  // The first second or two of a sentence the wearer is still saying: { called, more }, see `opening` in wake.mjs. Nothing of it
+  // is kept, and nothing else comes of it: the whole sentence follows by /api/proactive. ?quiet=1 says the speaker has paused.
+  ["POST", /^\/api\/wake$/, async (request, _match, url) => {
+    const began = Date.now();
+    const audio = await asWav(await read(request, 512 * 1024));
+    if (!audio.length) throw httpError(400, "No audio.");
+    const seconds = Math.max(0, (audio.length - 44) / 32000);
+    if (seconds > 6) throw httpError(400, "That is more than the start of a sentence.");
+    const rested = url.searchParams.get("quiet") === "1";
+    const { text, took } = await transcribeWho(audio, { quietBelow: -62, ahead: 0.75, once: true, phrase: phraseToHear() });
+    const found = opening(text, wakePhrase(), rested);
+    // How long it took and what came of it, never what was said.
+    console.log(`wake look ${seconds.toFixed(1)}s${rested ? " paused" : ""} called=${found.called ? "yes" : found.more ? "perhaps" : "no"} whisper=${took ?? 0}ms in ${Date.now() - began}ms`);
+    return found;
+  }],
 
   // One sentence the phone heard, while cards are on. Answers at once with what was heard. ?meeting= is the all-day
   // listening session the phone is in, which then keeps the sentence. The card, if there is to be one, is made for the

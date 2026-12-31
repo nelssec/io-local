@@ -39,7 +39,7 @@ use heapless::{String, Vec};
 use io_local_anim::DefaultAnimBank;
 use io_local_app_sdk::edge::{Edge, EdgeGuard};
 use io_local_app_sdk::{
-    AppCapabilities, AppId, AppInput, DashboardAction, DashboardActionKind, DashboardView, IoLocalApp, ShellCmd,
+    AppCapabilities, AppId, AppInput, DashboardAction, DashboardActionKind, DashboardView, HoldUse, IoLocalApp, ShellCmd,
     ShellCmdQueue, SystemSnapshot,
 };
 use io_local_layout::link::Keep;
@@ -1952,8 +1952,21 @@ impl IoLocalApp for DashboardApp {
     }
 
     fn held(&mut self) -> bool {
-        let free = self.view == View::Ask && (self.stage() == Stage::Idle || self.following());
-        self.leave_route() || (free && self.talk.held(self.now_ms)) || self.clear_notices()
+        match self.hold_use() {
+            HoldUse::NewTopic => self.talk.held(self.now_ms),
+            HoldUse::ClearAll => self.clear_notices(),
+            _ => self.leave_route(),
+        }
+    }
+
+    fn hold_use(&self) -> HoldUse {
+        match self.view {
+            View::Ask if self.talk.going() && (self.stage() == Stage::Idle || self.following()) => HoldUse::NewTopic,
+            View::Notices if !board().notices().is_empty() => HoldUse::ClearAll,
+            // The driving screen lies over the dashboard's first one.
+            View::Glance if !self.drives() || self.on_made() => HoldUse::Sleep,
+            _ => HoldUse::FirstScreen,
+        }
     }
 
     /// What only opens, closes or moves something here can be taken back; so can ticking off a

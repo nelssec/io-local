@@ -136,6 +136,8 @@ pub enum AppInput {
     TempleTap,
     /// Contextual nod confirmation (only delivered when `allow_nod_confirm` is true).
     NodConfirm,
+    /// The head came up briskly: only while an app that asked for it is in front.
+    GlanceUp,
     /// Click on a hit-tested interactive widget when `imu_pointer` is enabled.
     PointerClick(WidgetId),
     /// Currently hovered hit-tested widget (or `None`) when `imu_pointer` is enabled.
@@ -703,6 +705,12 @@ pub trait IoLocalApp {
         false
     }
 
+    /// What a long press would do now while this app is the home screen, for the ring that is shown
+    /// meanwhile. Changes nothing, and must agree with [`Self::held`] and [`Self::go_home`].
+    fn hold_use(&self) -> HoldUse {
+        HoldUse::Sleep
+    }
+
     /// Whether what a press of the crown would do now stays done: something is sent, or done for
     /// good. The press acts at once all the same, but is never taken back, and a second one within
     /// a third of a second does nothing. Only in Settings, where two presses leave, it waits until it
@@ -737,6 +745,20 @@ pub trait IoLocalApp {
     );
 }
 
+/// What a long press would do now in the app that is the home screen: see [`IoLocalApp::hold_use`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HoldUse {
+    /// Nothing of the app's own: the display goes off.
+    #[default]
+    Sleep,
+    /// Back to the app's first screen.
+    FirstScreen,
+    /// The conversation in front is forgotten and a new one begun.
+    NewTopic,
+    /// The list of notifications in front is emptied.
+    ClearAll,
+}
+
 /// Static dispatch registry implemented by the OS assembler (`io-local-firmware` / `io-local-desktop-sim`)
 /// to expose all independent app crates to `io-local-shell` with zero dynamic allocation or trait-object overhead.
 pub trait AppRegistry {
@@ -752,6 +774,10 @@ pub trait AppRegistry {
     /// See [`IoLocalApp::held`].
     fn held(&mut self, _id: AppId) -> bool {
         false
+    }
+    /// See [`IoLocalApp::hold_use`].
+    fn hold_use(&self, _id: AppId) -> HoldUse {
+        HoldUse::Sleep
     }
     /// The longest the open app may be left before its next [`Self::tick`], in milliseconds,
     /// when it keeps time of its own with nothing moving on the display. `None`: any time.

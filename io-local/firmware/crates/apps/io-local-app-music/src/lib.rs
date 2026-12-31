@@ -1595,6 +1595,7 @@ impl IoLocalApp for MusicApp {
             }
             AppInput::CrownRotate(_)
             | AppInput::NodConfirm
+            | AppInput::GlanceUp
             | AppInput::PointerClick(_)
             | AppInput::PointerHover(_)
             | AppInput::ImuMotion { .. } => {}

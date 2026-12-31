@@ -21,7 +21,13 @@ pub enum LongPressTarget {
     EndHandoff,
     /// Exit active foreground application back to Hub.
     ExitToHub,
-    /// Already on Hub (or Glance): enter `PowerState::Off` sleep.
+    /// On another screen of the home app: back to its first one.
+    FirstScreen,
+    /// In a conversation: forget it and begin a new one.
+    NewTopic,
+    /// In the list of notifications: empty it.
+    ClearAll,
+    /// Already on the home app's first screen (or Glance): enter `PowerState::Off` sleep.
     Sleep,
 }
 
@@ -30,7 +36,9 @@ impl LongPressTarget {
     pub const fn icon(self) -> Icon {
         match self {
             Self::EndHandoff => Icon::Handoff,
-            Self::ExitToHub => Icon::AppHome,
+            Self::ExitToHub | Self::FirstScreen => Icon::AppHome,
+            Self::NewTopic => Icon::Message,
+            Self::ClearAll => Icon::Close,
             Self::Sleep => Icon::SleepMoon,
         }
     }
@@ -40,6 +48,9 @@ impl LongPressTarget {
         match self {
             Self::EndHandoff => "End Cast",
             Self::ExitToHub => "Back to Home",
+            Self::FirstScreen => "Back to Dashboard",
+            Self::NewTopic => "New Topic",
+            Self::ClearAll => "Clear All",
             Self::Sleep => "Hold to Sleep",
         }
     }
@@ -51,6 +62,8 @@ pub struct LongPressCharge {
     holding: bool,
     hold_elapsed_s: f32,
     triggered_this_hold: bool,
+    /// What the hold that fired did: the ring says so while it fades, not what the next would do.
+    fired: LongPressTarget,
     /// Smooth visual progress in `[0.0, 1.0]`: tracks `EaseOutCubic(raw)` while holding and
     /// spring-rebounds smoothly back to `0.0` if released before completion.
     rebound_spring: Spring1D,
@@ -71,6 +84,7 @@ impl LongPressCharge {
             holding: false,
             hold_elapsed_s: 0.0,
             triggered_this_hold: false,
+            fired: LongPressTarget::Sleep,
             rebound_spring: Spring1D::new(0.0, SpringPreset::Bouncy),
             stepped_by_input: false,
         }
@@ -83,6 +97,16 @@ impl LongPressCharge {
             self.hold_elapsed_s = 0.0;
             self.triggered_this_hold = false;
         }
+    }
+
+    /// The hold has fired and does `target`.
+    pub(crate) fn set_fired(&mut self, target: LongPressTarget) {
+        self.fired = target;
+    }
+
+    /// What the last hold did, from when it fired until the next one begins.
+    pub(crate) fn fired(&self) -> Option<LongPressTarget> {
+        self.triggered_this_hold.then_some(self.fired)
     }
 
     /// Release the crown (`CrownLongPressEnd`); initiates spring rebound if released early.

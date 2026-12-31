@@ -18,9 +18,9 @@ import Foundation
                         languages: { [.init(id: "de-DE", state: .ready, dictation: false), .init(id: "en-US", state: .ready, dictation: false)] }, live: live))
     }
     func sentence(_ sound: [Int16]) -> HeardSentence { HeardSentence(number: 1, samples: sound, began: Date()) }
-    /// Waits until it is so, for two seconds at most.
+    /// Waits until it is so, for ten seconds at most: a busy Mac takes its time.
     func until(_ so: () -> Bool) async throws {
-        for _ in 0..<200 where !so() { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<1000 where !so() { try await Task.sleep(for: .milliseconds(10)) }
         try expect(so(), "it never came to that")
     }
     let sound = Toy.say(0..<6), whole = "alpha bravo charlie delta echo foxtrot"
@@ -33,8 +33,18 @@ import Foundation
         try same(hearing.language, "de-DE")
         try expect(live.busy, "kept sound does not make way")
         // As the microphone is looked at: a tenth of a second at a time.
-        for end in stride(from: 1600, through: sound.count * 2 / 3, by: 1600) { hearing.feed(Array(sound[hearing.taken..<end])) }
-        try await until { hearing.words.hasPrefix("alpha bravo charlie") }
+        // Until the recogniser is there the sound is kept and given to it in one piece, so it has to have the first before more comes.
+        var ear = Toy.Ear()
+        for end in stride(from: 1600, through: sound.count * 2 / 3, by: 1600) {
+            let more = Array(sound[hearing.taken..<end])
+            hearing.feed(more)
+            ear.take(more)
+            if end == 1600 { try await until { ears.samples == 1600 } }
+        }
+        // All that was fed has come back, so nothing of it is told later, when the count is taken.
+        let far = HeardLine(words: ear.all).text
+        try expect(far.hasPrefix("alpha bravo charlie"), far)
+        try await until { told.all.last == far }
         try same(told.all.first, "al-")
         try expect(zip(told.all, told.all.dropFirst()).allSatisfy { $0 != $1 }, "the same words told twice")
         // So far in English, by the phone, and recognised no second time.

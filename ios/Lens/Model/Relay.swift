@@ -640,10 +640,14 @@ struct Relay: Sendable {
     }
 
     /// The same with Lens's name for the sentence, so that it is kept once if it has to go again.
-    func proactive(_ audio: Data, meeting: String?, known: Bool, own: String?, clip: String?) async throws -> Proactive {
+    /// `waited` is how long after the last sound the sentence was taken for finished, and `box` how long the last box for the
+    /// wake phrase took, both in milliseconds and for the relay's log only.
+    func proactive(_ audio: Data, meeting: String?, known: Bool, own: String?, clip: String?, waited: Int? = nil, box: Int? = nil) async throws -> Proactive {
         var query = meeting.map { [URLQueryItem(name: "meeting", value: $0)] } ?? []
         if let clip { query.append(URLQueryItem(name: "clip", value: clip)) }
         if known { query.append(URLQueryItem(name: "known", value: "1")) }
+        if let waited { query.append(URLQueryItem(name: "waited", value: "\(waited)")) }
+        if let box { query.append(URLQueryItem(name: "box", value: "\(box)")) }
         query += GlassesAudio.ownItems(own)
         query += await MediaHere.query(audio)
         return try await handed(PackedSound.packed(audio), timeout: 20) { got in
@@ -651,6 +655,19 @@ struct Relay: Sendable {
             request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
             return request
         }
+    }
+
+    /// Whether a sentence still being said begins with the wake phrase, and whether it is worth asking again a little later.
+    struct Opening: Decodable, Sendable {
+        let called: Bool
+        let more: Bool
+    }
+
+    func opening(_ audio: Data, paused: Bool) async throws -> Opening {
+        var request = try request("/api/wake", query: paused ? [URLQueryItem(name: "quiet", value: "1")] : [], method: "POST")
+        request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
+        // The whole sentence is on its way by then, and says the same.
+        return try await send(request, body: PackedSound.packed(audio), timeout: 3)
     }
 
     /// A request whose reply hands things over: it says what Lens has had, and only what is new comes out of it.

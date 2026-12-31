@@ -18,6 +18,8 @@ final class LiveMicrophone: @unchecked Sendable {
         var level: Float = -90
         /// When the last loud moment was, in milliseconds since 1970, where the glasses' clock says.
         var saidUntil: Int64?
+        /// When the first loud moment began, likewise.
+        var saidFrom: Int64?
 
         /// A pause ends a sentence. When people talk over each other there are no pauses, only
         /// dips, so after a few seconds the first short dip will do: pieces end between words,
@@ -44,6 +46,7 @@ final class LiveMicrophone: @unchecked Sendable {
     private var spoke = false
     private var lastLoud = 0
     private var saidUntil: Int64?
+    private var saidFrom: Int64?
     /// Off, everything heard is thrown away but the last moment.
     private var capturing = false
     /// Keeping everything, quiet stretches too: a voice sample, not a sentence.
@@ -66,6 +69,7 @@ final class LiveMicrophone: @unchecked Sendable {
         spoke = false
         lastLoud = 0
         saidUntil = nil
+        saidFrom = nil
     }
 
     /// Time in which nothing was recorded because nobody spoke (the glasses leave it out): it
@@ -95,7 +99,10 @@ final class LiveMicrophone: @unchecked Sendable {
         room = level < room ? level : min(room + 0.02, level)
         let speaking = level > max(room + Self.aboveRoom, Self.faintest)
         lastLevel = level
-        if speaking { saidUntil = until }
+        if speaking {
+            saidUntil = until
+            if saidFrom == nil { saidFrom = until.map { $0 - Int64(Double(chunk.count) * 1000 / Self.rate) } }
+        }
         keep(chunk, speaking: speaking, own: own)
     }
 
@@ -146,7 +153,7 @@ final class LiveMicrophone: @unchecked Sendable {
     var moment: Moment {
         lock.lock()
         defer { lock.unlock() }
-        return Moment(spoke: spoke, seconds: Double(samples.count) / Self.rate, quiet: Double(samples.count - lastLoud) / Self.rate, level: lastLevel, saidUntil: saidUntil)
+        return Moment(spoke: spoke, seconds: Double(samples.count) / Self.rate, quiet: Double(samples.count - lastLoud) / Self.rate, level: lastLevel, saidUntil: saidUntil, saidFrom: saidFrom)
     }
 
     /// What is held of the sentence being said, past the first `taken` samples.
@@ -174,6 +181,7 @@ final class LiveMicrophone: @unchecked Sendable {
             spoke = false
             lastLoud = 0
             saidUntil = nil
+            saidFrom = nil
         }
         lock.unlock()
         var file = Data(capacity: 44 + held.count * 2)

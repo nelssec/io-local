@@ -1,0 +1,8 @@
+{
+  "package": "local.example.where-am-i",
+  "version": "1.0.0",
+  "name": "Where am I",
+  "iolocalIcon": "navigation",
+  "permissions": ["iolocal.location", "iolocal.heading", "iolocal.listen"],
+  "networkHosts": []
+}

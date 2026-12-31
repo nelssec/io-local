@@ -232,7 +232,8 @@ actor GlassesBridge {
         case sendUnlessCancelled(token: Int)
         case clearNote(token: Int)
         /// One line for the glasses' Live page: something just heard, or a card that came up by itself.
-        case live(kind: GlassesWire.LiveKind, text: String)
+        /// `onGlasses` is called when the glasses have it.
+        case live(kind: GlassesWire.LiveKind, text: String, onGlasses: (@Sendable () -> Void)? = nil)
         /// Until when the phone keeps and sends nothing it hears, or nil when it is listening.
         case pause(until: Date?)
         /// Tell the glasses the time again: the phone's clock or its time zone was changed, or an hour went by.
@@ -716,8 +717,9 @@ actor GlassesBridge {
         case .clearNote(let token):
             guard token == noteToken else { return }
             try await put(.status, "")
-        case .live(let kind, let text):
+        case .live(let kind, let text, let onGlasses):
             try await sendLive(kind, text)
+            onGlasses?()
         }
     }
 

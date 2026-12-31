@@ -25,7 +25,7 @@ actor HostedRunner {
     private let changed: @Sendable (State) -> Void
     private let keep: Duration
     private let wires: HostedWires
-    /// What an app that holds a secret prints, by package; kept out of the log.
+    /// What an app that holds a secret, or may be told of `HostedSense`, prints, by package; kept out of the log.
     private let console: @Sendable (String, String) -> Void
     private var apps: [App] = []
 
@@ -39,12 +39,17 @@ actor HostedRunner {
     /// The newest screen the app drew, and whether the glasses have been sent it.
     private var frame: Data?
     private var unsent = false
+    /// Whether the last screen sent had the microphone's mark on it.
+    private var marked = false
     /// Sent and not yet answered.
     private var inFlight: UInt16?
     private var rev: UInt16 = 0
     private var gap = 100
     private var notBefore = ContinuousClock.now
     private var turn: Task<Void, Never>?
+    /// What the glasses were last asked to look out for in this opening, and the wait for their answer.
+    private var motion = HostedMotion.none
+    private var motionWait: Task<Void, Never>?
     private var expiry: Task<Void, Never>?
 
     init(session: GlassesSession, keep: Duration = .seconds(600), wires: HostedWires = .init(), note: @escaping @Sendable (String) -> Void,
@@ -60,7 +65,8 @@ actor HostedRunner {
         if let running {
             let still = self.apps.first { $0.package.id == running.id }
             if still?.package != running || still?.grants.hosts != was?.grants.hosts || still?.grants.homes != was?.grants.homes
-                || (still?.grants.calendar == nil) != (was?.grants.calendar == nil) || (still?.grants.notice == nil) != (was?.grants.notice == nil) {
+                || (still?.grants.calendar == nil) != (was?.grants.calendar == nil) || (still?.grants.notice == nil) != (was?.grants.notice == nil)
+                || still?.grants.senses != was?.grants.senses {
                 await stop(nil)
             } else if let new = still?.grants.settings, new != was?.grants.settings {
                 holdsSecret = holdsSecret || new.holdsSecret
@@ -81,6 +87,10 @@ actor HostedRunner {
         case .open(let id, let session): await open(id, session)
         case .turn(let session, let steps) where session == opening: sandbox?.turn(steps)
         case .press(let session) where session == opening: sandbox?.press()
+        case .moved(let session, let kind) where session == opening: sandbox?.moved(kind)
+        case .samples(let session, let samples) where session == opening: sandbox?.moved(samples)
+        case .motion(let session, let now) where session == opening && now == motion:
+            motionWait?.cancel()
         case .status(let session, let shown, let gap, let note) where session == opening:
             self.gap = min(max(gap, 50), 5000)
             switch note {
@@ -113,10 +123,12 @@ actor HostedRunner {
         }
         expiry?.cancel()
         (opening, inFlight, rev, notBefore) = (session, nil, 0, .now)
+        forgetMotion()
         if let running, running.id == app.package.id, let sandbox {
             changed(.running(running.id))
             unsent = frame != nil
             sandbox.resume()
+            await askMotion()
             return await send()
         }
         await stop(nil, tell: false)
@@ -126,7 +138,7 @@ actor HostedRunner {
         note("app \(app.package.id) \(app.package.version): opened")
         changed(.running(app.package.id))
         running = app.package
-        holdsSecret = app.grants.settings.holdsSecret
+        holdsSecret = app.grants.settings.holdsSecret || !app.grants.senses.isEmpty
         let (events, sink) = AsyncStream.makeStream(of: HostedSandbox.Event.self, bufferingPolicy: .bufferingNewest(64))
         let sandbox = HostedSandbox(app.package, grants: app.grants, wires: wires) { [note, console, id = app.package.id] event in
             // Straight to the log: a flood of screens must not push a line about a request out.
@@ -143,20 +155,46 @@ actor HostedRunner {
                 if case .ended = event { break }
             }
         }
-        sandbox.start()
+        sandbox.start(onGlasses: true)
     }
 
     private func said(_ event: HostedSandbox.Event, life: Int) async {
         guard life == self.life else { return }
+        // Looked at with whatever comes, so that no flood of screens can push the news of it out.
+        if let sandbox, sandbox.isListening != marked, frame != nil { unsent = true }
+        await askMotion()
         switch event {
         case .frame(let data):
             // The same screen again costs nothing.
-            guard data != frame else { return }
-            (frame, unsent) = (data, true)
+            if data != frame { (frame, unsent) = (data, true) }
             await send()
-        case .log, .console, .answer: break
+        case .listening: await send()
+        case .log, .console, .answer, .motion: break
         case .ended(let why): await stop(why)
         }
+    }
+
+    /// Glasses begin each opening looking out for nothing.
+    private func forgetMotion() {
+        motionWait?.cancel()
+        motion = .none
+    }
+
+    /// Tell the glasses what to look out for, if that has changed. Ones that never answer cannot do it.
+    private func askMotion() async {
+        guard let opening, let sandbox, sandbox.motion != motion else { return }
+        motion = sandbox.motion
+        let (new, mine) = (motion, life)
+        motionWait?.cancel()
+        motionWait = new == .none ? nil : Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            if !Task.isCancelled { await self?.noMotion(mine, opening) }
+        }
+        try? await session.postHosted([HostedWire.motion(new, session: opening)])
+    }
+
+    private func noMotion(_ mine: Int, _ session: UInt8) {
+        if mine == life, session == opening { sandbox?.noMotion(HostedMotion.tooOld) }
     }
 
     /// Send the newest screen when the last has been shown and its time is up.
@@ -174,7 +212,8 @@ actor HostedRunner {
         }
         rev = rev == .max ? 1 : rev + 1
         (inFlight, unsent) = (rev, false)
-        try? await session.postHosted(HostedWire.parts(frame, session: opening, rev: rev))
+        marked = sandbox?.isListening == true
+        try? await session.postHosted(HostedWire.parts(marked ? HostedMark.over(frame) : frame, session: opening, rev: rev))
     }
 
     private func turnCame() async {
@@ -187,6 +226,7 @@ actor HostedRunner {
         guard opening != nil else { return }
         opening = nil
         inFlight = nil
+        forgetMotion()
         guard let sandbox, let running else { return }
         sandbox.pause()
         changed(.waiting(running.id))
@@ -206,6 +246,7 @@ actor HostedRunner {
     private func stop(_ why: String?, tell: Bool = true) async {
         guard let running else { return }
         life += 1
+        forgetMotion()
         sandbox?.stop()
         (sandbox, self.running, frame, unsent) = (nil, nil, nil, false)
         expiry?.cancel()

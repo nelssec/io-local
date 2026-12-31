@@ -1393,6 +1393,83 @@ mod hosted_apps {
     }
 
     #[test]
+    fn nods_and_glances_up_go_to_an_app_that_asked_while_it_is_in_front_and_a_shake_never() {
+        let inputs = |rig: &mut Rig| rig.said().iter().filter(|r| matches!(r, HostedReply::Input { .. })).count();
+        let mut rig = Rig::open();
+        for input in [ShellInput::NodConfirm, ShellInput::GlanceUp] {
+            rig.input(input);
+        }
+        assert_eq!(inputs(&mut rig), 0, "told unasked");
+        let session = rig.apps.hosted.open_session().unwrap().0;
+        rig.say(HostedMessage::Motion { session, events: 3, rate: 0 });
+        rig.said();
+        for input in [ShellInput::NodConfirm, ShellInput::GlanceUp] {
+            rig.input(input);
+        }
+        assert_eq!(inputs(&mut rig), 2);
+        // Asleep after a shake, which the app does not hear of; and back at the dashboard.
+        rig.input(ShellInput::ShakeSleep);
+        rig.rest(1.0);
+        rig.input(ShellInput::NodConfirm);
+        rig.input(ShellInput::GlanceUp);
+        assert_eq!(inputs(&mut rig), 0);
+        rig.shell.set_home(AppId::Dashboard, &mut rig.apps);
+        let mut rig = Rig::open();
+        let session = rig.apps.hosted.open_session().unwrap().0;
+        rig.say(HostedMessage::Motion { session, events: 3, rate: 0 });
+        rig.input(ShellInput::CrownLongPressStart);
+        rig.rest(1.2);
+        rig.input(ShellInput::CrownLongPressEnd);
+        rig.said();
+        rig.input(ShellInput::NodConfirm);
+        rig.input(ShellInput::GlanceUp);
+        assert_eq!((inputs(&mut rig), rig.apps.hosted.motion_events()), (0, 0));
+    }
+
+    /// What the firmware's round of the display hands to the motion sensor's task.
+    #[test]
+    fn raw_motion_is_wanted_only_while_the_app_that_asked_is_looked_at() {
+        let wanted = |rig: &Rig| if rig.shell.should_power_display() && rig.shell.hosted_in_front() { rig.apps.hosted.motion() } else { [0; 4] };
+        let asks = |rate: u8| {
+            let mut rig = Rig::open();
+            rig.shell.system_mut().ble_connected = true;
+            assert_eq!(wanted(&rig)[1..], [0; 3], "wanted unasked");
+            let session = rig.apps.hosted.open_session().unwrap().0;
+            rig.say(HostedMessage::Motion { session, events: 0, rate });
+            assert_eq!(wanted(&rig), [session, 0, rate, 0]);
+            rig
+        };
+        let mut rig = asks(50);
+        rig.say(HostedMessage::Motion { session: rig.apps.hosted.open_session().unwrap().0, events: 0, rate: 0 });
+        assert_eq!(wanted(&rig)[2], 0, "stopped by the app");
+        let leaves: [(&str, fn(&mut Rig)); 5] = [
+            ("shaken off", |rig| rig.input(ShellInput::ShakeSleep)),
+            ("folded", |rig| rig.input(ShellInput::TempleFolded(true))),
+            ("the link has gone", |rig| rig.shell.system_mut().ble_connected = false),
+            ("closed by the phone", |rig| rig.say(HostedMessage::Close { session: rig.apps.hosted.open_session().unwrap().0 })),
+            ("left for home", |rig| {
+                rig.input(ShellInput::CrownLongPressStart);
+                rig.rest(1.2);
+                rig.input(ShellInput::CrownLongPressEnd);
+            }),
+        ];
+        for (how, leave) in leaves {
+            let mut rig = asks(25);
+            leave(&mut rig);
+            assert_eq!(wanted(&rig), [0; 4], "{how}");
+        }
+        // The display goes dark by itself.
+        let mut rig = asks(10);
+        for _ in 0..600 {
+            rig.rest(1.0);
+            if !rig.shell.should_power_display() {
+                break;
+            }
+        }
+        assert_eq!(wanted(&rig), [0; 4], "asleep");
+    }
+
+    #[test]
     fn a_second_quick_press_a_long_press_and_a_shake_stay_with_the_glasses() {
         let inputs = |rig: &mut Rig| rig.said().iter().filter(|r| matches!(r, HostedReply::Input { .. })).count();
         let mut rig = Rig::open();

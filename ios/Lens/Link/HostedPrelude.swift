@@ -22,6 +22,12 @@ enum HostedPrelude {
     /// sockets, storage, messages, workers of its own) is taken out before the app is read; if any
     /// of it stays, the app is not started. After that nothing but the work Lens hands over ever
     /// starts any of the app's code, so its time can be counted here.
+    ///
+    /// Six of the browser's own things are given back (`lent`). They only turn values into other
+    /// values: none asks for anything, keeps anything, or comes back later by itself. An address
+    /// made with `URL` is text by the time it leaves the worker, and is judged like any other.
+    /// Not given: `crypto`, `Blob`, streams and the like, whose promises would start the app's code
+    /// when Lens had asked for nothing.
     static func worker(meta: String) -> String {
         """
         'use strict';
@@ -61,6 +67,10 @@ enum HostedPrelude {
             'Uint8ClampedArray', 'BigUint64Array', 'BigInt64Array', 'Map', 'Set', 'WeakMap', 'WeakSet', 'WeakRef', 'BigInt', 'Iterator', 'Proxy', 'Reflect',
             'decodeURI', 'decodeURIComponent', 'encodeURI', 'encodeURIComponent', 'escape', 'unescape', 'globalThis', 'isFinite', 'isNaN']);
           const left = [];
+          const lent = { URL: G.URL, URLSearchParams: G.URLSearchParams, TextEncoder: G.TextEncoder, TextDecoder: G.TextDecoder, atob: G.atob.bind(G), btoa: G.btoa.bind(G) };
+          // `URL` can also name a thing in memory as an address (createObjectURL). Only what is known to be plain stays.
+          const plain = new Set(['length', 'name', 'prototype', 'canParse', 'parse']);
+          for (const name of Reflect.ownKeys(lent.URL)) if (!plain.has(name) && !Reflect.deleteProperty(lent.URL, name)) left.push('URL.' + String(name));
           for (let from = G; from && from !== Object.prototype; from = Object.getPrototypeOf(from)) {
             for (const name of Reflect.ownKeys(from)) {
               if (from === G && keep.has(name)) continue;
@@ -71,6 +81,7 @@ enum HostedPrelude {
             work.start = () => { throw new Error('this iOS keeps ' + left.slice(0, 5).join(', ') + ' within its reach'); };
             return;
           }
+          for (const name of Object.keys(lent)) Object.defineProperty(G, name, { value: lent[name], writable: true, configurable: true, enumerable: false });
           // Lens puts this name where a file says import(...).
           G.\(noImport) = () => Promise.reject(new Error('An app may not load code.'));
           Object.assign(work, (\(source))(native, \(meta)));
@@ -262,6 +273,7 @@ enum HostedPrelude {
       cancel() { call('notice', ''); },
     });
   }
+\#(HostedSense.prelude)
   G.iolocal = Object.freeze(iolocal);
 
   // ---- rapp -----------------------------------------------------------------------------
@@ -377,6 +389,7 @@ enum HostedPrelude {
   // ---- What Lens calls ------------------------------------------------------------------
 
   return {
+    sense(_, text) { sensed(text); },
     turn(steps) {
       tell('turn', steps);
       for (let i = 0; i < Math.min(10, Math.abs(steps)); i++) steps > 0 ? key(22, 'ArrowRight') : key(21, 'ArrowLeft');

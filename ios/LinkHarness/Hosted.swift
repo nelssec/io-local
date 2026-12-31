@@ -30,6 +30,11 @@ final class Lines: @unchecked Sendable {
 /// Stands in for the whole internet: answers from a table and writes down every host asked.
 final class FakeInternet: URLProtocol, @unchecked Sendable {
     static let asked = Lines()
+    /// The whole addresses, as they went out.
+    static let addresses = Lines()
+    static let apiKeys = Lines()
+    /// What is said for a path, in place of the usual greeting.
+    nonisolated(unsafe) static var answers: [String: (status: Int, body: String)] = [:]
     /// Path to where it redirects.
     nonisolated(unsafe) static var redirects: [String: String] = [:]
 
@@ -39,12 +44,17 @@ final class FakeInternet: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let url = request.url!
         Self.asked.note(url.host() ?? "?")
+        Self.addresses.note(url.absoluteString)
+        if let key = request.value(forHTTPHeaderField: "X-Api-Key") { Self.apiKeys.note(key) }
         if let to = Self.redirects[url.path()].flatMap(URL.init(string:)) {
             let response = HTTPURLResponse(url: url, statusCode: 302, httpVersion: nil, headerFields: ["Location": to.absoluteString])!
             var next = request
             next.url = to
             client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: response)
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        } else if let answer = Self.answers[url.path()] {
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(answer.body.utf8))
         } else {
             let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["X-Test": "yes", "Set-Cookie": "a=b"])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -196,7 +206,7 @@ func runs(_ process: pid_t) -> Bool { kill(process, 0) == 0 }
         let names = """
         ['fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'Worker', 'navigator', 'document', 'window', 'location', 'indexedDB', 'localStorage',
          'require', 'process', 'importScripts', 'load', 'readFile', 'eval', 'Function', 'WebAssembly', 'SharedArrayBuffer', 'Atomics', 'ShadowRealm', '$vm', 'native', 'call',
-         'self', 'postMessage', 'addEventListener', 'onmessage', 'close', 'caches', 'crypto', 'performance', 'BroadcastChannel', 'MessageChannel', 'EventTarget', 'Blob', 'URL', 'Request',
+         'self', 'postMessage', 'addEventListener', 'onmessage', 'close', 'caches', 'crypto', 'performance', 'BroadcastChannel', 'MessageChannel', 'EventTarget', 'Blob', 'Request', 'Response', 'Headers', 'AbortController', 'FormData', 'ReadableStream', 'structuredClone',
          'WebTransport', 'RTCPeerConnection', 'OffscreenCanvas', 'FileReader', 'Notification', 'queueMicrotask', 'requestAnimationFrame', 'FinalizationRegistry', 'WorkerGlobalScope']
         """
         // The manifest names a host; nobody has approved it, so it is as if it had none.
@@ -238,6 +248,80 @@ func runs(_ process: pid_t) -> Bool { kill(process, 0) == 0 }
         try expect(text.contains("true 200 one.example") && text.contains("two.example is not in the app's manifest"), text)
         try expect(text.contains("Refused: rayneo.com is on the list") && text.contains("Refused: files.example.cn is on the list") && !text.contains("through"), text)
         try expect(Set(FakeInternet.asked.all) == ["one.example"], "\(FakeInternet.asked.all)")
+    }
+
+    await test("hosted apps: addresses, text and Base64 can be worked out, by things that reach nothing") {
+        let (sandbox, said) = try app("""
+        const checks = {
+          url: () => new URL('../b?x=1#y', 'https://one.example:443/a/c').href === 'https://one.example/b?x=1#y',
+          parts: () => { const u = new URL('https://one.example/a?b=1'); u.searchParams.set('q', 'caf\\u00e9 & tea'); return u.search === '?b=1&q=caf%C3%A9+%26+tea' && u.host === 'one.example'; },
+          bad: () => { try { new URL('no address'); return false; } catch (error) { return error instanceof TypeError; } },
+          can: () => URL.canParse('https://one.example') && !URL.canParse('no'),
+          search: () => { const p = new URLSearchParams({ a: 1, b: 'x y' }); p.append('a', 2); return String(p) === 'a=1&b=x+y&a=2' && p.getAll('a').join() === '1,2'; },
+          btoa: () => btoa('user:pass') === 'dXNlcjpwYXNz', atob: () => atob('dXNlcjpwYXNz') === 'user:pass',
+          wide: () => { try { btoa('\\u20ac'); return false; } catch (_) { return true; } },
+          encoder: () => new TextEncoder().encode('\\u20ac').join() === '226,130,172', decoder: () => new TextDecoder().decode(new Uint8Array([226, 130, 172])) === '\\u20ac',
+          component: () => decodeURIComponent(encodeURIComponent('a/b \\u20ac')) === 'a/b \\u20ac' && encodeURI('a b') === 'a%20b',
+          // None of them leads back to what was taken out.
+          objects: () => URL.createObjectURL === undefined && URL.revokeObjectURL === undefined && Reflect.ownKeys(URL).every((name) => ['length', 'name', 'prototype', 'canParse', 'parse'].includes(name)),
+          code: () => [URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa].every((one) => { try { one.constructor('return 1')(); return false; } catch (_) { return true; } }),
+        };
+        console.log('wrong:', Object.keys(checks).filter((name) => { try { return !checks[name](); } catch (error) { return true; } }).join() || 'none');
+        """)
+        try await until("the answer") { said.logs.count == 1 || said.ended != nil }
+        try expect(said.logs.first?.hasSuffix("wrong: none") == true, "\(said.all)")
+        sandbox.stop()
+    }
+
+    await test("hosted apps: an address made with URL is held to the same hosts as one that is typed") {
+        FakeInternet.asked.clear()
+        FakeInternet.addresses.clear()
+        FakeInternet.redirects = [:]
+        let (_, said) = try app("""
+        (async () => {
+          const good = new URL('/find', 'https://one.example');
+          good.search = new URLSearchParams({ q: 'caf\\u00e9 & tea', n: 3 });
+          console.log('good', (await iolocal.fetch(good)).status, (await iolocal.fetch(good.href)).status);
+          const moved = new URL('https://one.example/x');
+          moved.host = 'two.example';
+          class Sly extends URL { get href() { return 'https://one.example/'; } }
+          const bad = [new URL('https://two.example/'), moved, new URL('//rayneo.com/x', 'https://one.example'), new URL('https://one.example@two.example/'), new URL('https://me@one.example/'),
+            new URL('http://one.example/'), new URL('https://one.example:8443/'), new URL('https://files.example\\u3002cn/'), new URL('https://127.0.0.1/'), new URL('http://192.168.1.20/'), new URL('data:text/plain,hi'),
+            new URL('https://api.approved.example/'), new Sly('https://two.example/')];
+          let same = 0;
+          for (const url of bad) {
+            const words = [];
+            for (const form of [url, URL.prototype.toString.call(url)]) try { await iolocal.fetch(form); words.push('through ' + form); } catch (error) { words.push(error.message); }
+            if (words.every((text) => text.startsWith('Refused: ')) && words[0] === words[1]) same += 1; else console.log('odd', words);
+          }
+          console.log('refused', same, 'of', bad.length);
+          // It is asked for its text once, and that text is what is judged and used.
+          let turn = 0;
+          const shifty = { toString: () => (turn++ ? 'https://two.example/' : 'https://one.example/once') };
+          console.log('shifty', (await iolocal.fetch(shifty)).status, turn);
+        })();
+        """, ",\"networkHosts\":[\"one.example\",\"rayneo.com\",\"api.approved.example\"]", grants: .init(hosts: ["one.example", "rayneo.com", "two.example"]))
+        try await until("the requests") { said.logs.contains { $0.contains("shifty") } || said.ended != nil }
+        let text = said.logs.joined(separator: "\n")
+        try expect(text.contains("good 200 200") && text.contains("refused 13 of 13") && text.contains("shifty 200 1") && !text.contains("odd"), text)
+        try expect(Set(FakeInternet.asked.all) == ["one.example"], "\(FakeInternet.asked.all)")
+        try expect(FakeInternet.addresses.all == ["https://one.example/find?q=caf%C3%A9+%26+tea&n=3", "https://one.example/find?q=caf%C3%A9+%26+tea&n=3", "https://one.example/once"], "\(FakeInternet.addresses.all)")
+    }
+
+    await test("hosted apps: an error nobody catches ends the app, a drawing over a limit too, and one in a promise does not") {
+        for (what, script, words) in [
+            ("at the start", "throw new Error('one')", "one"), ("in a timer", "setTimeout(() => { throw new Error('two'); }, 100)", "two"),
+            ("a drawing", "iolocal.draw((c) => { for (let i = 0; i < 97; i++) c.dot(1, 1, 1); })", "Not drawn"), ("a name that is not there", "structuredClone({})", "structuredClone"),
+        ] {
+            let (_, said) = try app(script)
+            try await until(what) { said.ended != nil }
+            let why = (said.ended ?? nil) ?? ""
+            try expect(why.hasPrefix("The app failed: ") && why.contains(words), "\(what): \(why)")
+        }
+        let (sandbox, said) = try app("Promise.reject(new Error('lost')); (async () => { await null; iolocal.draw((c) => c.icon('nose', 1, 1)); })(); setTimeout(() => console.log('goes on'), 300);")
+        try await until("it goes on") { said.logs.count == 1 || said.ended != nil }
+        try expect(said.ended == nil && said.logs.first?.hasSuffix("goes on") == true && said.frames == 0, "\(said.all)")
+        sandbox.stop()
     }
 
     await test("hosted apps: an app that never comes to an end is stopped, however it goes about it") {
@@ -359,7 +443,7 @@ func runs(_ process: pid_t) -> Bool { kill(process, 0) == 0 }
         console.log([...names].filter((n) => !language.includes(n) && !/Error$|Array$|ArrayBuffer$|^(is|parse|encode|decode)[A-Z]|scape$/.test(n)).sort().join());
         """)
         try await until("the names") { said.logs.count == 1 || said.ended != nil }
-        try expect(said.logs.first?.hasSuffix(": Infinity,NaN,__appRuntimeMeta,clearInterval,clearTimeout,console,globalThis,importIsNotAllowed,iolocal,rapp,setInterval,setTimeout") == true, "\(said.all)")
+        try expect(said.logs.first?.hasSuffix(": Infinity,NaN,TextDecoder,TextEncoder,URL,URLSearchParams,__appRuntimeMeta,atob,btoa,clearInterval,clearTimeout,console,globalThis,importIsNotAllowed,iolocal,rapp,setInterval,setTimeout") == true, "\(said.all)")
         sandbox.stop()
         // One that would go on from one import to the next, unasked, is one that has no end.
         let (_, chain) = try app("const again = () => import('main.js').then(again, again); again();")
@@ -493,6 +577,7 @@ func runs(_ process: pid_t) -> Bool { kill(process, 0) == 0 }
     await hostedStorageTests()
     await hostedOnTheGlasses()
     await hostedHomeControl()
+    await hostedAsteroids()
 }
 
 /// The sample apps, run here and drawn by the firmware's code on the other end of the pipe.

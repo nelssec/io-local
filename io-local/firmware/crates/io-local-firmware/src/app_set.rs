@@ -12,7 +12,7 @@ use io_local_app_music::MusicApp;
 use io_local_app_nav::NavApp;
 use io_local_app_prompter::PrompterApp;
 use io_local_app_sdk::{
-    AppCapabilities, AppId, AppInput, AppRegistry, IoLocalApp, ShellCmdQueue, SystemSnapshot,
+    AppCapabilities, AppId, AppInput, AppRegistry, HoldUse, IoLocalApp, ShellCmdQueue, SystemSnapshot,
 };
 use io_local_app_settings::SettingsApp;
 use io_local_protocol::AppPayload;
@@ -89,6 +89,13 @@ impl AppRegistry for IoLocalAppSet {
             AppId::Dashboard => self.dashboard.held(),
             AppId::Nav => self.nav.held(),
             _ => false,
+        }
+    }
+
+    fn hold_use(&self, id: AppId) -> HoldUse {
+        match id {
+            AppId::Dashboard => self.dashboard.hold_use(),
+            _ => HoldUse::Sleep,
         }
     }
 

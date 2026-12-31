@@ -39,7 +39,7 @@ after(() => {
 
 test("the relay lists the packed apps and hands them over whole", async () => {
   const { apps: list } = await (await fetch(`${base}/api/hosted-apps`)).json();
-  assert.deepEqual(list.map((app) => app.name), ["egg-timer.rpk", "home-control.rpk", "next-events.rpk", "rapp-counter.rpk", "stopwatch.rpk"]);
+  assert.deepEqual(list.map((app) => app.name), ["asteroids.rpk", "egg-timer.rpk", "home-control.rpk", "next-events.rpk", "rapp-counter.rpk", "stopwatch.rpk", "where-am-i.rpk"]);
   const response = await fetch(`${base}/api/hosted-apps/stopwatch.rpk`);
   assert.equal(response.status, 200);
   assert.ok(Buffer.from(await response.arrayBuffer()).equals(fs.readFileSync(path.join(apps, "stopwatch.rpk"))));

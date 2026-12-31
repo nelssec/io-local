@@ -12,6 +12,11 @@
 //! **Pace.** [`HostedReply::Status`] says which revision is on the display and how long to wait
 //! before the next. The phone sends one screen at a time and waits for that answer.
 //!
+//! **Motion.** With [`HostedMessage::Motion`] an app that the wearer allowed it asks to be told of
+//! nods or of glances up. Nothing of the kind is sent unasked, and no longer than the app is open.
+//! [`HostedReply::Motion`] says what it is now told of; glasses that do not answer cannot do it.
+//! It can ask for the motion sensor's raw samples too: `hosted_motion`.
+//!
 //! Positions are pixels of the 540 x 220 picture; the wire is little-endian.
 
 use heapless::{String, Vec};
@@ -47,9 +52,15 @@ pub const MSG_CATALOG: u8 = 0x01;
 pub const MSG_FRAME_PART: u8 = 0x02;
 pub const MSG_KEEPALIVE: u8 = 0x03;
 pub const MSG_CLOSE: u8 = 0x04;
+pub const MSG_MOTION: u8 = 0x05;
 pub const MSG_OPEN: u8 = 0x11;
 pub const MSG_INPUT: u8 = 0x12;
 pub const MSG_STATUS: u8 = 0x13;
+pub const MSG_MOTION_NOW: u8 = 0x14;
+
+/// What of the head's movements an app asks to be told of, as bits.
+pub const NODS: u8 = 1;
+pub const GLANCES_UP: u8 = 2;
 
 /// One app the phone offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,16 +92,22 @@ pub enum HostedMessage {
     Keepalive { session: u8 },
     /// The app has ended.
     Close { session: u8 },
+    /// Which movements of the head to tell the app of: [`NODS`], [`GLANCES_UP`], both or none; and
+    /// how many raw samples a second to send it.
+    Motion { session: u8, events: u8, rate: u8 },
 }
 
-/// What the wearer did, for the app. Only these two exist: what belongs to the glasses
-/// themselves (double press, long press, shake) has no form here at all.
+/// What the wearer did, for the app. Only these exist: what belongs to the glasses themselves
+/// (double press, long press, shake) has no form here at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostedInput {
     /// The crown turned this many steps, below zero for up.
     Turn(i8),
     /// The crown pressed once, or the temple tapped.
     Press,
+    /// Only for an app that asked ([`HostedMessage::Motion`]).
+    Nod,
+    GlanceUp,
 }
 
 /// Glasses to phone.
@@ -108,6 +125,9 @@ pub enum HostedReply {
         /// What became of the last thing sent.
         note: StatusNote,
     },
+    /// What the app is told of from now on: the answer to [`HostedMessage::Motion`].
+    /// A `rate` of 0 where one was asked for: these glasses do not send that.
+    Motion { session: u8, events: u8, rate: u8 },
 }
 
 #[repr(u8)]
@@ -162,6 +182,12 @@ impl HostedMessage {
                 w.write_u8(MSG_CLOSE)?;
                 w.write_u8(*session)?;
             }
+            Self::Motion { session, events, rate } => {
+                w.write_u8(MSG_MOTION)?;
+                w.write_u8(*session)?;
+                w.write_u8(*events)?;
+                w.write_u8(*rate)?;
+            }
         }
         Ok(())
     }
@@ -202,6 +228,7 @@ impl HostedMessage {
             }
             MSG_KEEPALIVE => Self::Keepalive { session: r.read_u8()? },
             MSG_CLOSE => Self::Close { session: r.read_u8()? },
+            MSG_MOTION => Self::Motion { session: r.read_u8()?, events: r.read_u8()?, rate: r.read_u8()? },
             _ => return Err(ProtoError::InvalidTag),
         };
         if r.is_empty() { Ok(message) } else { Err(ProtoError::InvalidTag) }
@@ -225,6 +252,8 @@ impl HostedReply {
                 let (kind, steps) = match input {
                     HostedInput::Turn(steps) => (1, steps),
                     HostedInput::Press => (2, 0),
+                    HostedInput::Nod => (3, 0),
+                    HostedInput::GlanceUp => (4, 0),
                 };
                 w.write_u8(kind)?;
                 w.write_i8(steps)?;
@@ -235,6 +264,12 @@ impl HostedReply {
                 w.write_u16(shown)?;
                 w.write_u16(gap_ms)?;
                 w.write_u8(note as u8)?;
+            }
+            Self::Motion { session, events, rate } => {
+                w.write_u8(MSG_MOTION_NOW)?;
+                w.write_u8(session)?;
+                w.write_u8(events)?;
+                w.write_u8(rate)?;
             }
         }
         Ok(w.pos())
@@ -255,6 +290,8 @@ impl HostedReply {
                 let input = match (r.read_u8()?, r.read_i8()?) {
                     (1, steps) => HostedInput::Turn(steps),
                     (2, _) => HostedInput::Press,
+                    (3, _) => HostedInput::Nod,
+                    (4, _) => HostedInput::GlanceUp,
                     _ => return Err(ProtoError::InvalidTag),
                 };
                 Ok(Self::Input { session, input })
@@ -271,6 +308,7 @@ impl HostedReply {
                     _ => return Err(ProtoError::InvalidTag),
                 },
             }),
+            MSG_MOTION_NOW => Ok(Self::Motion { session: r.read_u8()?, events: r.read_u8()?, rate: r.read_u8()? }),
             _ => Err(ProtoError::InvalidTag),
         }
     }
@@ -350,14 +388,23 @@ const OP_BRACKETS: u8 = 11;
 
 const SIZES: [u8; 3] = [16, 19, 22];
 
-fn coord(r: &mut Reader<'_>) -> Result<i16, ProtoError> {
-    let v = r.read_i16()?;
-    if (-MAX_COORD..=MAX_COORD).contains(&v) { Ok(v) } else { Err(ProtoError::InvalidTag) }
+/// Across and down, neither below `least`.
+#[inline(never)]
+fn pair(r: &mut Reader<'_>, least: i16) -> Result<(i16, i16), ProtoError> {
+    Ok((measure(r, least)?, measure(r, least)?))
 }
 
-fn length(r: &mut Reader<'_>) -> Result<i16, ProtoError> {
+fn place(r: &mut Reader<'_>) -> Result<(i16, i16), ProtoError> {
+    pair(r, -MAX_COORD)
+}
+
+fn extent(r: &mut Reader<'_>) -> Result<(i16, i16), ProtoError> {
+    pair(r, 0)
+}
+
+fn measure(r: &mut Reader<'_>, least: i16) -> Result<i16, ProtoError> {
     let v = r.read_i16()?;
-    if (0..=MAX_COORD).contains(&v) { Ok(v) } else { Err(ProtoError::InvalidTag) }
+    if (least..=MAX_COORD).contains(&v) { Ok(v) } else { Err(ProtoError::InvalidTag) }
 }
 
 fn within(v: u8, low: u8, high: u8) -> Result<u8, ProtoError> {
@@ -402,12 +449,12 @@ impl<'a> Op<'a> {
     fn read(r: &mut Reader<'a>) -> Result<Self, ProtoError> {
         Ok(match r.read_u8()? {
             OP_TEXT => {
-                let (x, y, style) = (coord(r)?, coord(r)?, r.read_u8()?);
+                let ((x, y), style) = (place(r)?, r.read_u8()?);
                 let size = *SIZES.get((style >> 2 & 3) as usize).ok_or(ProtoError::InvalidTag)?;
                 Self::Text { x, y, size, align: align_of(style >> 4)?, tone: Tone::from_bits(style), text: text(r, MAX_TEXT_BYTES)? }
             }
             OP_NUMERALS => {
-                let (x, y, height, style) = (coord(r)?, coord(r)?, within(r.read_u8()?, 16, 120)?, r.read_u8()?);
+                let ((x, y), height, style) = (place(r)?, within(r.read_u8()?, 16, 120)?, r.read_u8()?);
                 let text = text(r, MAX_NUMERALS)?;
                 if !text.bytes().all(|b| b.is_ascii_digit() || b":.- ".contains(&b)) {
                     return Err(ProtoError::InvalidTag);
@@ -415,40 +462,46 @@ impl<'a> Op<'a> {
                 Self::Numerals { x, y, height, align: align_of(style >> 4)?, tone: Tone::from_bits(style), text }
             }
             OP_LINE => {
-                let (x0, y0, x1, y1) = (coord(r)?, coord(r)?, coord(r)?, coord(r)?);
+                let ((x0, y0), (x1, y1)) = (place(r)?, place(r)?);
                 let (width, tone) = stroke(r)?;
                 Self::Line { x0, y0, x1, y1, width, tone }
             }
             OP_RECT => {
-                let (x, y, w, h, radius) = (coord(r)?, coord(r)?, length(r)?, length(r)?, r.read_u8()?);
+                let ((x, y), (w, h), radius) = (place(r)?, extent(r)?, r.read_u8()?);
                 let (width, tone) = stroke(r)?;
                 Self::Rect { x, y, w, h, radius, width, tone }
             }
             OP_ARC => {
-                let (cx, cy, radius, start, sweep) = (coord(r)?, coord(r)?, length(r)?, r.read_i16()?, r.read_i16()?);
+                let ((cx, cy), radius, start, sweep) = (place(r)?, measure(r, 0)?, r.read_i16()?, r.read_i16()?);
                 if !(1..=400).contains(&radius) || !(-360..=360).contains(&start) || !(-360..=360).contains(&sweep) {
                     return Err(ProtoError::InvalidTag);
                 }
                 let (width, tone) = stroke(r)?;
                 Self::Arc { cx, cy, r: radius, start, sweep, width, tone }
             }
-            OP_DOT => Self::Dot { cx: coord(r)?, cy: coord(r)?, r: within(r.read_u8()?, 1, 12)?, tone: tone(r)? },
-            OP_ICON => Self::Icon {
-                cx: coord(r)?,
-                cy: coord(r)?,
-                size: within(r.read_u8()?, 16, 96)?,
-                id: r.read_u8()?,
-                tone: tone(r)?,
-            },
+            OP_DOT => {
+                let (cx, cy) = place(r)?;
+                Self::Dot { cx, cy, r: within(r.read_u8()?, 1, 12)?, tone: tone(r)? }
+            }
+            OP_ICON => {
+                let (cx, cy) = place(r)?;
+                Self::Icon { cx, cy, size: within(r.read_u8()?, 16, 96)?, id: r.read_u8()?, tone: tone(r)? }
+            }
             OP_BITMAP => {
-                let (x, y) = (coord(r)?, coord(r)?);
+                let (x, y) = place(r)?;
                 let (w, h) = (within(r.read_u8()?, 1, MAX_BITMAP_SIDE)?, within(r.read_u8()?, 1, MAX_BITMAP_SIDE)?);
                 let (bits, tone) = (within(r.read_u8()?, 1, 2)?, tone(r)?);
                 Self::Bitmap { x, y, w, h, bits, tone, data: r.read_exact(row_bytes(w, bits) * h as usize)? }
             }
-            OP_CLIP => Self::Clip { x: coord(r)?, y: coord(r)?, w: length(r)?, h: length(r)? },
+            OP_CLIP => {
+                let ((x, y), (w, h)) = (place(r)?, extent(r)?);
+                Self::Clip { x, y, w, h }
+            }
             OP_UNCLIP => Self::Unclip,
-            OP_BRACKETS => Self::Brackets { x: coord(r)?, y: coord(r)?, w: length(r)?, h: length(r)?, tone: tone(r)? },
+            OP_BRACKETS => {
+                let ((x, y), (w, h)) = (place(r)?, extent(r)?);
+                Self::Brackets { x, y, w, h, tone: tone(r)? }
+            }
             _ => return Err(ProtoError::InvalidTag),
         })
     }
@@ -745,6 +798,7 @@ mod tests {
             HostedMessage::Catalog(Vec::new()),
             HostedMessage::Keepalive { session: 9 },
             HostedMessage::Close { session: 200 },
+            HostedMessage::Motion { session: 3, events: NODS | GLANCES_UP, rate: 50 },
         ];
         let mut index = 0;
         while let Some(part) = frame_part(&frame, 3, 65_535, index) {
@@ -764,6 +818,9 @@ mod tests {
             HostedReply::Open { id: 0xABCD, session: 1 },
             HostedReply::Input { session: 1, input: HostedInput::Turn(-3) },
             HostedReply::Input { session: 1, input: HostedInput::Press },
+            HostedReply::Input { session: 1, input: HostedInput::Nod },
+            HostedReply::Input { session: 1, input: HostedInput::GlanceUp },
+            HostedReply::Motion { session: 1, events: NODS, rate: 25 },
             HostedReply::Status { session: 255, shown: 7, gap_ms: 500, note: StatusNote::Refused },
         ] {
             let n = reply.encode(&mut buf).unwrap();

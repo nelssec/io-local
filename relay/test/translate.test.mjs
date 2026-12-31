@@ -803,6 +803,23 @@ test("asked for early, the words come before the translation, which is fetched b
   assert.doesNotMatch(output, /Leuchtturm/);
 });
 
+test("asked as Lens asks, the wearer's English comes in the language learnt with how to say it, in the second answer", async () => {
+  toSay.length = 0;
+  toSay.push(seen("de", "German", "Where is the station here?"));
+  await auto("f1", "Wo ist denn hier der Bahnhof?", loud);
+  thinks = 200;
+  toName.push("english");
+  toSay.push(seen("en", "English", "Guten Morgen", [{ text: "Guten Morgen", say: "GOO-ten MOR-gen", means: "Good morning" }]));
+  const first = await auto("f1", "Good morning.", loud + "&early=1");
+  assert.equal(first.body.heard, "Good morning.");
+  const whole = await (await fetch(`${base}/api/translate/rest/${first.body.pending}`)).json();
+  thinks = 0;
+  assert.equal(whole.pair, "German");
+  assert.equal(whole.spoken, "en");
+  assert.equal(whole.native, "Guten Morgen");
+  assert.deepEqual(whole.cards, [{ top: "Guten Morgen", under: "say: GOO-ten MOR-gen" }]);
+});
+
 test("a translation that is there at once, or a sentence nobody made words of, is one answer", async () => {
   const quick = await translate("from=de&early=1", { text: "Guten Abend." });
   // (A stand-in that answers within the grace; a slower machine gives the number, and the rest under it.)

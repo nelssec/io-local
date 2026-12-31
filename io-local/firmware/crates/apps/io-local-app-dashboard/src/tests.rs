@@ -976,13 +976,16 @@ fn a_long_press_goes_back_to_the_dashboard_and_only_there_lets_the_display_sleep
     let mut glasses = Glasses::new();
     let mut cmds = ShellCmdQueue::new();
     // Already on the dashboard: nothing to go back to.
+    assert_eq!(glasses.app.hold_use(), HoldUse::Sleep);
     assert!(!glasses.app.go_home(&glasses.sys.clone(), &mut cmds));
 
     glasses.open(5);
     glasses.press();
     update_feed(FIELD_VOICE, b"translating");
     let sys = glasses.sys.clone();
+    assert_eq!(glasses.app.hold_use(), HoldUse::FirstScreen);
     assert!(glasses.app.go_home(&sys, &mut cmds));
+    assert_eq!(glasses.app.hold_use(), HoldUse::Sleep);
     assert_eq!(glasses.app.view(), View::Glance);
     // Leaving Translate this way stops the phone listening, as leaving it any other way does.
     assert_eq!(cmds.len(), 1);
@@ -2635,7 +2638,9 @@ fn a_route_goes_on_while_the_wearer_is_back_on_the_dashboard_and_its_turns_come_
     let sys = SystemSnapshot { ble_connected: true, ..SystemSnapshot::default() };
     assert!(app.drives() && app.stays_awake());
     // Held once it is the dashboard; held again there it is what it always was.
+    assert_eq!(app.hold_use(), HoldUse::FirstScreen);
     assert!(app.held() && !app.held());
+    assert_eq!(app.hold_use(), HoldUse::Sleep);
     assert!(!app.drives() && !app.stays_awake() && !app.go_home(&sys, &mut ShellCmdQueue::new()));
     assert!(!board().nav().is_empty(), "the route goes on");
     // A banner for each turn that comes near, once.

@@ -106,8 +106,12 @@ final class PhoneMicrophone: GlassesVoice {
     /// The sound of one prompt. The microphone is given back before it is turned into text, so that the
     /// cards go on and another prompt can begin.
     private func gather(_ told: @escaping @Sendable (Hearing) -> Void) async throws -> Data {
-        listening = true
-        ending = nil
+        (listening, ending) = (true, nil)
+        return try await sound(SpokenPrompt(), told)
+    }
+
+    /// The same for whoever has set `listening` and `ending` already. `during` is called ten times a second, and may break it off by throwing.
+    private func sound(_ prompt: SpokenPrompt, _ told: (Hearing) -> Void, during: (LiveMicrophone) throws -> Void = { _ in }) async throws -> Data {
         defer {
             listening = false
             matchCards()
@@ -117,11 +121,12 @@ final class PhoneMicrophone: GlassesVoice {
         microphone.capture(true)
         defer { release() }
         let began = ContinuousClock.now
-        var prompt = SpokenPrompt()
+        var prompt = prompt
         var state = SpokenPrompt.State.opening
         while ending == nil {
             try? await Task.sleep(for: .milliseconds(100))
             guard GlassesLink.shared.connected else { throw CancellationError() }
+            try during(microphone)
             let now = microphone.moment
             let passed = ContinuousClock.now - began
             let status = GlassesEars.shared.status
@@ -144,6 +149,94 @@ final class PhoneMicrophone: GlassesVoice {
             throw SpokenPrompt.Nobody()
         }
         return microphone.wav(clear: true)
+    }
+
+    // MARK: For an app on the glasses
+
+    /// The session an app has the microphone for, by number.
+    private var appSession: Int?
+    private var appSessions = 0
+
+    /// The words made out while an app's sentence is being said.
+    @MainActor private final class SoFar {
+        var hearing: LiveHearing?
+        var asking = false
+        var at = 0.0
+        var closed = false
+    }
+
+    /// One thing said, as for Ask, for an app (`HostedSenser`): the app is told the words and never gets the sound, and nothing
+    /// of either is kept or logged. Not while listening is paused.
+    func hear(told: @escaping @MainActor @Sendable (HostedHeard) -> Void) throws -> HostedSources.Ear {
+        try agreed()
+        guard !ListeningPause.shared.isPaused else { throw HostedRefusal.paused }
+        guard GlassesLink.shared.connected else { throw HostedRefusal(words: "The glasses are not connected.") }
+        guard let brain = Brain.current else { throw HostedRefusal(words: RelayAddress.missing) }
+        guard !busy, !samplePreparing else { throw HostedRefusal(words: "The microphone is in use.") }
+        // Here, not when the work begins: it may be called off before that.
+        (listening, ending) = (true, nil)
+        appSessions += 1
+        let mine = appSessions, sofar = SoFar()
+        appSession = mine
+        var prompt = SpokenPrompt()
+        prompt.most = HostedSenser.longest
+        Task {
+            await AskAwake.during {
+                defer { sofar.hearing?.cancel() }
+                let audio: Data
+                do {
+                    defer {
+                        (appSession, sofar.closed) = (nil, true)
+                        told(.closed)
+                    }
+                    audio = try await sound(prompt, { _ in }) { microphone in
+                        if ListeningPause.shared.isPaused { throw HostedRefusal.paused }
+                        makeOut(microphone, sofar, told)
+                    }
+                } catch is SpokenPrompt.Nobody {
+                    return told(.done(""))
+                } catch {
+                    return told(.failed(RelayCall.problem(error) ?? "Listening was stopped."))
+                }
+                if let hearing = sofar.hearing, let line = await hearing.finish(Self.samples(audio)) { return told(.done(line.text)) }
+                do {
+                    told(.done(try await brain.transcribe(audio, type: "audio/wav")))
+                } catch { told(.failed(LensWords.short(error).localizedDescription)) }
+            }
+        }
+        let end = { @MainActor @Sendable [weak self] (how: Ending) in
+            // Not one that has the microphone after it.
+            if let self, appSession == mine { ending = how }
+        }
+        return .init(finish: { end(.stopped) }, cancel: { end(.cancelled) })
+    }
+
+    /// The words so far: heard as they are said on the phone itself, or asked of the relay about once a second.
+    private func makeOut(_ microphone: LiveMicrophone, _ sofar: SoFar, _ told: @escaping @MainActor @Sendable (HostedHeard) -> Void) {
+        let now = microphone.moment
+        guard now.spoke, now.seconds >= Self.firstDraft else { return }
+        if let hearing = sofar.hearing { return hearing.feed(microphone.held(after: hearing.taken)) }
+        guard !sofar.asking, now.seconds - sofar.at >= 1 || sofar.at == 0 else { return }
+        (sofar.asking, sofar.at) = (true, now.seconds)
+        if BrainMode.isPhone {
+            Task {
+                let made = await PhoneBrain.shared.mind.listen { words in Task { @MainActor in told(.words(words)) } }
+                if sofar.closed { made.cancel() } else { sofar.hearing = made }
+            }
+        } else {
+            let audio = microphone.wav(clear: false)
+            Task {
+                let words = try? await Brain.current?.transcribe(audio, type: "audio/wav")
+                sofar.asking = false
+                if let words, !sofar.closed { told(.words(words)) }
+            }
+        }
+    }
+
+    /// The samples of a file `LiveMicrophone.wav` made.
+    private static func samples(_ wav: Data) -> [Int16] {
+        let bytes = [UInt8](wav.dropFirst(44))
+        return stride(from: 0, to: bytes.count - 1, by: 2).map { Int16(bitPattern: UInt16(bytes[$0]) | UInt16(bytes[$0 + 1]) << 8) }
     }
 
     /// By what the glasses say of their microphone, not by the switch alone.
@@ -498,10 +591,11 @@ final class PhoneMicrophone: GlassesVoice {
         microphone.capture(true)
         ProactiveCards.shared.microphone(listening: true, problem: nil)
         LinkJournal.note("cards started (\(UIApplication.shared.applicationState == .active ? "Lens in front" : "Lens in the background"))")
-        await sentences(from: microphone, growing: { _, _, _ in
-        }, ended: { audio, _, _ in
+        await sentences(from: microphone, growing: { microphone, _, _ in
+            ProactiveCards.shared.growing(microphone, sentence: GlassesEars.shared.sentencesCut + 1)
+        }, ended: { audio, _, moment in
             // From the glasses: which of it was loud enough there to be the wearer's own speech.
-            ProactiveCards.shared.sentence(audio, own: GlassesEars.shared.ears.own(of: audio))
+            ProactiveCards.shared.sentence(audio, own: GlassesEars.shared.ears.own(of: audio), said: moment, cut: GlassesEars.shared.sentencesCut)
         })
     }
 }

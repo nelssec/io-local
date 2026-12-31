@@ -15,6 +15,7 @@ mod extra_memory;
 mod font_loader;
 mod heard;
 mod held;
+mod hosted_head;
 mod kept;
 mod link_ends;
 mod marks;
@@ -75,7 +76,7 @@ use io_local_ui::warm::{self, WarmUp};
 
 use crate::app_set::IoLocalAppSet;
 use crate::events::{
-    BLE_OUTBOUND_CH, BleOutbound, CROWN_LEVEL_ATOMIC, FAST_OTA_ACTIVE, IMU_NEED_MOTION_ATOMIC, IMU_WHO_AM_I,
+    BLE_OUTBOUND_CH, BleOutbound, CROWN_LEVEL_ATOMIC, FAST_OTA_ACTIVE, HOSTED_MOTION_ATOMIC, IMU_NEED_MOTION_ATOMIC, IMU_WHO_AM_I,
     OS_EVENT_CH, OsEvent, SCREEN_ACTIVE_ATOMIC, TAP_SENS_ATOMIC, TEMPLE_OPEN_ATOMIC,
     WAKE_ANGLE_ATOMIC, WAKE_MODE_ATOMIC, distance_preset_from_u8, post_ble_outbound, post_os_event,
     snapshot_diag, update_diag,
@@ -929,6 +930,10 @@ async fn send_ble_outbound(bt: &mut BtController, msg: BleOutbound) {
             len => (rnlink::Business::AppUpdate, Ok(len)),
         },
         BleOutbound::Hosted(reply) => (rnlink::Business::NativeAppData, reply.encode(&mut buf)),
+        BleOutbound::HostedSamples => match hosted_head::message(&mut buf) {
+            0 => return,
+            len => (rnlink::Business::NativeAppData, Ok(len)),
+        },
         BleOutbound::MusicControl(ctrl) => (
             rnlink::Business::NativeAppData,
             MusicMessage::Control(ctrl).encode(&mut buf),
@@ -1433,6 +1438,11 @@ async fn imu_task() {
                         post_os_event(OsEvent::TempleTap);
                     }
                 }
+            }
+
+            // (which asks for nothing with the display off)
+            if gyro_on {
+                hosted_head::read(now_ms, att.pitch_deg, att.roll_deg, body.accel_vec(), body.gyro_vec());
             }
 
             // Emit ImuMotion ONLY when the active app needs it, using a hysteretic
@@ -2313,6 +2323,7 @@ fn apply_os_event_shell(
         OsEvent::WakeGesture => shell.handle_input(ShellInput::WakeGesture, apps),
         OsEvent::ShakeSleep => shell.handle_input(ShellInput::ShakeSleep, apps),
         OsEvent::NodConfirm => shell.handle_input(ShellInput::NodConfirm, apps),
+        OsEvent::GlanceUp => shell.handle_input(ShellInput::GlanceUp, apps),
         OsEvent::TempleTap => shell.handle_input(ShellInput::TempleTap, apps),
         OsEvent::TempleTapAgain => shell.handle_input(ShellInput::TempleTapAgain, apps),
         OsEvent::MarkTaken(at) => shell.mark_taken(at),
@@ -3101,6 +3112,8 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
             pace::display_wanted();
         }
         IMU_NEED_MOTION_ATOMIC.store(need_motion, Ordering::Relaxed);
+        let hosted_motion = if should_power && shell.hosted_in_front() { apps.hosted.motion() } else { [0; 4] };
+        HOSTED_MOTION_ATOMIC.store(u32::from_le_bytes(hosted_motion), Ordering::Relaxed);
         let debug_hud = shell.system().debug_hud;
         update_diag(|s| {
             s.active_app = active_app.as_u8();

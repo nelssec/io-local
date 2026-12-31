@@ -104,7 +104,7 @@ final class HostedApps {
 
     private func add(_ data: Data) throws {
         let package = try HostedPackage(data)
-        let old = apps.firstIndex { $0.id == package.id }
+        let old = apps.firstIndex { $0.id == package.id }, before = old.map { apps[$0].package }
         guard old != nil || apps.count < HostedWire.maxApps else {
             throw HostedPackage.Problem(words: "The glasses list \(HostedWire.maxApps) apps at most. Remove one first.")
         }
@@ -125,6 +125,7 @@ final class HostedApps {
         notices.cancel(package.id)
         let lost = package.fields.contains { $0.kind == .secret } ? "what it was allowed has been cleared, and secrets have to be typed again unless the same key signed it" : "what it was allowed has been cleared"
         message = "\(package.name) \(old == nil ? "added" : "replaced; \(lost)")." + (package.homeRefused.isEmpty ? "" : " It names \(package.homeRefused.joined(separator: ", ")). \(HostedPackage.homeWords)")
+        message? += package.asksWords(old: before)
         LinkJournal.note("app \(package.id) \(package.version): \(old == nil ? "added" : "replaced")")
         sort()
         changed()
@@ -249,6 +250,25 @@ final class HostedApps {
         LinkJournal.note("app \(id): notices \(on ? "allowed" : "no longer allowed")")
     }
 
+    /// Asked for here, with Lens on the screen: iOS's leave for the position, and that Lens may listen at all.
+    func allowSense(_ id: String, _ sense: HostedSense, _ on: Bool) {
+        change(id) { if on { $0.senses.insert(sense.rawValue) } else { $0.senses.remove(sense.rawValue) } }
+        LinkJournal.note("app \(id): \(sense.permission) \(on ? "allowed" : "no longer allowed")")
+        guard on else { return }
+        switch sense {
+        case .location: Navigator.shared.askLeave()
+        // Without the compass it comes from the way the phone moves.
+        case .heading: if !CompassKeeper.shared.setUp { Navigator.shared.askLeave() }
+        case .listen: if !ListeningConsent.agreed() { ListeningAsk.shared.ask() }
+        case .motion: break
+        }
+    }
+
+    /// Whether its switch is on at this moment.
+    func may(_ id: String, _ sense: HostedSense) -> Bool {
+        apps.first { $0.id == id }.map { $0.package.wants(sense) && $0.allowed.senses.contains(sense.rawValue) } ?? false
+    }
+
     /// In the glasses' own line on the dashboard; and as a notification of Lens, which they show like any other app's
     /// also with the display off. iOS is not asked for leave for that here: only leave given before is used.
     private static func show(_ notice: HostedNotice) {
@@ -333,7 +353,8 @@ final class HostedApps {
             hosts: app.allowed.hosts,
             homes: Dictionary(uniqueKeysWithValues: package.named(app.settings).compactMap { home in app.allowed.home[home.origin].map { (home, $0) } }),
             settings: app.settings, storage: storage(app.id), lists: lists(app.id), calendar: package.wantsCalendar && app.allowed.calendar ? next : nil,
-            notice: package.wantsNotice && app.allowed.notices ? leaves : nil
+            notice: package.wantsNotice && app.allowed.notices ? leaves : nil,
+            senses: Set(package.senses.filter { app.allowed.senses.contains($0.rawValue) }), sources: LensSenses.sources(package.id)
         )
     }
 }

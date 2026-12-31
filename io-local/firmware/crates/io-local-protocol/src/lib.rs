@@ -35,6 +35,7 @@
 pub mod alarms;
 pub mod alerts;
 pub mod hosted;
+pub mod hosted_motion;
 pub mod mirror;
 pub mod music;
 pub mod notify;

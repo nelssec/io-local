@@ -67,7 +67,10 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
         locator.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locator.activityType = .automotiveNavigation
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
-            Task { @MainActor in await Navigator.shared.resume() }
+            Task { @MainActor in
+                Navigator.shared.followWatchers()
+                await Navigator.shared.resume()
+            }
         }
         Task { @MainActor in await Navigator.shared.resume() }
     }
@@ -218,19 +221,14 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
             return
         }
         if again == nil { PlaceSearch.remember(query) }
-        locator.allowsBackgroundLocationUpdates = true
-        locator.pausesLocationUpdatesAutomatically = false
-        locator.desiredAccuracy = kCLLocationAccuracyBestForNavigation
-        locator.distanceFilter = kCLDistanceFilterNone
-        locator.startUpdatingLocation()
+        track(true)
         state = .driving
         remember()
         update(here)
     }
 
     func stop() {
-        locator.stopUpdatingLocation()
-        locator.allowsBackgroundLocationUpdates = false
+        track(false)
         target = nil
         path = []
         steps = []
@@ -431,8 +429,7 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
     /// The position is still taken for these minutes, roughly: to see them go on, and because without it iOS would put
     /// Lens to rest with the route still on the glasses.
     private func arrive(_ here: NavMap.Place) {
-        locator.desiredAccuracy = kCLLocationAccuracyHundredMeters
-        locator.distanceFilter = 50
+        if watchers.isEmpty { sharp(false) }
         arrival = Arrival(at: here, time: Date())
         leaving = Task {
             for wait in [Arrival.said, Arrival.ends - Arrival.said] {
@@ -531,6 +528,68 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
 
     // MARK: Location
 
+    /// Whether positions are coming in, one after another.
+    @ObservationIgnored private var tracking = false
+    /// Apps on the glasses that may have the position and are open there (`LensSenses`).
+    @ObservationIgnored private var watchers: [UUID: @MainActor (Result<CLLocation, HostedRefusal>) -> Void] = [:]
+
+    private func track(_ on: Bool) {
+        // At the end of a route an app may still want them.
+        let on = on || (tracking && !watchers.isEmpty)
+        tracking = on
+        if on {
+            locator.allowsBackgroundLocationUpdates = true
+            locator.pausesLocationUpdatesAutomatically = false
+            sharp(true)
+            locator.startUpdatingLocation()
+        } else {
+            locator.stopUpdatingLocation()
+            locator.allowsBackgroundLocationUpdates = false
+        }
+    }
+
+    /// Every position, as good as it gets; or only roughly, for the minutes after arriving.
+    private func sharp(_ on: Bool) {
+        locator.desiredAccuracy = on ? kCLLocationAccuracyBestForNavigation : kCLLocationAccuracyHundredMeters
+        locator.distanceFilter = on ? kCLDistanceFilterNone : 50
+    }
+
+    func askLeave() {
+        if locator.authorizationStatus == .notDetermined { locator.requestWhenInUseAuthorization() }
+    }
+
+    /// Tell `tell` each position until `unwatch`. Lens has leave for the position only "while using the app": iOS lets it begin
+    /// only with Lens open, and go on from there with the phone locked. When it cannot begin, `tell` is told why.
+    func watch(_ id: UUID, _ tell: @escaping @MainActor (Result<CLLocation, HostedRefusal>) -> Void) {
+        watchers[id] = tell
+        followWatchers()
+    }
+
+    func unwatch(_ id: UUID) {
+        watchers[id] = nil
+        guard watchers.isEmpty, tracking, state != .driving else { return }
+        guard arrival == nil else { return sharp(false) }
+        track(false)
+        // To stop calls off a single position asked for as well, and someone may be waiting for one.
+        if waiting != nil { locator.requestLocation() }
+    }
+
+    private func followWatchers() {
+        guard !watchers.isEmpty else { return }
+        switch locator.authorizationStatus {
+        case .authorizedWhenInUse, .authorizedAlways: break
+        case .notDetermined: return refuseWatchers("Open Lens on your phone and allow it your location.")
+        default: return refuseWatchers("Lens may not use your location. Allow it in the phone's Settings, Privacy & Security, Location Services.")
+        }
+        guard !tracking else { return sharp(true) }
+        guard UIApplication.shared.applicationState != .background else { return refuseWatchers("Open Lens on your phone once, then your position comes.") }
+        track(true)
+    }
+
+    private func refuseWatchers(_ words: String) {
+        for tell in watchers.values { tell(.failure(HostedRefusal(words: words))) }
+    }
+
     private func locate() async -> CLLocation? {
         if locator.authorizationStatus == .notDetermined { locator.requestWhenInUseAuthorization() }
         if let recent = locator.location, recent.timestamp.timeIntervalSinceNow > -20 { return recent }
@@ -551,8 +610,13 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
             answer(last)
             if running { Travel.shared.fix(last) }
             update(last)
+            for tell in watchers.values { tell(.success(last)) }
             leave(last)
         }
+    }
+
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        Task { @MainActor in followWatchers() }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {

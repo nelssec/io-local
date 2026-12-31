@@ -571,7 +571,10 @@ turn, when nobody has spoken for six seconds. A question ends the turn after 2.5
 - The reply to `POST /api/proactive` carries `pending`, a number, when something is still being made. With turns, all
   sentences of a turn give the same number, and `askIn` says in how many ms the turn ends if nobody speaks.
   `GET /api/proactive/later/<number>` answers when it is done, so the phone asks once for a turn.
-- `DELETE` on the same address is for when listening is paused. No card is made of the turn under way, and requests that wait
+- `POST /api/wake` takes the first second or two of a sentence the wearer is still saying and answers `called`, whether it
+  begins with the wake phrase, and `more`, whether a longer start is worth sending. Lens then shows the box at once. Nothing
+  is kept of it: the question is found in the whole sentence, as ever. `?quiet=1` says the speaker has paused.
+- `DELETE` on `/api/proactive/later/<number>` is for when listening is paused. No card is made of the turn under way, and requests that wait
   end at once.
 - Cards, answer lines, reminders and timers stay on the relay until the phone has them (`handover.mjs`). If the connection
   closes before the reply is out, they go with the next one. A phone that sends `?got=` with the `ids` it has had is also

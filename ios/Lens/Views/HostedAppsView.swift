@@ -28,7 +28,7 @@ struct HostedAppsView: View {
                     Button("Add \(app.name)", systemImage: "plus") { Task { await store.fetch(app) } }
                 }
             } header: { Text("Add an app") } footer: {
-                Text("An app is an .rpk file. Its script runs here in Lens, and the glasses only draw what it sends. It has no network unless you allow an address below. It can never use the microphone, contacts, photos or your location. Hosts in China and hosts of RayNeo or TCL are always refused.")
+                Text("An app is an .rpk file. Its script runs here in Lens, and the glasses only draw what it sends. It has no network unless you allow an address below. It gets your position, the way you face or words said near you only if you switch that on below. It can never get sound, contacts or photos, and Lens never uses this iPhone's microphone. Hosts in China and hosts of RayNeo or TCL are always refused.")
             }
 
             ForEach(store.apps) { app in section(app) }
@@ -78,6 +78,7 @@ struct HostedAppsView: View {
                     Text("It can leave one short notice, for a time or for when your glasses connect again. The app does not run for it. All apps together show \(HostedNotices.anHour) an hour at most.").font(.footnote).foregroundStyle(Theme.dim)
                 }
             }
+            HostedSenseRows(app: app)
             ForEach(package.hosts, id: \.self) { host in
                 Toggle("Reach \(host)", isOn: Binding(get: { app.allowed.hosts.contains(host) }, set: { store.allow(app.id, host: host, $0) }))
             }
@@ -109,7 +110,7 @@ struct HostedAppsView: View {
             if let printed = store.printed[app.id], !printed.isEmpty {
                 DisclosureGroup("What it printed") {
                     Text(printed.joined(separator: "\n")).font(Theme.readout(.caption)).textSelection(.enabled)
-                    Text("Not in Lens's log, because the app holds a secret.").font(.footnote).foregroundStyle(Theme.dim)
+                    Text("Not in Lens's log, because the app holds a secret or may get your position, heading or words.").font(.footnote).foregroundStyle(Theme.dim)
                 }
             }
             SavedRow(id: app.id, running: status(app.id))

@@ -28,6 +28,9 @@ struct SpokenPrompt {
 
     enum State: Sendable, Equatable { case opening, listening, said, nobody, closed }
 
+    /// The longest it may run, counted from when the microphone was open.
+    var most = SpokenPrompt.longest
+
     private var openAt: Double?
     private var held = 0.0
     private var cameAt = 0.0
@@ -40,7 +43,7 @@ struct SpokenPrompt {
         guard spoke else { return at - openAt >= Self.nobody ? .nobody : .listening }
         if seconds != held { (held, cameAt) = (seconds, at) }
         let still = at - cameAt
-        let over = quiet >= Self.pause || (quiet >= Self.ended.quiet && still >= Self.ended.still) || still >= Self.stalled || at - openAt >= Self.longest
+        let over = quiet >= Self.pause || (quiet >= Self.ended.quiet && still >= Self.ended.still) || still >= Self.stalled || at - openAt >= most
         return over ? .said : .listening
     }
 

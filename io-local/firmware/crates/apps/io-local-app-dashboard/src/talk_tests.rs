@@ -129,7 +129,9 @@ fn a_turn_stops_listening_for_more_and_holding_the_crown_begins_a_new_topic() {
     assert_eq!(glasses.down(), [action(Kind::DiscardDraft, 0, 0, 0)]);
     assert_eq!(glasses.footer(), "Stopped.");
     update_feed(FIELD_VOICE, b"idle");
+    assert_eq!(glasses.app.hold_use(), HoldUse::NewTopic);
     assert!(glasses.app.held());
+    assert_eq!(glasses.app.hold_use(), HoldUse::FirstScreen);
     assert_eq!(wait(&mut glasses, 100), [action(Kind::Listen, talk::AFRESH, 0, 0)]);
     // Held once more there is nothing to forget: the shell takes it home as from any page.
     assert!(!glasses.app.held());

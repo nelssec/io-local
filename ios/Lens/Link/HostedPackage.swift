@@ -54,14 +54,14 @@ struct HostedPackage: Sendable, Equatable {
     let script: String
     let signer: Signer
 
-    /// The two permissions there are to give: the next calendar entries, and a notice shown when it is closed.
+    /// Two of the permissions there are to give: the next calendar entries, and a notice shown when it is closed. The others are `HostedSense`.
     static let calendar = "iolocal.calendar", notice = "iolocal.notice"
     var wantsCalendar: Bool { permissions.contains(Self.calendar) }
     var wantsNotice: Bool { permissions.contains(Self.notice) }
     /// Every address at home the owner may let it reach: the manifest's, and those filled in.
     func named(_ settings: HostedSettings) -> Set<HostedHome> { settings.homes.union(homes) }
     /// Permissions asked for that Lens does not offer: the app runs without them.
-    var notOffered: [String] { permissions.filter { $0 != Self.calendar && $0 != Self.notice } }
+    var notOffered: [String] { permissions.filter { $0 != Self.calendar && $0 != Self.notice && !HostedSense.permissions.contains($0) } }
 
     init(_ file: Data) throws {
         let zip = try HostedZip(file)

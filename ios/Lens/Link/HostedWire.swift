@@ -26,6 +26,10 @@ enum HostedWire {
         /// Steps of the crown, below zero for up.
         case turn(session: UInt8, steps: Int)
         case press(session: UInt8)
+        case moved(session: UInt8, HostedMotion.Kinds)
+        /// What the glasses look out for from now on: the answer to `motion`.
+        case motion(session: UInt8, HostedMotion)
+        case samples(session: UInt8, HostedMotion.Samples)
         case status(session: UInt8, shown: UInt16, gap: Int, note: Note)
         /// From the glasses' ordinary status: whether the display is on, and the app on it.
         case display(on: Bool, app: UInt8)
@@ -60,6 +64,7 @@ enum HostedWire {
 
     static func keepalive(session: UInt8) -> Data { Data(head + [3, session]) }
     static func close(session: UInt8) -> Data { Data(head + [4, session]) }
+    static func motion(_ what: HostedMotion, session: UInt8) -> Data { Data(head + [5, session, what.kinds.rawValue, what.rate]) }
 
     // MARK: From the glasses
 
@@ -76,6 +81,10 @@ enum HostedWire {
         case (0x11, 6): return .open(id: UInt16(b[3]) | UInt16(b[4]) << 8, session: b[5])
         case (0x12, 6) where b[4] == 1: return .turn(session: b[3], steps: Int(Int8(bitPattern: b[5])))
         case (0x12, 6) where b[4] == 2: return .press(session: b[3])
+        case (0x12, 6) where b[4] == 3: return .moved(session: b[3], .nod)
+        case (0x12, 6) where b[4] == 4: return .moved(session: b[3], .glance)
+        case (0x15, HostedMotion.Samples.bytes) where b[10] == 5: return .samples(session: b[3], .init(b))
+        case (0x14, 6): return .motion(session: b[3], .init(kinds: .init(rawValue: b[4]), rate: b[5]))
         case (0x13, 9):
             guard let note = Note(rawValue: b[8]) else { return nil }
             return .status(session: b[3], shown: UInt16(b[4]) | UInt16(b[5]) << 8, gap: Int(b[6]) | Int(b[7]) << 8, note: note)

@@ -259,7 +259,7 @@ enum HostedErrand {
         let (events, sink) = AsyncStream.makeStream(of: HostedSandbox.Event.self)
         let sandbox = HostedSandbox(package, grants: grants, wires: wires) { event in
             switch event {
-            case .frame: break
+            case .frame, .listening, .motion: break
             case .log, .console: log(event)
             case .answer, .ended: sink.yield(event)
             }

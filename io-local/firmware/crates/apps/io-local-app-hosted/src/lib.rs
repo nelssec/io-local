@@ -5,8 +5,9 @@
 //! ([`io_local_protocol::hosted`]).
 //!
 //! The glasses stay in charge:
-//! - an app is given turns of the crown and single presses, and nothing else exists to give
-//!   it: double press, long press and shake never leave the shell;
+//! - an app is given turns of the crown and single presses, and nods or glances up if it asked
+//!   (Lens lets it ask only when its owner allowed that). Nothing else exists to give it: double
+//!   press, long press and shake never leave the shell;
 //! - banners are drawn over an app by the shell, as over any other;
 //! - an app that says nothing for [`SILENCE_S`] is closed, and the display's own idle time-out
 //!   runs as ever, so a forgotten app cannot hold the display on;
@@ -24,6 +25,7 @@ use io_local_protocol::hosted::{
     self, Align, FRAME_PART_BYTES, HostedApp, HostedInput, HostedMessage, HostedReply, MAX_APPS,
     MAX_FRAME_BYTES, Op, Ops, StatusNote, Tone,
 };
+use io_local_protocol::hosted_motion::RATES;
 use io_local_ui::motion::MotionPolicy;
 use io_local_ui::stroke::{draw_numerals, numeral_stroke};
 use io_local_ui::{
@@ -81,6 +83,10 @@ pub struct HostedAppHost {
     /// The phone is owed an answer.
     owes: Option<StatusNote>,
     connected: bool,
+    /// The movements of the head the open app asked to be told of ([`hosted::NODS`] and so on).
+    events: u8,
+    /// Raw samples a second it asked for: one of `hosted_motion::RATES`, or 0.
+    rate: u8,
 }
 
 impl Default for HostedAppHost {
@@ -107,6 +113,8 @@ impl HostedAppHost {
             gap_ms: GAP_FULL_MS,
             owes: None,
             connected: false,
+            events: 0,
+            rate: 0,
         }
     }
 
@@ -142,7 +150,18 @@ impl HostedAppHost {
         }
     }
 
+    /// The movements of the head to look out for while this is in front.
+    pub fn motion_events(&self) -> u8 {
+        self.motion()[1]
+    }
+
+    /// `session, events, raw samples a second, 0`: what is wanted while this is in front.
+    pub fn motion(&self) -> [u8; 4] {
+        if self.phase == Phase::Running { [self.session, self.events, self.rate, 0] } else { [0; 4] }
+    }
+
     fn to_list(&mut self) {
+        (self.events, self.rate) = (0, 0);
         self.phase = Phase::List;
         self.coming = Coming::Nothing;
         self.shown_len = 0;
@@ -370,7 +389,7 @@ impl IoLocalApp for HostedAppHost {
     }
 
     fn capabilities(&self) -> AppCapabilities {
-        AppCapabilities::default()
+        AppCapabilities { allow_nod_confirm: self.motion_events() & hosted::NODS != 0, ..Default::default() }
     }
 
     /// What an app on the phone does with a press cannot be taken back, and opening one tells the
@@ -399,6 +418,8 @@ impl IoLocalApp for HostedAppHost {
         let input = match input {
             AppInput::CrownRotate(steps) if steps != 0 => HostedInput::Turn(steps.clamp(-100, 100) as i8),
             AppInput::CrownPress | AppInput::TempleTap => HostedInput::Press,
+            AppInput::NodConfirm if self.events & hosted::NODS != 0 => HostedInput::Nod,
+            AppInput::GlanceUp if self.events & hosted::GLANCES_UP != 0 => HostedInput::GlanceUp,
             _ => return,
         };
         match (self.phase, input) {
@@ -407,7 +428,7 @@ impl IoLocalApp for HostedAppHost {
                 self.selected = (self.selected as i32 + steps as i32).clamp(0, last) as u8;
             }
             (Phase::List, HostedInput::Press) => self.open(cmds),
-            (Phase::Opening, _) => {}
+            (Phase::List | Phase::Opening, _) => {}
             (Phase::Running, input) => {
                 let _ = cmds.push(ShellCmd::SendHosted(HostedReply::Input { session: self.session, input }));
             }
@@ -429,6 +450,12 @@ impl IoLocalApp for HostedAppHost {
                 self.part(*rev, *index, *count, *total, data);
             }
             HostedMessage::Keepalive { session } if mine(session) => self.heard(),
+            HostedMessage::Motion { session, events, rate } if mine(session) => {
+                self.heard();
+                self.events = events & (hosted::NODS | hosted::GLANCES_UP);
+                self.rate = if RATES.contains(rate) { *rate } else { 0 };
+                let _ = cmds.push(ShellCmd::SendHosted(HostedReply::Motion { session: *session, events: self.events, rate: self.rate }));
+            }
             HostedMessage::Close { session } if mine(session) => {
                 self.to_list();
                 let _ = cmds.push(ShellCmd::CloseApp);

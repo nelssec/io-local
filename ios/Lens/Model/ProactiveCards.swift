@@ -139,6 +139,10 @@ final class ProactiveCards {
         var own: String?
         /// Its name on the phone's disk, where there is a relay to keep it for.
         var kept: String?
+        /// Which it was of those cut from the glasses' sound, what was heard of it, and when it was cut.
+        var cut = 0
+        var said = LiveMicrophone.Moment()
+        var ended = Date()
     }
 
     private enum Outcome {
@@ -164,6 +168,16 @@ final class ProactiveCards {
     @ObservationIgnored private var questions: Set<String> = []
     /// The line the relay also sends for the last call, for a Lens that has no box for it.
     @ObservationIgnored private var instead: String?
+
+    /// The start of a sentence is looked at for the wake phrase while the rest is still being said.
+    @ObservationIgnored private var look = WakeLook()
+    /// The last sentence whose reply has come: a look at its start has nothing to add.
+    @ObservationIgnored private var answeredCut = 0
+    /// The relay is too old for that: not asked again before then.
+    @ObservationIgnored private var noLooksUntil = Date.distantPast
+    /// The sentence whose start has put the box up already, and how long the last box took.
+    @ObservationIgnored private var boxedCut = 0
+    @ObservationIgnored private var lastBox: Int?
 
     /// What a sentence left to be finished, fetched once it is there.
     @ObservationIgnored private lazy var asks = makeAsks()
@@ -223,14 +237,51 @@ final class ProactiveCards {
         }
     }
 
-    /// One finished sentence, as a WAV file.
-    func sentence(_ audio: Data, own: String? = nil) {
+    /// A sentence is still being said. The first second or two of the wearer's own goes to the relay, which looks for the wake
+    /// phrase: the box then comes up at once. The question is still taken from the whole sentence.
+    func growing(_ microphone: LiveMicrophone, sentence cut: Int) {
+        guard Date() >= noLooksUntil, on, mayKeep, !ListeningPause.shared.touchedSentence, !VoiceFollow.shared.holdsBack,
+              GlassesLink.shared.connected, let relay = Relay.current, !BrainMode.isPhone else { return }
+        let now = microphone.moment
+        guard look.due(sentence: cut, seconds: now.seconds, quiet: now.quiet, own: { microphone.ownSoFar }) else { return }
+        let audio = microphone.wav(clear: false), asked = Date()
+        Task {
+            let found: Relay.Opening
+            do {
+                found = try await relay.opening(audio, paused: WakeLook.rested(now.quiet))
+            } catch {
+                if case RelayError.server(404, _) = error { noLooksUntil = Date().addingTimeInterval(600) }
+                return look.answered(sentence: cut, more: false)
+            }
+            look.answered(sentence: cut, more: found.more)
+            // Not when the whole sentence has been answered meanwhile, nor in a pause that has begun.
+            guard found.called, on, answeredCut < cut, !ListeningPause.shared.isPaused else { return }
+            boxedCut = cut
+            GlassesLink.shared.post(.live(kind: .called, text: "Listening...", onGlasses: timed("the start of the sentence", now, asked, Date())))
+        }
+    }
+
+    /// For the journal, once the glasses have the box: where the time went.
+    private func timed(_ by: String, _ said: LiveMicrophone.Moment, _ asked: Date, _ came: Date) -> @Sendable () -> Void {
+        { @Sendable in
+            let sent = Int64(asked.timeIntervalSince1970 * 1000)
+            let timing = WakeTiming(spoken: WakeTiming.since(said.saidFrom, sent), waited: WakeTiming.since(said.saidUntil, sent),
+                                    relay: Int(came.timeIntervalSince(asked) * 1000), shown: Int(Date().timeIntervalSince(came) * 1000))
+            Task { @MainActor in
+                ProactiveCards.shared.lastBox = timing.whole
+                LinkJournal.note("wake phrase, by \(by): \(timing.words)")
+            }
+        }
+    }
+
+    /// One finished sentence, as a WAV file. `cut` is its number among those cut from the glasses' sound.
+    func sentence(_ audio: Data, own: String? = nil, said: LiveMicrophone.Moment, cut: Int) {
         // One that began before a pause ended holds words said during it.
         guard on, mayKeep, !ListeningPause.shared.touchedSentence else { return }
         // A script being read aloud is not talk: no card, and not the day's text either.
         if VoiceFollow.shared.holdsBack { return }
         count += 1
-        var sentence = Sentence(number: count, audio: audio, meeting: MeetingRecorder.shared.listeningID, own: own)
+        var sentence = Sentence(number: count, audio: audio, meeting: MeetingRecorder.shared.listeningID, own: own, cut: cut, said: said)
         if Relay.current != nil, !MeetingRecorder.shared.recordingMeeting {
             // On the disk before it goes anywhere: nothing said is lost to a relay that is away.
             // (A meeting being recorded keeps its own sound: `PieceShelf`.)
@@ -262,7 +313,12 @@ final class ProactiveCards {
                 let outcome: Outcome
                 do {
                     if let id = sentence.kept, let relay = Relay.current {
-                        outcome = .reply(try await relay.proactive(sentence.audio, meeting: sentence.meeting, known: self.namedOnly, own: sentence.own, clip: id), meeting: sentence.meeting)
+                        let waited = WakeTiming.since(sentence.said.saidUntil, Int64(sentence.ended.timeIntervalSince1970 * 1000))
+                        // Said once of each box.
+                        let box = self.lastBox
+                        self.lastBox = nil
+                        outcome = .reply(try await relay.proactive(sentence.audio, meeting: sentence.meeting, known: self.namedOnly, own: sentence.own, clip: id,
+                                                                   waited: waited, box: box), meeting: sentence.meeting)
                         // Its words are in the day's transcript now, or there is no day to put them in.
                         self.keeper.answered(id)
                     } else {
@@ -278,11 +334,13 @@ final class ProactiveCards {
                     if let id = sentence.kept { RelayCall.hopeless(error) ? self.keeper.answered(id) : self.keeper.missed(id) }
                 }
                 self.sent -= 1
+                self.answeredCut = max(self.answeredCut, sentence.cut)
                 if case .reply(let reply, _) = outcome, reply.call != nil, reply.ignored != true {
                     // The wearer called: that is not kept waiting for what was said before it.
                     self.outcomes[sentence.number] = .leftOut
                     self.failures = 0
-                    self.show(reply)
+                    // Its start may have put the box up already; then that one was timed.
+                    self.show(reply, box: self.boxedCut == sentence.cut ? nil : self.timed("the whole sentence", sentence.said, sentence.ended, Date()))
                 } else {
                     self.outcomes[sentence.number] = outcome
                 }
@@ -314,7 +372,7 @@ final class ProactiveCards {
         }
     }
 
-    private func show(_ reply: Relay.Proactive) {
+    private func show(_ reply: Relay.Proactive, box: (@Sendable () -> Void)? = nil) {
         guard on, reply.ignored != true else {
             if !on, let pending = reply.pending { stopTurn(pending) }
             return
@@ -340,7 +398,7 @@ final class ProactiveCards {
         }
         if let call = reply.call, !ListeningPause.shared.isPaused {
             // A box over whatever the wearer is looking at, waking the display. The answer takes its place.
-            GlassesLink.shared.post(.live(kind: call.question.isEmpty ? .called : .asked, text: call.question.isEmpty ? "Listening..." : call.question))
+            GlassesLink.shared.post(.live(kind: call.question.isEmpty ? .called : .asked, text: call.question.isEmpty ? "Listening..." : call.question, onGlasses: box))
         }
         // While listening all day, the desktop's other lines and reminders come this way too.
         // (one of them the call that the box already shows: it may come with a later reply)

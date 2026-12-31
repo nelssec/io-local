@@ -261,6 +261,7 @@ fn an_app_is_given_turns_and_presses_and_nothing_else() {
     rig.input(AppInput::CrownPress);
     rig.input(AppInput::TempleTap);
     rig.input(AppInput::NodConfirm);
+    rig.input(AppInput::GlanceUp);
     rig.input(AppInput::ImuMotion { yaw_deg: 9.0, pitch_deg: 0.0, roll_deg: 0.0, yaw_rate_dps: 0.0, pitch_rate_dps: 0.0, dt_s: 0.02 });
     let input = |input| HostedReply::Input { session: 1, input };
     assert_eq!(rig.sent, [input(HostedInput::Turn(-3)), input(HostedInput::Press), input(HostedInput::Press)]);
@@ -271,6 +272,65 @@ fn an_app_is_given_turns_and_presses_and_nothing_else() {
     rig.input(AppInput::CrownPress);
     rig.input(AppInput::CrownRotate(2));
     assert_eq!(rig.sent.len(), 1);
+}
+
+#[test]
+fn an_app_is_told_only_of_the_movements_it_asked_for_and_only_while_it_is_open() {
+    let input = |input| HostedReply::Input { session: 1, input };
+    let both = |rig: &mut Rig| {
+        rig.sent.clear();
+        rig.input(AppInput::NodConfirm);
+        rig.input(AppInput::GlanceUp);
+        rig.sent.clone()
+    };
+    let mut rig = Rig::running();
+    assert_eq!((rig.host.motion_events(), rig.host.capabilities().allow_nod_confirm), (0, false));
+    // For another opening: not taken, and not answered.
+    rig.say(HostedMessage::Motion { session: 2, events: 3, rate: 0 });
+    assert_eq!((rig.host.motion_events(), rig.sent.len()), (0, 0));
+    rig.say(HostedMessage::Motion { session: 1, events: hosted::NODS, rate: 0 });
+    assert_eq!(rig.sent, [HostedReply::Motion { session: 1, events: hosted::NODS, rate: 0 }]);
+    assert!(rig.host.capabilities().allow_nod_confirm);
+    assert_eq!(both(&mut rig), [input(HostedInput::Nod)]);
+    // What these glasses do not know is left out of the answer.
+    rig.say(HostedMessage::Motion { session: 1, events: 0xF0 | hosted::GLANCES_UP, rate: 0 });
+    assert_eq!(rig.sent.last(), Some(&HostedReply::Motion { session: 1, events: hosted::GLANCES_UP, rate: 0 }));
+    assert!(!rig.host.capabilities().allow_nod_confirm);
+    assert_eq!(both(&mut rig), [input(HostedInput::GlanceUp)]);
+    rig.say(HostedMessage::Motion { session: 1, events: 0, rate: 0 });
+    assert_eq!(both(&mut rig), []);
+
+    // Closed or left: the next one has to ask for itself.
+    rig.say(HostedMessage::Motion { session: 1, events: 3, rate: 0 });
+    rig.host.on_exit();
+    assert_eq!((rig.host.motion_events(), both(&mut rig).len()), (0, 0));
+    rig.input(AppInput::CrownPress);
+    rig.say(HostedMessage::Motion { session: 2, events: 3, rate: 0 });
+    // Asked before its first screen: from when that is up.
+    assert_eq!((rig.host.motion_events(), both(&mut rig).len()), (0, 0));
+    rig.send(2, 1, &screen(1));
+    rig.wait(10);
+    assert_eq!((rig.host.motion_events(), both(&mut rig).len()), (3, 2));
+    rig.say(HostedMessage::Close { session: 2 });
+    assert_eq!(rig.host.motion_events(), 0);
+}
+
+#[test]
+fn raw_samples_are_wanted_at_a_known_rate_for_the_open_app_alone() {
+    let mut rig = Rig::running();
+    for (asked, given) in [(0, 0), (10, 10), (25, 25), (50, 50), (51, 0), (200, 0)] {
+        rig.say(HostedMessage::Motion { session: 1, events: 0, rate: asked });
+        assert_eq!(rig.host.motion(), [1, 0, given, 0]);
+        assert_eq!(rig.sent.last(), Some(&HostedReply::Motion { session: 1, events: 0, rate: given }));
+    }
+    rig.say(HostedMessage::Motion { session: 1, events: 1, rate: 50 });
+    assert_eq!(rig.host.motion(), [1, 1, 50, 0]);
+    rig.host.on_exit();
+    assert_eq!(rig.host.motion(), [0; 4]);
+    rig.input(AppInput::CrownPress);
+    rig.send(2, 1, &screen(1));
+    rig.wait(10);
+    assert_eq!(rig.host.motion(), [2, 0, 0, 0], "the next one had not asked");
 }
 
 #[test]

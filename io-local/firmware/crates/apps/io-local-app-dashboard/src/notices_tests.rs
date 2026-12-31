@@ -212,9 +212,12 @@ fn a_long_press_clears_the_list_and_the_next_one_goes_home() {
     let mut glasses = list(&[said(1, "Jo", "one"), said(2, "Jo", "two")]);
     assert_eq!(glasses.footer(), "Press: open - hold: clear all");
     glasses.press();
+    assert_eq!(glasses.app.hold_use(), HoldUse::FirstScreen);
     assert!(!glasses.app.held(), "not while one is open");
     glasses.press();
+    assert_eq!(glasses.app.hold_use(), HoldUse::ClearAll);
     assert!(glasses.app.held());
+    assert_eq!(glasses.app.hold_use(), HoldUse::FirstScreen);
     assert_eq!((glasses.app.view(), board().notices().len(), board().unread()), (View::Notices, 0, 0));
     assert!(!glasses.app.held());
     let sys = glasses.sys.clone();

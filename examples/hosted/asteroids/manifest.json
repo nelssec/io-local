@@ -1,0 +1,14 @@
+{
+  "package": "local.example.asteroids",
+  "version": "1.0.0",
+  "name": "Asteroids",
+  "iolocalIcon": "look-around",
+  "permissions": [],
+  "networkHosts": ["api.nasa.gov"],
+  "settings": [
+    { "key": "key", "label": "NASA API key", "kind": "secret", "required": true,
+      "help": "Type DEMO_KEY for a first try. It allows only a few requests an hour. You can get your own free key at api.nasa.gov." },
+    { "key": "days", "label": "Days to look ahead", "kind": "number", "min": 1, "max": 7, "step": 1, "default": 3 },
+    { "key": "near", "label": "Closer than, in distances to the Moon", "kind": "number", "min": 1, "max": 200, "step": 1, "default": 50 }
+  ]
+}

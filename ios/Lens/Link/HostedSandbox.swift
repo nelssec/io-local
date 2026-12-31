@@ -2,8 +2,8 @@ import Foundation
 import WebKit
 
 /// One hosted app, running, with nothing to reach but the calls of `HostedPrelude`. It has no
-/// network, no microphone, no files, no contacts, no photos and no location, because nothing
-/// hands it any; the calendar and named hosts are there only when the owner gave them.
+/// network, no microphone, no files, no contacts and no photos, because nothing hands it any; the
+/// calendar, named hosts, the position and words heard (`HostedSense`) are there only when the owner gave them.
 ///
 /// The app runs in a web view that is never shown, in a worker of that page, and so in a process
 /// of its own that iOS runs beside Lens. That is what stops an app that never comes to an end:
@@ -19,8 +19,12 @@ final class HostedSandbox: @unchecked Sendable {
     enum Event: Sendable, Equatable {
         case frame(Data)
         case log(String)
-        /// Words of an app that has been handed a secret: for the owner to see, and for no log.
+        /// Words of an app that has been handed a secret, or may be told of `HostedSense`: for the owner to see, and for no log.
         case console(String)
+        /// A listening session opened or closed the microphone: see `isListening`.
+        case listening
+        /// What the app asks to be told of the head's movements has changed: see `motion`.
+        case motion
         /// It is over, and why, in words to show; `nil` when the app or Lens closed it.
         case ended(String?)
         /// What came of an errand: a line in the app's own words, and whether it went well.
@@ -50,6 +54,9 @@ final class HostedSandbox: @unchecked Sendable {
         var calendar: (@Sendable (Int) -> [Entry])?
         /// Leaves a notice with Lens (`HostedNotices.ask`); absent when the app may not.
         var notice: (@MainActor @Sendable (String) -> String)?
+        /// What is switched on of `HostedSense`, and where it comes from.
+        var senses: Set<HostedSense> = []
+        var sources: HostedSources?
     }
 
     /// The longest an app may work at one go, and while it starts. Waiting for Lens is not counted.
@@ -77,6 +84,7 @@ final class HostedSandbox: @unchecked Sendable {
         var value: Double = 0
         var text = ""
         var limit = HostedSandbox.callSeconds
+        var message: HostedSenser.Message?
     }
 
     private let package: HostedPackage
@@ -107,6 +115,16 @@ final class HostedSandbox: @unchecked Sendable {
     /// Secrets it was handed. Once it has one, it is taken to have it for good.
     @MainActor private var secrets: Set<String> = []
     @MainActor private var logged: (minute: Int, lines: Int) = (0, 0)
+    @MainActor private var senser: HostedSenser?
+    /// It is working on a press of the wearer's, and has not used that to listen.
+    @MainActor private var pressing = false
+    private let earLock = NSLock()
+    private var earOpen = false
+    /// Whether the app has the microphone now: each of its screens then has Lens's mark (`HostedMark`).
+    var isListening: Bool { earLock.withLock { earOpen } }
+    private var moves = HostedMotion.none
+    /// What the glasses are to look out for, for this app.
+    var motion: HostedMotion { earLock.withLock { moves } }
 
     /// `wires` stands in for the network in tests.
     init(_ package: HostedPackage, grants: Grants = Grants(), wires: HostedWires = .init(), report: @escaping @Sendable (Event) -> Void) {
@@ -115,12 +133,13 @@ final class HostedSandbox: @unchecked Sendable {
         let named = package.named(grants.settings)
         let leave = HostedFetch.Leave(manifest: Set(package.hosts), approved: Set(package.hosts).intersection(grants.hosts), named: named, homes: grants.homes.filter { named.contains($0.key) })
         network = leave.isEmpty ? nil : HostedFetch(app: package.id, leave: leave, wires: wires) { report(.log($0)) }
-        if grants.settings.holdsSecret { network?.keepNamesOut() }
+        if grants.settings.holdsSecret || !grants.senses.isEmpty { network?.keepNamesOut() }
     }
 
     /// One that is let go without a word ends as well.
     deinit {
         network?.close()
+        if let senser { DispatchQueue.main.async { senser.end() } }
         if let room { DispatchQueue.main.async { room.close() } }
     }
 
@@ -129,9 +148,13 @@ final class HostedSandbox: @unchecked Sendable {
         DispatchQueue.main.async { MainActor.assumeIsolated(work) }
     }
 
-    func start() { onMain { self.begin() } }
+    /// `onGlasses`: it is on their display, and only there is it told anything of `HostedSense`.
+    func start(onGlasses: Bool = false) { onMain { self.begin(onGlasses) } }
     func turn(_ steps: Int) { onMain { self.ask(Call(name: "turn", value: Double(steps))) } }
     func press() { onMain { self.ask(Call(name: "press")) } }
+    func moved(_ kind: HostedMotion.Kinds) { onMain { self.senser?.moved(kind) } }
+    func moved(_ samples: HostedMotion.Samples) { onMain { self.senser?.moved(samples) } }
+    func noMotion(_ why: String) { onMain { self.senser?.noMotion(why) } }
 
     /// Something the form on the phone asks for (`HostedErrand`).
     func errand(_ what: HostedErrand.What, _ key: String) {
@@ -163,6 +186,7 @@ final class HostedSandbox: @unchecked Sendable {
             self.grants.storage?.flush()
             for id in self.timers.keys { self.timers[id]?.work?.cancel() }
             self.ask(Call(name: "pause"))
+            self.senser?.leave()
         }
     }
 
@@ -172,11 +196,13 @@ final class HostedSandbox: @unchecked Sendable {
             self.paused = false
             for (id, timer) in self.timers { self.arm(id, timer.wait) }
             self.ask(Call(name: "resume"))
+            self.senser?.back()
         }
     }
 
     func stop() {
         onMain {
+            self.senser?.end()
             guard self.ready else { return self.end(nil) }
             self.ask(Call(name: "stop"))
         }
@@ -187,9 +213,18 @@ final class HostedSandbox: @unchecked Sendable {
 
     // MARK: On the main thread
 
-    @MainActor private func begin() {
+    @MainActor private func begin(_ onGlasses: Bool) {
         guard !begun, !ended else { return }
         begun = true
+        senser = HostedSenser(package, on: grants.senses, sources: grants.sources, front: onGlasses && !paused, give: { [weak self] in self?.take($0) }, motion: { [weak self] new in
+            guard let self else { return }
+            earLock.withLock { self.moves = new }
+            report(.motion)
+        }) { [weak self] open in
+            guard let self else { return }
+            earLock.withLock { self.earOpen = open }
+            report(.listening)
+        }
         secrets.formUnion(grants.settings.secrets)
         let meta: [String: Any] = [
             "id": package.id, "name": package.name, "version": package.version,
@@ -228,25 +263,37 @@ final class HostedSandbox: @unchecked Sendable {
         next()
     }
 
+    @MainActor private func take(_ message: HostedSenser.Message) {
+        // Only the newest: one that waited behind it is old by now.
+        if message.event { waiting.removeAll { $0.message?.event == true && $0.message?.sense == message.sense } }
+        ask(Call(name: "sense", text: message.text, message: message))
+    }
+
     /// Hand the app the next thing to do, when it is done with the last.
     @MainActor private func next() {
         guard ready, !busy, !ended, !waiting.isEmpty, let room else { return }
-        let call = waiting.removeFirst()
+        var call = waiting.removeFirst()
         if call.name == "fire" {
             // Stopped, or off the display, since it was due.
             guard !paused, timers.removeValue(forKey: Int(call.value)) != nil else { return next() }
         }
+        if let message = call.message, let sense = message.sense, paused || senser?.may(sense) != true {
+            // Off the display, or no longer allowed, since it came.
+            guard let instead = message.instead else { return next() }
+            call.text = instead
+        }
         busy = true
+        pressing = call.name == "press"
         trouble = nil
         turn += 1
         watch(turn, seconds: Self.stuckSeconds) { $0.stuck() }
-        room.work(call.name, call.value, call.text) { [weak self] done in self?.back(call, done) }
+        room.work(call.name, call.value, call.text) { [weak self, call] done in self?.back(call, done) }
     }
 
     /// The app has done what it was handed, and all that came of it.
     @MainActor private func back(_ call: Call, _ done: HostedRoom.Done?) {
         guard !ended else { return }
-        busy = false
+        (busy, pressing) = (false, false)
         turn += 1
         guard let done else { return gone() }
         if done.work > call.limit { return end(Self.tooLong) }
@@ -309,6 +356,7 @@ final class HostedSandbox: @unchecked Sendable {
         ended = true
         for timer in timers.values { timer.work?.cancel() }
         (timers, waiting) = ([:], [])
+        senser?.end()
         network?.close()
         grants.storage?.flush()
         room?.close()
@@ -323,8 +371,9 @@ final class HostedSandbox: @unchecked Sendable {
         guard !ended else { return reply("!The app is over.") }
         switch kind {
         case "draw":
+            let spare = grants.senses.contains(.listen)
             work(reply) {
-                do { return ("", try Self.picture(text)) } catch let problem as HostedCanvas.Problem {
+                do { return ("", try Self.picture(text, spare: spare)) } catch let problem as HostedCanvas.Problem {
                     return ("!Not drawn: \(problem.words).", nil)
                 } catch { return ("!Not drawn.", nil) }
             }
@@ -374,7 +423,7 @@ final class HostedSandbox: @unchecked Sendable {
             logged = logged.minute == minute ? (minute, logged.lines + 1) : (minute, 1)
             if logged.lines <= Self.logLinesAMinute {
                 let words = GlassesWire.text(text, bytes: 300)
-                report(secrets.isEmpty ? .log("app \(package.id): \(words)") : .console(words))
+                report(secrets.isEmpty && grants.senses.isEmpty ? .log("app \(package.id): \(words)") : .console(words))
             }
             return ""
         case "timer":
@@ -386,6 +435,10 @@ final class HostedSandbox: @unchecked Sendable {
             if let id = Int(text) { timers.removeValue(forKey: id)?.work?.cancel() }
             return ""
         case "fetch": return request(text)
+        case "sense":
+            let pressed = pressing
+            if text.hasPrefix("start") { pressing = false }
+            return senser?.ask(text, pressed: pressed) ?? "!The app is over."
         case "done":
             report(.answer(String(text.prefix(500)), number == 1))
             return ""
@@ -451,7 +504,8 @@ final class HostedSandbox: @unchecked Sendable {
     }
 
     /// The commands of `iolocal.draw`, as the prelude lists them, as a screen for the glasses.
-    static func picture(_ json: String) throws -> Data {
+    /// `spare`: it has to leave room for the microphone's mark.
+    static func picture(_ json: String, spare: Bool = false) throws -> Data {
         guard json.utf8.count <= 256 * 1024, let ops = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [[Any]] else {
             throw HostedCanvas.Problem(words: "the drawing cannot be read")
         }
@@ -503,7 +557,9 @@ final class HostedSandbox: @unchecked Sendable {
             default: throw HostedCanvas.Problem(words: "there is no such drawing command")
             }
         }
-        return canvas.data
+        let data = canvas.data
+        if spare { try HostedMark.draw(on: &canvas) }
+        return data
     }
 }
 

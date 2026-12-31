@@ -441,6 +441,9 @@ actor PhoneMind {
         return language.map { LiveHearing($0, parts, words: words) }
     }
 
+    /// The same for one thing said in the wearer's own language, with nothing translated.
+    func listen(words: @escaping @Sendable (String) -> Void) -> LiveHearing { LiveHearing(parts.settings().language, parts, words: words) }
+
     private func translated(_ sentence: HeardSentence, _ how: TranslateOptions, _ own: String?, _ hearing: LiveHearing?,
                             _ told: @escaping @Sendable (String) -> Void) async throws -> JSONValue {
         if how.partial, let hearing { return try await draft(hearing) }

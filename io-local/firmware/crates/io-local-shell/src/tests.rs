@@ -1,7 +1,7 @@
 use heapless::String;
 use io_local_anim::DefaultAnimBank;
 use io_local_app_sdk::{
-    AppCapabilities, AppId, AppInput, AppRegistry, SettingDelta, ShellCmd, ShellCmdQueue,
+    AppCapabilities, AppId, AppInput, AppRegistry, HoldUse, SettingDelta, ShellCmd, ShellCmdQueue,
     SystemSnapshot,
 };
 use io_local_icons::Icon;
@@ -204,6 +204,8 @@ struct MockRegistry {
     followed: bool,
     /// What a press does cannot be taken back.
     stays: bool,
+    /// What a long press does in the home app, until it has done it.
+    hold_use: HoldUse,
     /// The view each `on_enter` was given, in order.
     views: std::vec::Vec<Option<io_local_app_sdk::DashboardView>>,
 }
@@ -223,6 +225,7 @@ impl Default for MockRegistry {
             pending_cmd: None,
             followed: false,
             stays: true,
+            hold_use: HoldUse::Sleep,
             views: std::vec::Vec::new(),
         }
     }
@@ -243,6 +246,22 @@ impl AppRegistry for MockRegistry {
 
     fn press_stays(&self, _id: AppId, _sys: &SystemSnapshot) -> bool {
         self.stays
+    }
+
+    fn hold_use(&self, _id: AppId) -> HoldUse {
+        self.hold_use
+    }
+
+    fn held(&mut self, _id: AppId) -> bool {
+        let own = matches!(self.hold_use, HoldUse::NewTopic | HoldUse::ClearAll);
+        if own {
+            self.hold_use = HoldUse::FirstScreen;
+        }
+        own
+    }
+
+    fn go_home(&mut self, _id: AppId, _sys: &SystemSnapshot, _cmds: &mut ShellCmdQueue) -> bool {
+        core::mem::take(&mut self.hold_use) == HoldUse::FirstScreen
     }
 
     fn capabilities(&self, id: AppId) -> AppCapabilities {
@@ -1989,10 +2008,50 @@ fn the_home_app_is_what_the_glasses_start_on_and_wake_to() {
 
     // Closing another app leads back to it, never to the tiles; a long press on it is sleep.
     shell.open_settings(&mut reg);
-    assert!(matches!(shell.current_long_press_target(), LongPressTarget::ExitToHub));
+    assert!(matches!(shell.current_long_press_target(&reg), LongPressTarget::ExitToHub));
     shell.execute_long_press_action(&mut reg);
     assert_eq!(shell.active_app(), AppId::Dashboard, "after closing Settings");
-    assert!(matches!(shell.current_long_press_target(), LongPressTarget::Sleep));
+    assert!(matches!(shell.current_long_press_target(&reg), LongPressTarget::Sleep));
+}
+
+#[test]
+fn the_ring_of_a_long_press_says_what_it_will_do_and_goes_on_saying_it_while_it_fades() {
+    fn ring(shell: &mut IoLocalShell, reg: &mut MockRegistry) -> Option<(std::string::String, Icon)> {
+        let mut backend = RecordingBackend::default();
+        shell.render_eye(&mut StereoPainter::new(&mut backend), 1.0, reg);
+        let labels = ["Hold to Sleep", "Back to Dashboard", "New Topic", "Clear All", "Back to Home", "End Cast"];
+        let text = backend.text_draws.iter().map(|draw| draw.0.clone()).find(|text| labels.contains(&text.as_str()))?;
+        Some((text, backend.icon_draws.last().unwrap().0))
+    }
+    for (hold_use, label, icon) in [
+        (HoldUse::FirstScreen, "Back to Dashboard", Icon::AppHome),
+        (HoldUse::NewTopic, "New Topic", Icon::Message),
+        (HoldUse::ClearAll, "Clear All", Icon::Close),
+        (HoldUse::Sleep, "Hold to Sleep", Icon::SleepMoon),
+    ] {
+        let mut reg = MockRegistry::default();
+        let mut shell = IoLocalShell::new_active(&mut reg);
+        shell.set_home(AppId::Dashboard, &mut reg);
+        shell.tick(1.0, &mut reg);
+        reg.hold_use = hold_use;
+        let says = Some((label.into(), icon));
+        shell.handle_input(ShellInput::CrownLongPressStart, &mut reg);
+        shell.tick(0.4, &mut reg);
+        assert_eq!(ring(&mut shell, &mut reg), says);
+        assert_eq!(reg.hold_use, hold_use, "to look changes nothing");
+        shell.tick(0.5, &mut reg);
+        let sleeps = hold_use == HoldUse::Sleep;
+        assert_eq!(shell.power_state() == PowerState::Off, sleeps, "{label}");
+        if !sleeps {
+            assert_ne!(reg.hold_use, hold_use, "it is done");
+            assert_eq!(ring(&mut shell, &mut reg), says, "while it fades");
+            // The next one says what is so by then.
+            shell.handle_input(ShellInput::CrownLongPressEnd, &mut reg);
+            shell.tick(2.0, &mut reg);
+            let next = if hold_use == HoldUse::FirstScreen { LongPressTarget::Sleep } else { LongPressTarget::FirstScreen };
+            assert_eq!(shell.current_long_press_target(&reg), next);
+        }
+    }
 }
 
 #[test]
@@ -2169,7 +2228,7 @@ fn the_menu_is_one_press_from_home_and_a_double_press_goes_back() {
 
     // A long press in the menu is home too, not sleep.
     shell.open_menu(&mut reg);
-    assert!(matches!(shell.current_long_press_target(), LongPressTarget::ExitToHub));
+    assert!(matches!(shell.current_long_press_target(&reg), LongPressTarget::ExitToHub));
     shell.execute_long_press_action(&mut reg);
     assert_eq!(shell.active_app(), AppId::Dashboard);
     assert_eq!(shell.power_state(), PowerState::Active);

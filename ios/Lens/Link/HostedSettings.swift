@@ -412,6 +412,8 @@ struct HostedAllowed: Codable, Equatable {
     var home: [String: String] = [:]
     /// It may leave a notice that is shown when it is closed (`HostedNotices`).
     var notices = false
+    /// What it may be told of the wearer's surroundings (`HostedSense`, by name).
+    var senses: Set<String> = []
 
     init(file: String) { self.file = file }
 
@@ -423,6 +425,7 @@ struct HostedAllowed: Codable, Equatable {
         // Lens before 29 December 2026 did not write this.
         home = try box.decodeIfPresent([String: String].self, forKey: .home) ?? [:]
         notices = try box.decodeIfPresent(Bool.self, forKey: .notices) ?? false
+        senses = try box.decodeIfPresent(Set<String>.self, forKey: .senses) ?? []
     }
 
     /// Leave belongs to an address, not to the field it was typed in: with another address there,

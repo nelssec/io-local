@@ -2,7 +2,7 @@
 //! atomics, and shared diagnostic telemetry snapshot for `io-local-firmware`.
 
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicU8};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32};
 
 use critical_section::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -36,6 +36,8 @@ pub enum OsEvent {
     WakeGesture,
     ShakeSleep,
     NodConfirm,
+    /// The head came up, and the hosted app in front asked to be told.
+    GlanceUp,
     TempleTap,
     /// Too soon after the last to be a tap of its own, too late to be its rebound.
     TempleTapAgain,
@@ -112,6 +114,8 @@ pub enum BleOutbound {
     /// The microphone stream has blocks the phone has not read (`0xF3`, kind 34); `head` is
     /// the number of the next block to be finished.
     AudioReady { head: u32 },
+    /// Raw motion for the hosted app in front, from `hosted_head`.
+    HostedSamples,
 }
 
 /// Primary inbound event channel feeding `display_ui_task`.
@@ -138,6 +142,10 @@ pub static CROWN_LEVEL_ATOMIC: AtomicU8 = AtomicU8::new(io_local_sensors::DEFAUL
 
 /// True while the foreground app actively consumes `ImuMotion`.
 pub static IMU_NEED_MOTION_ATOMIC: AtomicBool = AtomicBool::new(true);
+
+/// What the hosted app in front asked to be told of the head's movements (`HostedAppHost::motion`,
+/// its four bytes); 0 while there is no such app on a lit display.
+pub static HOSTED_MOTION_ATOMIC: AtomicU32 = AtomicU32::new(0);
 
 /// True while the waveguide display is logically powered (`should_power_display()`).
 pub static SCREEN_ACTIVE_ATOMIC: AtomicBool = AtomicBool::new(true);

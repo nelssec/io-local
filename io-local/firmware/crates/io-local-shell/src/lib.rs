@@ -35,7 +35,7 @@ use heapless::{String, Vec};
 use io_local_anim::DefaultAnimBank;
 use io_local_app_sdk::alarms::{Ringing, SNOOZE_S};
 use io_local_app_sdk::{
-    AppId, AppInput, AppRegistry, SettingDelta, ShellCmd, ShellCmdQueue, SystemSnapshot,
+    AppId, AppInput, AppRegistry, HoldUse, SettingDelta, ShellCmd, ShellCmdQueue, SystemSnapshot,
 };
 use io_local_protocol::{AppPayload, HostedReply, PrompterWhere};
 use io_local_protocol::music::MusicControl;
@@ -126,6 +126,8 @@ pub enum ShellInput {
     WakeGesture,
     /// Contextual nod: acknowledges/dismisses visible Toast, else routes if `allow_nod_confirm`.
     NodConfirm,
+    /// The head came up while an app that asked to be told is in front. Like any look, it keeps nothing on.
+    GlanceUp,
     /// Hall sensor temple fold state (`true` = folded -> immediate hard power cut to `Off`).
     TempleFolded(bool),
     /// Continuous 3DoF head orientation and angular rates.
@@ -1001,6 +1003,12 @@ impl IoLocalShell {
                 }
             }
 
+            ShellInput::GlanceUp => {
+                if self.power_state == PowerState::Active {
+                    self.route_app_input(AppInput::GlanceUp, registry);
+                }
+            }
+
             ShellInput::ImuMotion {
                 yaw_deg,
                 pitch_deg,
@@ -1125,7 +1133,7 @@ impl IoLocalShell {
             | ShellInput::CrownLongPressEnd => self.tap_pair.disturb(now, mark::CROWN_QUIET_MS),
             ShellInput::TempleFolded(_) => self.tap_pair.disturb(now, mark::OPENED_QUIET_MS),
             ShellInput::ShakeSleep => self.tap_pair.cancel(),
-            ShellInput::CrownTurnBegins | ShellInput::CrownPressSettled | ShellInput::WakeGesture | ShellInput::NodConfirm | ShellInput::ImuMotion { .. } => {}
+            ShellInput::CrownTurnBegins | ShellInput::CrownPressSettled | ShellInput::WakeGesture | ShellInput::NodConfirm | ShellInput::GlanceUp | ShellInput::ImuMotion { .. } => {}
         }
     }
 
@@ -1547,6 +1555,12 @@ impl IoLocalShell {
     /// (Glance split-slide exit, optical sleep collapse, or active Toast)
     /// has completely settled — or immediately when temples are folded.
     #[inline]
+    /// With the display on: the hosted app is what the wearer looks at. Only then is it told how the
+    /// head moves.
+    pub fn hosted_in_front(&self) -> bool {
+        self.active_app == AppId::Hosted && self.power_state == PowerState::Active && self.sys.ble_connected
+    }
+
     pub fn should_power_display(&self) -> bool {
         if !self.sys.temple_open {
             return false;
@@ -1845,7 +1859,7 @@ impl IoLocalShell {
 
         // 5. Long-Press Exit Charge Ring (`EaseOutCubic` radial gauge on `depth::HOVER`)
         if self.charge_ring.is_visible() {
-            let target = self.current_long_press_target();
+            let target = self.charge_ring.fired().unwrap_or_else(|| self.current_long_press_target(registry));
             self.charge_ring.render(painter, target);
         }
 
@@ -2055,18 +2069,26 @@ impl IoLocalShell {
         }
     }
 
-    fn current_long_press_target(&self) -> LongPressTarget {
+    /// What [`Self::execute_long_press_action`] would do now.
+    pub fn current_long_press_target(&self, registry: &impl AppRegistry) -> LongPressTarget {
         if self.sys.handoff_active {
             LongPressTarget::EndHandoff
-        } else if self.power_state == PowerState::Active && self.active_app != self.base() {
+        } else if self.power_state != PowerState::Active {
+            LongPressTarget::Sleep
+        } else if self.active_app != self.base() {
             LongPressTarget::ExitToHub
         } else {
-            LongPressTarget::Sleep
+            match registry.hold_use(self.active_app) {
+                HoldUse::Sleep => LongPressTarget::Sleep,
+                HoldUse::FirstScreen => LongPressTarget::FirstScreen,
+                HoldUse::NewTopic => LongPressTarget::NewTopic,
+                HoldUse::ClearAll => LongPressTarget::ClearAll,
+            }
         }
     }
 
     fn execute_long_press_action(&mut self, registry: &mut impl AppRegistry) {
-
+        self.charge_ring.set_fired(self.current_long_press_target(registry));
         if self.sys.handoff_active {
             self.end_handoff_if_active();
             if self.active_app != AppId::Hub {

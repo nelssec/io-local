@@ -6,6 +6,7 @@
 pub mod calibration;
 pub mod driver;
 pub mod gestures;
+pub mod glance;
 pub mod heading;
 pub mod headup;
 pub mod mag;

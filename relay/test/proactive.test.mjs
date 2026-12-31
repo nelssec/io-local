@@ -17,6 +17,7 @@ const hasFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0;
 let child;
 let whisper;
 let claude;
+let output = "";
 
 // What the speech server will say it heard, in the order asked.
 const toHear = [];
@@ -104,7 +105,6 @@ before(async () => {
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  let output = "";
   child.stdout.on("data", (chunk) => { output += chunk; });
   child.stderr.on("data", (chunk) => { output += chunk; });
   const deadline = Date.now() + 10_000;
@@ -212,4 +212,26 @@ test("without the voice models the relay still works: no names, and nothing is t
   // "Only people I have named" cannot be done, so it is as if it had not been asked for.
   const { body } = await sentence("Nice weather we are having.", "?known=1");
   assert.deepEqual(body, { heard: "Nice weather we are having.", card: "", kind: "", speaker: "", ignored: false });
+});
+
+test("the start of a sentence says whether the wearer calls; nothing is kept of it and the log has only times", { skip: !hasFfmpeg }, async () => {
+  const day = (await post("/api/meetings", { kind: "ambient" })).body;
+  const look = async (heard, query = "") => {
+    toHear.push(heard);
+    const response = await fetch(`${base}/api/wake${query}`, { method: "POST", headers: { "content-type": "audio/wav" }, body: tone() });
+    return response.json();
+  };
+  const before = asked.length;
+  assert.deepEqual(await look("Hey Claude, whatever zebra"), { called: true, more: false });
+  assert.deepEqual(await look("Hey Claude"), { called: false, more: true });
+  assert.deepEqual(await look("Hey Claude", "?quiet=1"), { called: true, more: false });
+  assert.deepEqual(await look("Nice weather"), { called: false, more: false });
+  assert.equal(asked.length, before);
+  assert.equal((await get(`/api/meetings/${day.id}`)).body.segments.length, 0);
+  // It leaves nothing waiting: the next sentence is not taken for the question.
+  assert.equal((await sentence("Nice weather we are having.", `?meeting=${day.id}&waited=640&box=1990`)).body.call, undefined);
+  assert.match(output, /wake look 0\.5s paused called=yes whisper=\d+ms in \d+ms/);
+  assert.match(output, /proactive heard .* waited=640ms wake box\(the last\)=1990ms\n/);
+  assert.doesNotMatch(output, /zebra/);
+  assert.equal((await fetch(`${base}/api/wake`, { method: "POST" })).status, 400);
 });
