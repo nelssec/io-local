@@ -128,8 +128,12 @@ protocol GlassesBackend: Sendable {
     /// phone was away. `known` is the one of that tag on the glasses' list, if it is on it.
     func todoDone(_ todo: GlanceFeed.Todo) async throws
     func todoLate(tag: UInt32, known: GlanceFeed.Todo?) async throws
+    /// Make a to-do of one added on the glasses. They forget it once this returns. Told of the same one again it is still one.
+    func todoAdd(tag: UInt32, at: Int, made: Date) async throws
     /// What the phone has itself of the day; nil when all of it is the relay's to say.
     func lists() async -> DayLists?
+    /// The data cards of the dashboards, after fetching what is due (`DataCards`); nil where there are none.
+    func cards() async -> DataCards.Wire?
     /// A short account of what the agent in `pane` last said.
     func agentSummary(pane: String) async throws -> AgentSummary
     /// Answer what the agent is waiting on: `choice` is one of `GlassesWire.answers`, `mark` the
@@ -138,10 +142,14 @@ protocol GlassesBackend: Sendable {
     /// The agent's terminal window as text.
     func agentOutput(pane: String) async throws -> String
     func agentPrompt(pane: String, text: String) async throws
-    func ask(_ question: String) async throws -> String
+    /// `after` is the conversation it goes on, oldest first; empty when it begins one.
+    func ask(_ question: String, after: [AskTurn]) async throws -> String
     /// Keep a moment marked on the glasses. They forget it once this returns, so it has to be on the disk by then.
     /// Told of the same `id` again, or of the same time, it is still one mark.
     func mark(id: String, at: Date) async throws
+    /// The ready replies to a message, and sending one: what became of it, in words for the glasses.
+    func replies() async -> [String]
+    func reply(_ reply: WaitingReply) async -> String
 }
 
 extension GlassesBackend {
@@ -150,19 +158,27 @@ extension GlassesBackend {
         // On no list any more: somebody was before.
         if let known { try await todoDone(known) }
     }
+    func todoAdd(tag: UInt32, at: Int, made: Date) async throws { throw RNLink.Failure("Nothing can be added here.") }
     func lists() async -> DayLists? { nil }
+    func replies() async -> [String] { [] }
+    func reply(_ reply: WaitingReply) async -> String { "Not sent." }
+    func cards() async -> DataCards.Wire? { nil }
 }
 
 /// What is heard, as the glasses' apps need it: a prompt, a translation, a pause.
 protocol GlassesVoice: Sendable {
-    /// Listen until the speaker pauses or `stop()` is called, and return what was said.
-    func listen() async throws -> String
+    /// Listen until the speaker pauses or `stop()` is called, and return what was said, or "" when no
+    /// words could be made of it. Throws `SpokenPrompt.Nobody` when nobody spoke. One that is still
+    /// going on is called off by the next.
+    func listen(_ told: @escaping @Sendable (Hearing) -> Void) async throws -> String
+    /// Whether the glasses are listening all day, now.
+    func listens() async -> Bool
     /// End `listen()` now; it returns what was said so far.
     func stop() async
     /// End `listen()` now; it throws `CancellationError`.
     func cancel() async
-    /// Translate speech until `stopTranslating()`; `line` gets each piece as (heard, english).
-    func startTranslating(line: @escaping @Sendable (String, String) -> Void) async throws
+    /// Translate speech until `stopTranslating()`; `line` gets each thing to show.
+    func startTranslating(line: @escaping @Sendable (TranslatedLine) -> Void) async throws
     func stopTranslating() async
     /// Keep and send nothing that is heard for this many minutes; 0 ends that now. The bridge is
     /// told the outcome with `.pause(until:)`, as it is when the pause is set on the phone.
@@ -186,8 +202,12 @@ actor GlassesBridge {
         case fetched(Snapshot)
         /// What the phone has itself, ahead of the relay's answer.
         case lists(DayLists?)
+        /// The data cards as they are now. Sent when one was fetched since, or was set up differently.
+        case cards(DataCards.Wire)
         /// The to-do with this tag is dealt with, or could not be.
         case ticked(UInt32, done: Bool)
+        /// The to-do the glasses added at this time of theirs is in Reminders, or could not be put there.
+        case added(Int, done: Bool)
         case agentSummary(pane: String, summary: AgentSummary)
         case agentOutput(String)
         /// The driving screen: a new frame from the navigator, or `.off` when the route ends.
@@ -195,8 +215,16 @@ actor GlassesBridge {
         /// The apps whose phone notifications the glasses show (see `NotifyApps.rows`).
         case notify([String])
         case heard(String, token: Int)
-        case answer(question: String, answer: String)
-        case translation(heard: String, english: String)
+        /// What a search for a place found (`NearText`).
+        case near(String, token: Int)
+        /// How listening for what `heard` will bring is getting on.
+        case hearing(Hearing, token: Int)
+        case answer(question: String, answer: String, token: Int)
+        /// No answer comes to the question sent under this token, and why, where that is worth saying.
+        case unanswered(String?, token: Int)
+        case translation(TranslatedLine)
+        /// Time to show the words of a translation that were held back (`LinePace`).
+        case translationDue
         /// Show a line on the glasses for a few seconds, then fetch again.
         case note(String)
         case voiceIdle(token: Int)
@@ -216,6 +244,8 @@ actor GlassesBridge {
         /// The desktop does not answer (`away`), and whether Lens keeps what is said meanwhile. The
         /// wearer has been told of it by whoever says this.
         case relay(away: Bool, kept: Bool)
+        /// What became of the reply chosen from the menu with this number.
+        case replied(tag: Int, String)
     }
 
     struct Snapshot: Sendable {
@@ -228,6 +258,8 @@ actor GlassesBridge {
     private enum Target: Sendable {
         case ask
         case agent(AgentInfo)
+        /// A place to look for, from the Navigation page.
+        case place
     }
 
     static let quickReplies = ["Yes", "Continue", "No", "Stop"]
@@ -242,6 +274,13 @@ actor GlassesBridge {
     /// How long what was heard stays on the glasses before it is sent by itself. `nil` waits for a press.
     private var sendAfter: Duration?
     private static let sendingNotice = "Sending in a moment - turn to cancel"
+    private static let talkNotice = "Turn: discard"
+    /// On a page that is a conversation what was heard is only shown for this long: enough to see
+    /// that it was misheard.
+    private let talkAfter: Duration
+    /// The longest an answer is waited for with the display on.
+    private let answerTime: Duration
+    private let talk: AskTalk
     private let sink: AsyncStream<Event>.Continuation
     private let events: AsyncStream<Event>
 
@@ -253,8 +292,12 @@ actor GlassesBridge {
     private var todos: [GlanceFeed.Todo] = []
     private var lists: DayLists?
     private var struck = StruckTodos()
+    /// Those added on the glasses that are being put in Reminders.
+    private var adding: Set<Int> = []
     /// How often the lists were asked for, and whether something changed since the last asking.
     private var asked = 0
+    /// The state of the data cards that the glasses were sent.
+    private var cardsSent: String?
     private var askAgain = false
     private var agents: [AgentInfo] = []
     private var summaries: [String: String] = [:]
@@ -264,8 +307,19 @@ actor GlassesBridge {
     private var draft = ""
     private var voiceToken = 0
     private var noteToken = 0
+    /// What was said is being listened for under `voiceToken`.
+    private var gathering = false
+    /// How the question being asked came about.
+    private var how = AskTalk.How.once
+    /// The question sent and not yet answered.
+    private var waiting: Int?
+    private var questions = 0
+    /// The feed still has the answer from before the one just shown: the one given at `staleAt`.
+    private var stale = false
+    private var staleAt: String?
     private var stopAsked: ContinuousClock.Instant?
     private var translating = false
+    private var linePace = LinePace()
     private var fetching = false
     /// The number of the next line for the Live page.
     private var liveSeq = 0
@@ -284,17 +338,30 @@ actor GlassesBridge {
     /// The desktop does not answer, and the wearer was told; what is said meanwhile is kept, or is not.
     private var away = false
     private var losing = false
+    /// The glasses' microphone is open for all-day listening, as last looked at.
+    private var listens = false
     /// When the glasses were last told how old things are.
     private var freshAt: Date?
+    /// The reply menu that is open on the glasses: its number, and what it offers.
+    private var replyMenu: (tag: Int, replies: [String])?
     private let phone: @Sendable () async -> PhoneState?
     private var told: PhoneState.Told?
+    /// Told which page that lives on the position the glasses have in front, and of a press there (`Travel.page`).
+    private let mapPage: @Sendable (Int, Int) -> Void
+    /// Looks for a place close by, and says what the glasses are to show (`NearbyPlaces`).
+    private let findPlaces: @Sendable (String) async -> String
 
     init(
         session: GlassesSession, backend: any GlassesBackend, voice: any GlassesVoice,
         noteTime: Duration = .seconds(6), sendAfter: Duration? = .seconds(3), answerSettle: Duration = .seconds(2),
+        talk: AskTalk = AskTalk(), talkAfter: Duration = .milliseconds(1500), answerTime: Duration = .seconds(60),
         now: @escaping @Sendable () -> Date = { Date() },
-        phone: @escaping @Sendable () async -> PhoneState? = { await PhoneState.now() }
+        phone: @escaping @Sendable () async -> PhoneState? = { await PhoneState.now() },
+        mapPage: @escaping @Sendable (Int, Int) -> Void = { _, _ in },
+        findPlaces: @escaping @Sendable (String) async -> String = { NearText.nothing($0) }
     ) {
+        self.findPlaces = findPlaces
+        self.mapPage = mapPage
         self.phone = phone
         self.session = session
         self.backend = backend
@@ -302,6 +369,7 @@ actor GlassesBridge {
         self.noteTime = noteTime
         self.answerSettle = answerSettle
         self.sendAfter = sendAfter
+        (self.talk, self.talkAfter, self.answerTime) = (talk, talkAfter, answerTime)
         self.now = now
         (events, sink) = AsyncStream.makeStream(of: Event.self)
     }
@@ -343,7 +411,10 @@ actor GlassesBridge {
     /// Put the glasses in a known state: nothing half-said left over from before.
     private func greet() async throws {
         sent.removeAll()
+        cardsSent = nil
+        lookAtCards()
         rows.removeAll()
+        stale = false
         try await put(.quickReplies, Self.quickReplies.joined(separator: GlassesWire.separator), raw: true)
         try await put(.voice, GlassesWire.Voice.idle.rawValue)
         try await put(.draft, "")
@@ -354,6 +425,11 @@ actor GlassesBridge {
         // Always sent again: glasses that restarted have forgotten it, and it is what makes
         // them ask the phone to secure the link.
         try await put(.notifyApp, notifyApps, force: true)
+    }
+
+    /// Beside the rest: an address may take its time to answer. One look at a time is `DataCards`' to see to.
+    private func lookAtCards() {
+        Task { [backend, sink] in if let cards = await backend.cards() { sink.yield(.cards(cards)) } }
     }
 
     private var paused: Bool { pauseUntil.map { $0 > now() } ?? false }
@@ -375,19 +451,38 @@ actor GlassesBridge {
             try await put(.nav, "", raw: true)
             return
         }
+        if let bends = nav.bends {
+            try await put(.navAhead, bends, raw: true)
+            try await put(.nav, nav.text, raw: true)
+            return
+        }
+        if IdleMap.isMap(nav) {
+            // Without a position the words say why, and the streets stay on the glasses for when there is one.
+            if !nav.pose.isEmpty {
+                try await put(.navRoute, "", raw: true)
+                try await put(.navMarks, nav.marks, raw: true)
+                try await put(.navRoad, nav.roads, meanwhile: (.navPose, nav.pose))
+            }
+            try await put(.navPose, nav.pose, raw: true)
+            try await put(.nav, nav.text, raw: true)
+            return
+        }
         try await put(.navPose, nav.pose, raw: true)
         try await put(.navRoute, nav.route, raw: true)
+        try await put(.navMarks, nav.marks, raw: true)
         try await put(.navRoad, nav.roads)
         try await put(.nav, nav.text, raw: true)
     }
 
     // MARK: Sending only what changed
 
-    private func put(_ field: GlassesWire.Field, _ value: String, raw: Bool = false, always: Bool = false) async throws {
+    private func put(_ field: GlassesWire.Field, _ value: String, along: TranslatedLine.Along = .finished, raw: Bool = false, always: Bool = false) async throws {
         let value = raw ? value : GlassesWire.text(value, bytes: field.capacity)
-        guard always || sent[field.rawValue] != value else { return }
-        try await session.put(field, value)
-        sent[field.rawValue] = value
+        // The same words, finished now, are something else to the glasses.
+        let whole = along == .finished ? value : "\(along.rawValue)\(GlassesWire.separator)\(value)"
+        guard always || sent[field.rawValue] != whole else { return }
+        try await session.put(field, value, along: along)
+        sent[field.rawValue] = whole
     }
 
     private func nextRev(_ list: GlassesWire.List) -> Int {
@@ -397,8 +492,12 @@ actor GlassesBridge {
     }
 
     /// Replace a list on the glasses if it differs from what they hold. Returns whether it was sent.
+    /// `meanwhile` goes after the first of several rows: the glasses draw no map until the last is there, so
+    /// new streets and the place on them come up together.
     @discardableResult
-    private func put(_ list: GlassesWire.List, _ wanted: [String], force: Bool = false) async throws -> Bool {
+    private func put(
+        _ list: GlassesWire.List, _ wanted: [String], force: Bool = false, meanwhile: (GlassesWire.Field, String)? = nil
+    ) async throws -> Bool {
         let wanted = Array(wanted.prefix(list.capacity))
         guard force || rows[list.rawValue] != wanted else { return false }
         let rev = nextRev(list)
@@ -407,6 +506,7 @@ actor GlassesBridge {
         }
         for (index, row) in wanted.enumerated() {
             try await session.put(row: list.rawValue, index: index, count: wanted.count, rev: rev, row)
+            if index == 0, wanted.count > 1, let meanwhile { try await put(meanwhile.0, meanwhile.1, raw: true) }
         }
         rows[list.rawValue] = wanted
         return true
@@ -427,11 +527,16 @@ actor GlassesBridge {
     }
 
     private func clearSendingNotice() async throws {
-        if sent[GlassesWire.Field.status.rawValue] == Self.sendingNotice { try await put(.status, "") }
+        if [Self.sendingNotice, Self.talkNotice].contains(sent[GlassesWire.Field.status.rawValue]) { try await put(.status, "") }
     }
 
     private func setVoice(_ voice: GlassesWire.Voice) async throws {
         try await put(.voice, voice.rawValue)
+    }
+
+    /// Where the answer is. Not said over something else that has begun since.
+    private func setReply(_ voice: GlassesWire.Voice) async throws {
+        if sent[GlassesWire.Field.voice.rawValue] == GlassesWire.Voice.asking.rawValue { try await setVoice(voice) }
     }
 
     // MARK: Events
@@ -446,6 +551,11 @@ actor GlassesBridge {
             told?.offset = TimeZone.current.secondsFromGMT(for: now())
         case .refresh:
             try await tellPhone()
+            // What nobody goes on with is not kept.
+            _ = talk.turns(at: now())
+            listens = await voice.listens()
+            if let lastGlance { try await put(.mode, mode(lastGlance)) }
+            lookAtCards()
             if pace.due(.now) { post(.fetch) }
         case .fetch:
             guard !fetching else {
@@ -483,9 +593,19 @@ actor GlassesBridge {
         case .lists(let lists):
             self.lists = lists
             try await show(lists)
+        case .cards(let cards):
+            guard cards.state != cardsSent else { return }
+            try await put(.dataCards, cards.text, raw: true, always: true)
+            cardsSent = cards.state
         case .ticked(let tag, let done):
             if done { struck.dealtWith(tag, asked: asked) } else { struck.failed(tag) }
             post(done ? .fetch : .note("Couldn't mark that done. It is back on the list."))
+        case .added(let at, let done):
+            adding.remove(at)
+            // Otherwise the glasses keep it, and tell of it again with the next list or the next connection.
+            guard done else { return LinkJournal.note("a to-do added on the glasses could not be put in Reminders yet") }
+            try await session.put(.todoAdded, String(at))
+            post(.fetch)
         case .agentSummary(let pane, let summary):
             summaries[pane] = summary.text
             // Only something that can be named in the answer, and has not been answered already.
@@ -509,6 +629,8 @@ actor GlassesBridge {
             if let lastGlance { try await put(.mode, mode(lastGlance)) }
             // Back again: what there is of news now.
             if !away { post(.fetch) }
+        case .replied(let tag, let words):
+            try await session.put(.replied, GlassesWire.replied(tag: tag, words))
         case .timers(let running):
             timers = running
             try await sendTimers()
@@ -521,39 +643,73 @@ actor GlassesBridge {
         case .agentOutput(let text):
             let lines = GlassesWire.lines(text)
             try await put(.agentOutput, lines.isEmpty ? ["Nothing in its window."] : lines, force: true)
+        case .hearing(let hearing, let token):
+            guard token == voiceToken else { return }
+            if hearing == .over { gathering = false }
+            try await setVoice(hearing == .open ? .listening : .thinking)
         case .heard(let text, let token):
             guard token == voiceToken else { return }
+            gathering = false
+            if case .place? = target { return try await lookFor(NearText.wanted(text), token: token) }
             draft = GlassesWire.text(text, bytes: GlassesWire.Field.draft.capacity)
             if draft.isEmpty {
                 target = nil
-                try await note("Didn't catch that.")
+                try await note("Couldn't make out the words. Press to try again.")
             }
             try await put(.draft, draft)
             try await setVoice(.idle)
-            if !draft.isEmpty, let sendAfter {
+            // In a conversation it always goes by itself; otherwise only if that is how it is set.
+            var talking = false
+            if case .ask = target { talking = how != .once && (sendAfter != nil || !talk.turns(at: now()).isEmpty) }
+            if !draft.isEmpty, let sendAfter = talking ? talkAfter : sendAfter {
                 // No press needed: it goes by itself unless the crown is turned first.
                 noteToken += 1
-                try await put(.status, Self.sendingNotice)
+                try await put(.status, talking ? Self.talkNotice : Self.sendingNotice)
                 Task { [sink] in
                     try? await Task.sleep(for: sendAfter)
                     sink.yield(.sendUnlessCancelled(token: token))
                 }
             }
+        case .near(let text, let token):
+            // Another search, or anything else said since, goes first.
+            guard token == voiceToken else { return }
+            try await put(.navNear, text, raw: true)
         case .sendUnlessCancelled(let token):
             guard token == voiceToken, !draft.isEmpty else { return }
             try await act(GlassesWire.Action(kind: .sendDraft, index: 0, rev: 0, arg: 0))
         case .voiceIdle(let token):
             guard token == voiceToken else { return }
+            gathering = false
             target = nil
             try await setVoice(.idle)
-        case .answer(let question, let answer):
+        case .answer(let question, let answer, let token):
+            guard token == waiting else { return }
+            waiting = nil
+            talk.add(AskTurn(question: question, answer: answer), at: now())
+            (stale, staleAt) = (true, lastGlance?.lastAt)
             try await put(.lastQuestion, question)
             try await put(.lastAnswer, answer)
             try await put(.status, "")
-        case .translation(let heard, let english):
+            try await setReply(.answered)
+        case .unanswered(let why, let token):
+            guard token == waiting else { return }
+            waiting = nil
+            stale = false
+            try await setReply(.idle)
+            if let why { post(.note(why)) }
+        case .translation(let line):
             guard translating else { return }
-            try await put(.translation, english)
-            try await put(.heard, heard)
+            let next = linePace.take(line, at: .now)
+            if let line = next.show { try await show(line) }
+            if let wait = next.wait {
+                Task { [sink] in
+                    try? await Task.sleep(for: wait)
+                    sink.yield(.translationDue)
+                }
+            }
+        case .translationDue:
+            guard translating, let line = linePace.due(at: .now) else { return }
+            try await show(line)
         case .note(let text):
             try await note(text)
             post(.fetch)
@@ -565,12 +721,20 @@ actor GlassesBridge {
         }
     }
 
+    private func show(_ line: TranslatedLine) async throws {
+        if let english = line.english { try await put(.translation, english, along: line.englishIs) }
+        if let heard = line.heard { try await put(.heard, heard, along: line.heardIs) }
+        linePace.shown(at: .now)
+        line.onGlasses?()
+    }
+
     /// Add to the Live page. Only the new line goes over the link: the glasses keep the last few
     /// minutes themselves, which is what lets them rewind without asking the phone.
     private func sendLive(_ kind: GlassesWire.LiveKind, _ text: String) async throws {
         let time = Calendar.current.dateComponents([.hour, .minute, .second], from: now())
         let seconds = (time.hour ?? 0) * 3600 + (time.minute ?? 0) * 60 + (time.second ?? 0)
-        for (index, words) in GlassesWire.liveLines(text, kind: kind).enumerated() {
+        let boxed = kind == .called || kind == .asked
+        for (index, words) in (boxed ? [GlassesWire.text(text, bytes: GlassesWire.liveBytes)] : GlassesWire.liveLines(text, kind: kind)).enumerated() {
             let kind = GlassesWire.liveKind(kind, line: index)
             try await session.put(.live, GlassesWire.live(seq: liveSeq, kind: kind, seconds: seconds, words: words))
             liveSeq = (liveSeq + 1) % 256
@@ -595,6 +759,7 @@ actor GlassesBridge {
             lastGlance = given
             let glance = lists?.over(given) ?? given
             let current = snapshot.agents ?? agents
+            listens = await voice.listens()
             try await put(.mode, mode(glance))
             try await put(.tally, tally(glance))
             try await put(.highlight, highlight(glance))
@@ -609,8 +774,12 @@ actor GlassesBridge {
             if !translating {
                 try await put(.heard, glance.recording == true ? (glance.heard ?? "") : "")
             }
-            try await put(.lastQuestion, glance.lastQuestion ?? "")
-            try await put(.lastAnswer, glance.lastAnswer ?? "")
+            // Asked for before the last answer was given, it has the one before that.
+            if waiting == nil, !stale || given.lastAt != staleAt {
+                stale = false
+                try await put(.lastQuestion, glance.lastQuestion ?? "")
+                try await put(.lastAnswer, glance.lastAnswer ?? "")
+            }
             try await showTodos(glance.nextReminder, glance.todos)
         }
         if let recent = snapshot.recent {
@@ -680,6 +849,7 @@ actor GlassesBridge {
         try await put(.stale, GlassesWire.stale(calendar: lists?.staleCalendar ?? "", todos: lists?.staleTodos ?? ""), raw: true)
         if let agenda = lists?.agenda { try await showEvents(lists?.nextEvent, agenda) }
         try await put(.eventPlace, GlassesWire.place(lists?.place), raw: true)
+        try await put(.todoQuick, lists?.quick?.wire ?? "", raw: true)
         if let todos = lists?.todos { try await showTodos(lists?.nextReminder, todos) }
     }
 
@@ -721,6 +891,8 @@ actor GlassesBridge {
     // MARK: What the wearer did
 
     private func act(_ action: GlassesWire.Action) async throws {
+        // Said every 20 seconds, and nothing the dashboard needs news for.
+        if action.kind == .map { return mapPage(action.arg, action.index) }
         if action.kind != .refresh {
             LinkJournal.note("the glasses asked: \(action.kind.rawValue) \(action.arg)\(translating ? " (translating)" : "")")
         }
@@ -737,6 +909,8 @@ actor GlassesBridge {
             if wasTranslating { try await setVoice(.translating) }
             freshAt = nil
             post(.fetch)
+
+        case .map: break
 
         case .todoDone:
             guard action.rev == revs[GlassesWire.List.todo.rawValue], todos.indices.contains(action.index) else {
@@ -769,6 +943,18 @@ actor GlassesBridge {
                     sink.yield(.ticked(tag, done: true))
                 } catch {
                     sink.yield(.ticked(tag, done: false))
+                }
+            }
+
+        case .todoAdd:
+            guard let mark = GlassesMark(action), adding.insert(mark.at).inserted else { return }
+            let tag = action.tag, made = mark.made(received: now())
+            Task { [backend, sink] in
+                do {
+                    try await backend.todoAdd(tag: tag, at: mark.at, made: made)
+                    sink.yield(.added(mark.at, done: true))
+                } catch {
+                    sink.yield(.added(mark.at, done: false))
                 }
             }
 
@@ -828,27 +1014,67 @@ actor GlassesBridge {
             }
             try await session.put(.marked, String(mark.at))
 
+        case .replyOpen:
+            let replies = await backend.replies()
+            replyMenu = (action.arg, replies)
+            if replies.isEmpty {
+                try await session.put(.replied, GlassesWire.replied(tag: action.arg, "There are no ready replies. Add some in Lens."))
+            } else {
+                try await session.put(.replies, GlassesWire.replies(tag: action.arg, replies))
+            }
+
+        case .reply:
+            // One reply to one menu, and only what was on it.
+            guard let menu = replyMenu, menu.tag == action.arg, menu.replies.indices.contains(action.index), let sender = action.sender else {
+                return try await session.put(.replied, GlassesWire.replied(tag: action.arg, "Not sent. Choose it again."))
+            }
+            replyMenu = nil
+            let reply = WaitingReply(to: sender, text: menu.replies[action.index])
+            Task { [backend, sink] in sink.yield(.replied(tag: action.arg, await backend.reply(reply))) }
+
         case .pause:
             let minutes = action.arg
             Task { [voice] in await voice.pauseListening(minutes: minutes) }
 
         case .listen:
+            let how = action.arg == 0 ? AskTalk.How(rawValue: action.index) ?? .spoken : .once
+            // Pressed twice before the glasses had heard that it listens: it does.
+            if gathering, how != .afresh { return }
             if action.arg == 0 {
                 target = .ask
+                waiting = nil
+            } else if action.arg == 2 {
+                target = .place
+                try await put(.navNear, "", raw: true)
             } else if let agent = agent(action) {
                 target = .agent(agent)
             } else {
                 return
             }
+            self.how = how
+            if how == .afresh { talk.forget() }
+            if translating {
+                // Leaving Translate asks once, which is not enough to stop it (below). This is.
+                translating = false
+                stopAsked = nil
+                await voice.stopTranslating()
+            }
             draft = ""
             try await put(.draft, "")
+            // Nothing from before is left in the way of what comes now.
+            noteToken += 1
+            try await put(.status, "")
             voiceToken += 1
+            gathering = true
             let token = voiceToken
-            try await setVoice(.listening)
+            try await setVoice(how == .once ? .listening : .starting)
             Task { [voice, sink] in
                 do {
-                    sink.yield(.heard(try await voice.listen(), token: token))
+                    sink.yield(.heard(try await voice.listen { sink.yield(.hearing($0, token: token)) }, token: token))
                 } catch is CancellationError {
+                    sink.yield(.voiceIdle(token: token))
+                } catch is SpokenPrompt.Nobody where how == .follow {
+                    // The wearer had nothing more to say: the answer stays, and nothing is made of it.
                     sink.yield(.voiceIdle(token: token))
                 } catch {
                     sink.yield(.voiceIdle(token: token))
@@ -863,6 +1089,13 @@ actor GlassesBridge {
 
         case .discardDraft:
             voiceToken += 1
+            gathering = false
+            // With nothing being said, it is the answer that is no longer wanted.
+            if target == nil, waiting != nil {
+                waiting = nil
+                // The page has the answer before it again.
+                post(.fetch)
+            }
             draft = ""
             target = nil
             Task { [voice] in await voice.cancel() }
@@ -884,23 +1117,38 @@ actor GlassesBridge {
             switch target {
             case .agent(let agent):
                 prompt(agent, text)
+            case .place: break
             case .ask:
-                try await put(.status, "Thinking...")
+                questions += 1
+                let token = questions
+                waiting = token
+                let turns = talk.turns(at: now())
+                if how == .once {
+                    try await put(.status, "Thinking...")
+                } else {
+                    try await put(.lastQuestion, text)
+                    try await put(.lastAnswer, "")
+                    try await setVoice(.asking)
+                }
                 Task { [backend, sink] in
                     do {
-                        sink.yield(.answer(question: text, answer: try await backend.ask(text)))
+                        let answer = try await backend.ask(text, after: turns)
+                        sink.yield(answer.isEmpty ? .unanswered("No answer came. Press to ask again.", token: token) : .answer(question: text, answer: answer, token: token))
                     } catch {
-                        if let words = RelayCall.problem(error) { sink.yield(.note(words)) }
+                        sink.yield(.unanswered(RelayCall.problem(error), token: token))
                     }
+                }
+                Task { [sink, answerTime] in
+                    try? await Task.sleep(for: answerTime)
+                    sink.yield(.unanswered("No answer came. Press to ask again.", token: token))
                 }
             }
 
         case .translate:
             if action.arg == 1, !translating {
                 do {
-                    try await voice.startTranslating { [sink] heard, english in
-                        sink.yield(.translation(heard: heard, english: english))
-                    }
+                    linePace.forget()
+                    try await voice.startTranslating { [sink] line in sink.yield(.translation(line)) }
                     translating = true
                     try await put(.translation, "")
                     try await setVoice(.translating)
@@ -924,6 +1172,15 @@ actor GlassesBridge {
                 post(.fetch)
             }
         }
+    }
+
+    /// Nothing is asked first: a wrong word costs a look at the list, and no more.
+    private func lookFor(_ wanted: String, token: Int) async throws {
+        target = nil
+        try await put(.navNear, wanted.isEmpty ? NearText.unheard : NearText.looking(wanted), raw: true)
+        try await setVoice(.idle)
+        guard !wanted.isEmpty else { return }
+        Task { [findPlaces, sink] in sink.yield(.near(await findPlaces(wanted), token: token)) }
     }
 
     private func agent(_ action: GlassesWire.Action) -> AgentInfo? {
@@ -963,7 +1220,10 @@ actor GlassesBridge {
 
     private func mode(_ glance: GlanceFeed) -> String {
         // Not "listening" while what is said is lost: the desktop is away and Lens cannot keep it.
-        guard glance.recording == true, !losing else { return "" }
+        guard !losing else { return "" }
+        // The feed knows of a day kept at the relay and of a meeting. With no relay, or before one has begun the
+        // day, Lens listens all the same, and the glasses' microphone mark goes by this line.
+        guard glance.recording == true else { return listens && !paused ? "LISTENING" : "" }
         let time = span(age(glance.started))
         // Paused, the glasses say so themselves; a meeting recorded by hand goes on and is still named.
         if glance.ambient == true || glance.title == "Listening" { return paused ? "" : "LISTENING \(time)" }

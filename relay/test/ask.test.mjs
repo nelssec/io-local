@@ -278,6 +278,34 @@ test("what is not there is said to be not there, and the material stays within i
   assert.equal(calls.length, 3);
 });
 
+test("a question in a conversation goes with what was said before it, and nothing of that is kept here", async () => {
+  const talk = [{ question: "How far is the moon?", answer: "384,400 km. More?" }, { question: 7, answer: "" }, "nothing"];
+  const from = asked.length;
+  const { status, body } = await post("/api/ask", { question: "go on", talk });
+  assert.equal(status, 200);
+  assert.equal(body.from, "general");
+  const sent = asked.slice(from);
+  assert.equal(sent.length, 2);
+  for (const one of sent) assert.match(one.messages[0].content, /^The conversation so far, oldest first\..*\nThe wearer: How far is the moon\?\nYou: 384,400 km\. More\?\n\n/);
+  const plain = sent.find((one) => typeof one.system === "string");
+  assert.match(plain.system, /This is a conversation/);
+  assert.match(plain.messages[0].content, /\n\ngo on$/);
+  // A look back and a search are given it too, in front of what they always get.
+  await post("/api/ask", { question: "What did Dana say about the deadline?", talk });
+  assert.match(material(), /^The conversation so far[^]*\n\nWhat the glasses kept:/);
+  await post("/api/ask", { question: "And the weather in Lisbon?", talk });
+  const searched = asked.findLast((one) => one.tools?.some((tool) => tool.type?.startsWith("web_search")));
+  assert.match(searched.messages[0].content, /^The conversation so far/);
+  // Nothing of it goes with the next question; the first of a conversation is only told that it is one.
+  const next = asked.length;
+  await post("/api/ask", { question: "How high is Everest?", talk: [] });
+  await say("How deep is the sea?");
+  const after = asked.slice(next).filter((one) => typeof one.system === "string");
+  assert.ok(after.every((one) => !one.messages[0].content.includes("moon")));
+  assert.deepEqual(after.map((one) => one.system.includes("This is a conversation")), [true, false]);
+  assert.ok(!fs.readFileSync(path.join(data, "last-answer.json"), "utf8").includes("moon"));
+});
+
 test("something that needs looking up today goes to the web", async () => {
   const { body } = await say("What's the weather in Lisbon today?");
   assert.deepEqual(body, { answer: "Sunny, 31 C in Lisbon this afternoon", from: "web", when: "" });

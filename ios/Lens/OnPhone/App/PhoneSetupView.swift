@@ -58,6 +58,7 @@ struct PhoneSetupView: View {
     private func save() {
         setup.answer(as: kept)
         WakePhrase.shared.modeChanged()
+        AskTalk.shared.forget()
         Task { await PhoneBrain.shared.mind.forget() }
     }
 
@@ -145,7 +146,7 @@ struct PhoneSetupView: View {
         Section {
             Toggle("Cards that come up by themselves", isOn: $kept.cards).onChange(of: kept.cards) { save() }
         } footer: {
-            Text("Off, no card is made, and of what is heard only what you say after \u{201C}\(WakePhrase.shared.phrase)\u{201D}, and what you have translated where Apple's translation does not do it, is sent as it is said. On, every sentence that is heard near you goes to \(kept.ai.provider.label), all day, and most of what this costs comes from it. Cards stop when four fifths of the day's limit are used up.")
+            Text("Off, no card is made, and of what is heard only what you say after \u{201C}\(WakePhrase.shared.spoken)\u{201D}, and what you have translated where Apple's translation does not do it, is sent as it is said. On, every sentence that is heard near you goes to \(kept.ai.provider.label), all day, and most of what this costs comes from it. Cards stop when four fifths of the day's limit are used up.")
         }
     }
 

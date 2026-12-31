@@ -141,7 +141,7 @@ const DAYS = [
   { id: "walk", name: "Walking a route", now: hm(9, 41), events: EV, todos: TODOS.slice(0, 2), wx: ["sun", 61, "sunny"], live: [], agents: [], nav: { way: "left", distance: "350 ft", road: "Left onto Old Market St", trip: "0.4 mi, 8 min, there at 9:49" }, bat: 72, card: "", phone: 1 },
   { id: "nowx", name: "No weather", now: hm(9, 41), events: EV.slice(0, 1), todos: TODOS.slice(0, 2), wx: null, live: [], agents: [], bat: 77, card: "", phone: 1 },
   { id: "away", name: "Phone not connected", now: hm(10, 8), events: [], todos: [], wx: null, live: [], agents: [], notes: NOTES.slice(1, 3), unread: 1, bat: 52, card: "", phone: 0 },
-].map((s) => ready({ phoneBat: 73, notes: [], unread: 0, ...(s.wx ? { sunset: hm(18, 31), place: "Springfield" } : {}), ...s }));
+].map((s) => ready({ data: [["Office", "21.4 C"], ["Exchange rate", "1.0842", 1], null], phoneBat: 73, notes: [], unread: 0, ...(s.wx ? { sunset: hm(18, 31), place: "Springfield" } : {}), ...s }));
 /// Works out of a day what the glasses work out for themselves.
 function ready(s) {
   s.date ??= "Tue 14 Oct"; s.left = s.events.filter((e) => e.t > s.now); s.next = s.left[0]; s.wait = s.next ? s.next.t - s.now : Infinity; s.soon = s.wait <= 10;
@@ -154,6 +154,7 @@ function dayFrom(o) {
   return ready({
     id: "mine", name: "My day right now", now: n(o.now, 0, 1439, 0), date: t(o.date, 16) || "Today", phone: 1, bat: n(o.bat, 0, 100), sunset: n(o.sunset, 0, 1439), place: t(o.place, 32) || undefined, rain: /^\d{12}$/.test(o.rain) && /[1-9]/.test(o.rain) ? o.rain : undefined, phoneBat: o.phoneBat == null ? undefined : n(o.phoneBat, 0, 100), card: t(o.card, 240), wx, live: [], agents: l(o.agents, 8).map((a) => ({ title: t(a.title), state: t(a.state, 12) || "working" })),
     events: l(o.events, 6).map((e) => ({ t: n(e.t, 0, 1439, 0), end: n(e.end, 0, 1439, 0), title: t(e.title) })).sort((a, b) => a.t - b.t), todos: l(o.todos, 12).map((q) => ({ title: t(q.title), due: t(q.due, 16), late: q.late ? 1 : 0 })),
+    data: [0, 1, 2].map((i) => { const c = Array.isArray(o.data) ? o.data[i] : null; return c && typeof c === "object" ? [t(c.label, 16), t(c.value, 20), c.old ? 1 : 0] : null; }),
     rem: o.rem && typeof o.rem === "object" ? { title: t(o.rem.title), due: t(o.rem.due, 16), late: o.rem.late ? 1 : 0 } : undefined,
   });
 }
@@ -277,6 +278,11 @@ function drawWidget(g, w, s, ui, hot) {
       const one = w.lines === 1, last = y0 + bh - lh + (one ? BASELINE[w.size] - BASELINE[16] : 0), app = w.player && textWidth(m.app, 16) <= bw / 3 ? m.app : "", room = bw - 24 - (app ? textWidth(app, 16) + 10 : 0);
       if (app) g.text(app, R, last, 16, TEXT, "right"); const [t, cut] = g.cut(one && m.artist ? `${m.title} - ${m.artist}` : m.title, w.size, one ? room : bw - 24); r.cut = cut; g.text(t, x0 + 24, y0, w.size, tone);
       if (!one) g.text(g.cut(m.artist, 16, room)[0], x0 + 24, last, 16, small); if (w.press) r.rows.push({ y0: y0 - 2, y1: y0 + bh + 2, title: m.title, act: "open" }); break;
+    }
+    case "data": {
+      // The label, a small clock at the right when the value is old, and the value under it.
+      const c = s.data?.[FIELDS[w.field][0] - 130], [label, value, old] = c ?? [`Data card ${w.field.slice(5)}`, "Set up in Lens", 0]; const [a, c1] = g.cut(label, 16, bw - (old ? 18 : 0)), [b, c2] = g.cut(value || "No value yet", w.size, bw);
+      g.text(a, x0, y0, 16, small); if (old) { const x = R - 6, y = y0 + 10; g.arc(x, y, 5, 0, 360, 1.6, TEXT); g.poly([[x, y - 3], [x, y], [x + 2.4, y]], 1.4, TEXT); } g.text(b, x0, y0 + 20, w.size, w.size === 16 ? small : l); r.cut = c1 || c2; break;
     }
     case "live": (w.from === "live.agents" ? s.live.filter((q) => q.agent) : s.live).slice(0, w.rows).forEach((q, i) => { const y = y0 + i * 20, tone = q.agent && hot ? PEAK : Math.max(TONE[w.tier], TEXT); g.icon(q.icon, x0 + 8, y + 10, 16, tone); const [t, cut] = g.cut(q.words, 16, bw - 22); if (cut) r.cut = true; g.text(t, x0 + 22, y, 16, tone); if (w.press) r.rows.push({ y0: y - 1, y1: y + 21, title: q.words, act: "open" }); }); break;
     case "dayline": {

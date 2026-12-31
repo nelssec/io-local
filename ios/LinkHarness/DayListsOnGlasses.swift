@@ -37,6 +37,16 @@ private actor FakePhone: GlassesBackend {
     func todoLate(tag: UInt32, known: GlanceFeed.Todo?) async throws {
         if let known { try await todoDone(known) } else if let one = book.find(tag: tag) { try await todoDone(.init(title: one.title, due: nil, reminder: one.id)) }
     }
+    var quick: QuickTodos?
+    var made: [Date] = []
+    func todoAdd(tag: UInt32, at: Int, made: Date) async throws {
+        if refuses { throw RNLink.Failure("no access") }
+        guard let quick, !quick.has(.init(tag: tag, at: at)) else { return }
+        self.quick?.note(.init(tag: tag, at: at))
+        self.made.append(made)
+        let title = tag == QuickTodos.later ? LaterWords.title(made) : quick.title(tag) ?? "?"
+        book.open.append(HeldReminder(id: "\(at)", title: title, due: nil, made: made))
+    }
     func lists() async -> DayLists? {
         guard on else { return nil }
         let now = Date()
@@ -45,6 +55,7 @@ private actor FakePhone: GlassesBackend {
         made.todos = shown.map { .init(title: $0.title, due: "", dueShort: $0.due.map { DayWords.due($0, now) }, reminder: $0.id, tag: ReminderBook.tag($0)) }
         made.todoCount = shown.count
         made.nextReminder = ReminderBook.line(shown, now)
+        made.quick = quick
         made.agenda = agenda
         made.nextEvent = ""
         made.place = place
@@ -55,7 +66,7 @@ private actor FakePhone: GlassesBackend {
     func agentAnswer(pane: String, choice: String, mark: String) async throws {}
     func agentOutput(pane: String) async throws -> String { "" }
     func agentPrompt(pane: String, text: String) async throws {}
-    func ask(_ question: String) async throws -> String { "" }
+    func ask(_ question: String, after: [AskTurn]) async throws -> String { "" }
     func mark(id: String, at: Date) async throws {}
 }
 
@@ -96,8 +107,9 @@ private actor FakePhone: GlassesBackend {
     await session.close()
     for command in ["C 1", "I wake", "T 12000", "I open"] { await line.command(command) }
     connect()
+    /// The lens has room for five rows at a time.
     func rows(_ what: String, _ wanted: [String]) async throws {
-        try await shows(what) { screen in screen[0].hasPrefix("Dashboard Todos") && screen.dropFirst(2).filter { $0.hasPrefix("> ") || $0.hasPrefix("  ") }.map { String($0.dropFirst(2)) } == wanted }
+        try await shows(what) { screen in screen[0].hasPrefix("Dashboard Todos") && screen.dropFirst(2).filter { $0.hasPrefix("> ") || $0.hasPrefix("  ") }.map { String($0.dropFirst(2)) } == Array(wanted.prefix(5)) }
     }
     func completed(_ wanted: [String]) async throws {
         for _ in 0..<150 {
@@ -200,6 +212,105 @@ private actor FakePhone: GlassesBackend {
         try await pass()
         try await completed(["z"])
         try await rows("one less", ["Call Sam", "Pay rent"])
+    }
+
+    await test("quick items: what the glasses name by a tag is what was written here, also when the list is another by now") {
+        var quick = QuickTodos()
+        quick.set(["Milk", "  Call   back ", "milk?", "Milk", "", "One that is much too long for it", "\u{1F35E}"])
+        try expect(quick.titles == ["Milk", "Call back", "milk?", "One that is much too"], "\(quick.titles)")
+        try expect(ReminderBook.tag(of: "Milk") == 0x6FA42D && ReminderBook.tag(of: "Call back") == 0x10C0A2, "not the glasses' tag")
+        try expect(quick.wire == "1\u{1F}Milk\u{1F}Call back\u{1F}milk?\u{1F}One that is much too" && QuickTodos().wire == "1", quick.wire)
+        quick.set(["Bread"])
+        try expect(quick.title(0x6FA42D) == "Milk" && quick.title(5) == nil, "an earlier one is forgotten")
+        quick.set((0..<9).map { "Item number long \($0) \u{E4}\u{E4}" })
+        try expect(quick.titles.count == 6 && quick.wire.utf8.count <= GlassesWire.Field.todoQuick.capacity, "\(quick.wire.utf8.count) bytes")
+        quick.note(.init(tag: 1, at: 2))
+        let store = UserDefaults(suiteName: "lens-quick-\(UUID().uuidString)")!
+        quick.save("quick", in: store)
+        let again = QuickTodos.read("quick", in: store)
+        try expect(again == quick && again.has(.init(tag: 1, at: 2)) && !again.has(.init(tag: 1, at: 3)), "not kept")
+    }
+
+    await test("later: the words said after it become its name, the wearer's own first, without what leads up to them") {
+        func name(_ lines: (String, Bool?)...) -> String? { LaterWords.title(from: lines.map { ($0.0, $0.1) }) }
+        try expect(name(("Remind me to call the plumber. He is in until five.", nil)) == "Call the plumber", "\(name(("Remind me to call the plumber. He is in until five.", nil)) ?? "")")
+        try expect(name(("Um.", nil), ("okay, so remind me about the green folder", nil)) == "The green folder", "leads")
+        try expect(name(("Pass the salt", false), ("order the filters", true)) == "Order the filters" && name(("Pass the salt", false)) == nil, "another's words")
+        try expect(name() == nil && name(("Uh.", nil)) == nil && name(("Remind me later.", nil)) == nil, "nothing said")
+        let long = name((String(repeating: "word ", count: 40), nil)) ?? ""
+        try expect(long.hasSuffix("word...") && long.count <= 84, long)
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        try expect(LaterWords.title(Date(timeIntervalSince1970: 1_577_836_800 + 54_240), calendar: utc) == "Remind me later, Jan 1 15:04", LaterWords.title(Date(timeIntervalSince1970: 1_577_836_800 + 54_240), calendar: utc))
+    }
+
+    await test("added on the glasses with the phone away, over a restart, and a to-do on the phone once when it is back") {
+        await fill()
+        await desk.set { phone in
+            phone.quick = QuickTodos()
+            phone.quick?.set(["Milk", "Call back"])
+        }
+        bridge.post(.fetch)
+        await wearer("todos")
+        try await rows("with a row to add", ["Send the deck", "Call Sam", "Book flights", "Pay rent", "Add"])
+        await hangUp()
+        await line.command("C 0")
+        // "Add" is the last row. The second quick item, and then "Remind me later".
+        await wearer("todos", "down", "down", "down", "down", "press", "down", "press")
+        try await shows("one waits") { $0.contains { $0.contains("+ Call back") } }
+        await wearer("todos", "down", "down", "down", "down", "down", "press", "down", "down", "press")
+        try await shows("two wait") { $0.contains { $0.contains("+ Remind me later") } && $0.contains { $0.contains("+ Call back") } }
+        await wearer("todos", "press")
+        // Long enough for it to be stored. Then they start again, with no phone.
+        await line.command("T 6000")
+        await line.command("D todos")
+        try await pass()
+        await wearer("todos")
+        try await shows("back after a restart") { screen in
+            ["Call Sam", "Pay rent", "+ Call back", "+ Remind me later"].allSatisfy { row in screen.contains { $0.contains(row) } } && !screen.contains { $0.contains("Send the deck") }
+        }
+        // The first time it cannot be done: they keep it.
+        await desk.set { $0.refuses = true }
+        await line.command("C 1")
+        connect()
+        try await pass()
+        let early = await desk.made.count + desk.completed.count
+        try expect(early == 0, "done though it was refused")
+        await wearer("todos")
+        try await shows("still waiting") { $0.contains { $0.contains("+ Call back") } }
+        await hangUp()
+        await line.command("C 0")
+        await desk.set { $0.refuses = false }
+        await line.command("C 1")
+        connect()
+        try await pass()
+        try await pass()
+        // The tick was refused too, and that one is back on the list, as ever.
+        try await completed([])
+        let made = await desk.made, titles = await desk.book.open.map(\.title)
+        try expect(made.count == 2 && titles.count == 6 && titles.contains("Call back") && titles.contains { $0.hasPrefix("Remind me later, ") }, "\(made) \(titles)")
+        await wearer("todos")
+        try await rows("in step", ["Send the deck", "Call Sam", "Book flights", "Pay rent"] + titles.suffix(2) + ["Add"])
+        await wearer("down", "down", "down", "down", "down", "down")
+        try await shows("the end of it") { screen in screen.contains { $0.contains("Remind me later, ") } && screen.contains("> Add") }
+        // A tick made without the phone is still told after a restart, and done once.
+        await hangUp()
+        await line.command("C 0")
+        await wearer("todos", "press")
+        await line.command("T 6000")
+        await line.command("D todos")
+        try await pass()
+        await line.command("C 1")
+        connect()
+        try await pass()
+        try await completed(["a"])
+        await wearer("todos")
+        try await rows("one less", ["Call Sam", "Book flights", "Pay rent"] + titles.suffix(2) + ["Add"])
+        let again = await desk.made.count
+        try expect(again == 2, "\(again) were made")
+        await desk.set { $0.quick = nil }
+        bridge.post(.fetch)
+        try await rows("nothing to add with", ["Call Sam", "Book flights", "Pay rent"] + titles.suffix(2))
     }
 
     await test("no access is said on the glasses, and is not an empty list") {

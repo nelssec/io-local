@@ -6,6 +6,8 @@ struct NavigateView: View {
     @State private var link = GlassesLink.shared
     @State private var query = ""
     @State private var places = PlaceSearch()
+    @State private var map = StreetMap.shared
+    @State private var travel = Travel.shared
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -23,8 +25,10 @@ struct NavigateView: View {
             NavigationStack {
                 Screen {
                     field
+                    byFootOrCar
                     if !open { status }
                     choices(open: open)
+                    idleMap
                 }
                 .navigationTitle(open ? "Where to" : "Drive")
             }
@@ -34,6 +38,14 @@ struct NavigateView: View {
             navigator.warm()
         }
         .onChange(of: navigator.running) { _, _ in places.refresh() }
+    }
+
+    /// Kept for the next route; with one under way it is asked for again.
+    private var byFootOrCar: some View {
+        Picker("How you travel", selection: Binding(get: { navigator.running ? travel.mode : travel.forRoutes }, set: { travel.choose($0) })) {
+            ForEach([TravelMode.driving, .walking], id: \.self) { Text($0.label).tag($0) }
+        }
+        .pickerStyle(.segmented)
     }
 
     private var field: some View {
@@ -155,6 +167,26 @@ struct NavigateView: View {
         }
     }
 
+    /// The map on the glasses' Navigation page while there is no route, and where the position goes for it.
+    private var idleMap: some View {
+        Panel {
+            Toggle("Show the map with no route", isOn: Binding(get: { map.on }, set: { map.on = $0 }))
+            Text("Open Navigation on the glasses to see the streets around you. It works while Lens is open on this phone, and only then uses your position. "
+                + (BrainMode.isPhone
+                    ? "Apple gets it for the streets and their names. Not every street is shown."
+                    : "Your relay gets it for the streets, and Apple for the name of the one you are on. Off, your relay gets it only during a route."))
+                .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 6)
+            Text("On that page the crown brings the map closer, and a press opens a menu: a place found by voice, and in a car the speed and the bends ahead without a map. What you say there is looked up in Apple Maps.")
+                .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 6)
+            Picker("Speed while driving", selection: $travel.unit) {
+                Text("As your region").tag(SpeedUnit.region)
+                Text("mph").tag(SpeedUnit.mph)
+                Text("km/h").tag(SpeedUnit.kmh)
+            }
+            .padding(.top, 10)
+        }
+    }
+
     /// The route under way: the next turn large, the way the glasses show it.
     private var route: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -168,6 +200,9 @@ struct NavigateView: View {
                 .padding(.top, 10)
             Text(navigator.instruction).font(.title3.weight(.semibold)).foregroundStyle(.white).padding(.top, 2)
             Text(navigator.totals).font(Theme.readout(.footnote)).opacity(0.8).padding(.top, 10)
+            if !navigator.unchanged.isEmpty {
+                Text(navigator.unchanged).font(.footnote).foregroundStyle(Theme.dim).padding(.top, 6)
+            }
             if !navigator.streets {
                 Text("No street lines from your relay: the glasses show the route only.")
                     .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 6)

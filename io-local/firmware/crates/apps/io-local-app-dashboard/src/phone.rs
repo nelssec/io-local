@@ -21,17 +21,26 @@ pub fn phone_alert(said: &PhoneAlert) -> Option<NotifyMessage> {
             from_phone(FromPhone::Acted { uid: *uid, taken: *taken });
             None
         }
+        // The firmware sends the reply on with it (`reply_from`).
+        PhoneAlert::From(_) => None,
         PhoneAlert::New(one) | PhoneAlert::Changed(one) | PhoneAlert::Old(one) => {
             // Only the apps the wearer switched on in Lens. A copy: the board the name lives in
             // is about to be written to.
             let mut name = String::<24>::new();
             push_clipped(&mut name, board().notify_name(&one.app)?);
             let seen = Seen { uid: Some(one.uid), app: &name, from: &one.title, body: &one.message, positive: &one.positive, negative: &one.negative };
+            // What Lens says on the phone about a reply given here is no news to its giver.
+            if one.app.ends_with(".glasses") && one.title.starts_with("Reply ") {
+                return None;
+            }
             let banner = from_phone(match said {
                 PhoneAlert::New(_) => FromPhone::New(seen),
                 PhoneAlert::Changed(_) => FromPhone::Changed(seen),
                 _ => FromPhone::Old(seen),
             });
+            if let Some(kept) = board_mut().notice_of(one.uid) {
+                kept.answered = one.category != CATEGORY_INCOMING_CALL && crate::reply::answers_app(&one.app);
+            }
             banner.then(|| NotifyMessage::Toast(toast(one, &name)))
         }
     }

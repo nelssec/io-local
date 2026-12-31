@@ -48,7 +48,7 @@ pub enum ShellTransitionMode {
     OpenApp,
     /// Returning from an app back to Hub (inverse shrink-back).
     CloseToHub,
-    /// Switching directly between two non-Hub apps (e.g. via Quick Panel or Handoff).
+    /// Switching directly between two non-Hub apps (e.g. via Handoff).
     SwitchApp,
     /// Optical expansion waking into `PowerState::Active`.
     WakeActive,

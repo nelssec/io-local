@@ -129,7 +129,7 @@ export async function startRelay({ env = {}, config = null, frozen = true, whisp
   const child = spawn(process.execPath, [...(frozen ? ["--import", path.join(here, "frozen-clock.mjs")] : []), "server.mjs"], {
     cwd: relayDir,
     env: {
-      ...kept, TZ: "UTC", FROZEN_AT: FROZEN, GLASSES_RELAY_PORT: String(port), GLASSES_DATA_DIR: data, GLASSES_HERDR: herdr,
+      ...kept, TZ: "UTC", FROZEN_AT: FROZEN, GLASSES_RELAY_PORT: String(port), GLASSES_DATA_DIR: data, GLASSES_TURN_QUIET_MS: "0", GLASSES_HERDR: herdr,
       GLASSES_LOCAL_CONFIG: local, GLASSES_VOICE_MODELS: path.join(data, "no-models"), GLASSES_WHISPER_URL: `http://127.0.0.1:${whisperPort}`, ...env,
     },
     stdio: ["ignore", "pipe", "pipe"],

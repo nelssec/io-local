@@ -149,11 +149,17 @@ pub struct Picture<'a> {
     pub bytes: &'a [u8],
     pub first: usize,
     pub stride: usize,
+    /// Rows the picture was moved down by for that eye (`EyeFit`): undone here.
+    pub down: i8,
 }
 
 impl<'a> Picture<'a> {
     fn row(&self, y: usize) -> &'a [u8] {
-        let from = self.first + y * self.stride;
+        let Some(kept) = y.checked_add_signed(self.down as isize).filter(|kept| *kept < HEIGHT) else {
+            // Moved off the display. What was there is not known.
+            return &[0; ROW];
+        };
+        let from = self.first + kept * self.stride;
         self.bytes.get(from..from + ROW).unwrap_or(&[])
     }
 }
@@ -756,7 +762,7 @@ mod tests {
     }
 
     fn picture(bytes: &[u8]) -> Picture<'_> {
-        Picture { bytes, first: 0, stride: ROW }
+        Picture { bytes, first: 0, stride: ROW, down: 0 }
     }
 
     /// All pieces of the frame on its way, as `size` a piece at most.
@@ -787,6 +793,37 @@ mod tests {
 
     fn seen_rows(viewer: &Viewer) -> Vec<u8> {
         viewer.rows.iter().flatten().copied().collect()
+    }
+
+    /// The phone sees the picture as it was drawn, not as it was moved for one eye.
+    #[test]
+    fn a_picture_moved_for_an_eye_is_shown_as_it_was_drawn() {
+        let mut seed = 0x77;
+        let drawn: Vec<u8> = (0..ROW * HEIGHT).map(|_| noise(&mut seed) as u8 & 0x11).collect();
+        for down in [-8i8, -1, 0, 5] {
+            let moved: Vec<u8> = (0..HEIGHT as isize)
+                .flat_map(|y| {
+                    let from = usize::try_from(y - down as isize).ok().filter(|from| *from < HEIGHT);
+                    from.map_or(vec![0xEE; ROW], |from| drawn[from * ROW..][..ROW].to_vec())
+                })
+                .collect();
+            let (mut mirror, mut viewer) = (on(10), Box::new(Viewer::new()));
+            let mut ms = 100_000;
+            loop {
+                ms += 100;
+                assert!(mirror.make(ms, Picture { down, ..picture(&moved) }, || false));
+                assert_eq!(show(&mut mirror, &mut viewer, 234), Some(Seen::Frame));
+                if mirror.next_row == 0 {
+                    break;
+                }
+            }
+            for (y, row) in seen_rows(&viewer).chunks(ROW).enumerate() {
+                // The rows that were moved off the display are black.
+                let there = (0..HEIGHT as isize).contains(&(y as isize + down as isize));
+                let want = if there { &drawn[y * ROW..][..ROW] } else { &[0; ROW][..] };
+                assert_eq!(row, want, "{down}: row {y}");
+            }
+        }
     }
 
     #[test]

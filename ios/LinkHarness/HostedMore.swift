@@ -57,7 +57,9 @@ final class HomeDevice: @unchecked Sendable {
 
 /// Names and where they lead, for the tests; whatever they lead to is the device on this machine.
 final class Neighbourhood: @unchecked Sendable {
-    let names: [String: [String]]
+    nonisolated(unsafe) var names: [String: [String]]
+    /// Whether Tailscale is on.
+    nonisolated(unsafe) var tailscale = true
     let asked = Lines(), dialled = Lines()
     let port: UInt16
     init(_ names: [String: [String]], port: UInt16) { (self.names, self.port) = (names, port) }
@@ -65,7 +67,7 @@ final class Neighbourhood: @unchecked Sendable {
         HostedWires(classes: [FakeInternet.self], resolve: { [self] name in
             asked.note(name)
             return (names[name] ?? []).compactMap { HostedIP($0) }
-        }, dial: { [self] ip, port in
+        }, tailscaleIsOn: { [self] in tailscale }, tunnel: .loopback, dial: { [self] ip, port in
             dialled.note("\(ip.text) \(port)")
             return .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: self.port)!)
         })
@@ -86,7 +88,7 @@ final class Stage: @unchecked Sendable {
     @MainActor func play(journal: Lines = Lines(), console: Lines = Lines(), states: Lines = Lines(), town: Neighbourhood = Neighbourhood([:], port: 9)) -> HostedRunner {
         lock.withLock { (self.journal, self.console, self.states, self.town) = (journal, console, states, town) }
         if let runner { return runner }
-        let wires = HostedWires(classes: [FakeInternet.self], resolve: { await self.now { $0.town.wires }.resolve($0) }, dial: { self.now { $0.town.wires }.dial($0, $1) })
+        let wires = HostedWires(classes: [FakeInternet.self], resolve: { await self.now { $0.town.wires }.resolve($0) }, tailscaleIsOn: { self.now { $0.town.tailscale } }, tunnel: .loopback, dial: { self.now { $0.town.wires }.dial($0, $1) })
         let new = HostedRunner(session: session, keep: .seconds(2), wires: wires, note: { words in self.now { $0.journal }.note(words) },
                                console: { _, words in self.now { $0.console }.note(words) }, changed: { state in self.now { $0.states }.note("\(state)") })
         runner = new
@@ -135,9 +137,9 @@ private func scratch() -> URL { FileManager.default.temporaryDirectory.appending
         let (values, wrong) = HostedField.accept(["address": " HomeAssistant.local:8123/ ", "token": " abc.def ", "name": "", "every": "17", "loud": "true", "look": "big"], fields)
         try expect(wrong.isEmpty && values == ["address": .text("http://homeassistant.local:8123"), "token": .secret("abc.def"), "every": .number(15), "loud": .flag(true), "look": .text("big")], "\(wrong) \(values)")
         let bad = HostedField.accept(["address": "http://8.8.8.8:8123", "token": "a\nb", "name": String(repeating: "x", count: 1001), "every": "4", "look": "small"], fields).wrong
-        try expect(Set(bad.keys) == ["address", "token", "name", "every", "look"] && bad["address"]!.contains("not an address on a home network") && bad["every"] == "At least 5.", "\(bad)")
+        try expect(Set(bad.keys) == ["address", "token", "name", "every", "look"] && bad["address"]!.contains("not on your home network") && bad["every"] == "At least 5.", "\(bad)")
         for no in ["http://1.2.3", "192.168.1.300", "http://a:b@hub.local", "ftp://hub.local", "http://hub.local/lovelace", "http://hub.local?x", "http://localhost:8123", "http://127.0.0.1", "http://[::1]", "http://[::ffff:192.168.1.1]",
-                   "http://192.168.01.1", "http://0xC0A80101", "http://3232235777", "http://rayneo.local", "http://hub.example.cn", "http://hub.local:0", "http://hub.local:99999", "169.254.1.1", "100.64.0.1", "http://h\u{FF55}b.local", ""] {
+                   "http://192.168.01.1", "http://0xC0A80101", "http://3232235777", "http://rayneo.local", "http://hub.example.cn", "http://hub.local:0", "http://hub.local:99999", "169.254.1.1", "100.128.0.1", "http://h\u{FF55}b.local", ""] {
             try expect((try? HostedHome.read(no)) == nil, "\(no) was taken")
         }
         for (typed, origin) in ["192.168.1.20": "http://192.168.1.20", "https://10.0.0.5:8443/": "https://10.0.0.5:8443", "http://[FD00::0:1]:81": "http://[fd00::1]:81", "HUB:8123": "http://hub:8123", "https://hub.local:443": "https://hub.local"] {
@@ -150,7 +152,7 @@ private func scratch() -> URL { FileManager.default.temporaryDirectory.appending
         let suite = "hosted-test-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let vault = FakeVault(), values = HostedValues(defaults: defaults, vault: vault), fields = try ZipMaker.app("1", homeFields).fields
+        let vault = FakeVault(), values = HostedValues(defaults: defaults, vault: vault) { _ in HostedLists(storage: HostedStorage(folder: scratch())) }, fields = try ZipMaker.app("1", homeFields).fields
         let secret = "eyJhbGciOi.SECRET-token_123"
         try expect(values.settings("a.b", fields).missing == ["Address", "Token"] && values.settings("a.b", fields).values == ["every": .number(15), "loud": .flag(false), "look": .text("list")], "\(values.settings("a.b", fields))")
         try values.keep(["address": .text("http://192.168.1.20:8123"), "token": .secret(secret), "name": .text("Hall")], app: "a.b", fields)
@@ -176,7 +178,7 @@ private func scratch() -> URL { FileManager.default.temporaryDirectory.appending
         try expect(vault.kept.isEmpty && defaults.data(forKey: HostedValues.key) == nil, "what a deleted Lens left behind")
         // What was approved before there were addresses at home is still read; and leave goes with the address.
         var allowed = try JSONDecoder().decode(HostedAllowed.self, from: Data(#"{"file":"x","hosts":["one.example"],"calendar":true}"#.utf8))
-        try expect(allowed.hosts == ["one.example"] && allowed.calendar && allowed.home.isEmpty, "\(allowed)")
+        try expect(allowed.hosts == ["one.example"] && allowed.calendar && allowed.home.isEmpty && !allowed.notices, "\(allowed)")
         allowed.home = ["http://192.168.1.20:8123": "", "http://192.168.1.21:8123": ""]
         allowed.keepOnly([try HostedHome.read("192.168.1.21:8123")])
         try expect(allowed.home.keys.sorted() == ["http://192.168.1.21:8123"], "\(allowed)")
@@ -324,7 +326,7 @@ private func scratch() -> URL { FileManager.default.temporaryDirectory.appending
         do {
             _ = try await body("http://gone.local/")
             throw Failed(message: "a name nobody has")
-        } catch let trouble as HostedHomeTrouble { try expect(trouble == .away("gone.local"), "\(trouble)") }
+        } catch let trouble as HostedHomeTrouble { try expect(trouble == .unknown("gone.local"), "\(trouble)") }
         // A name on the internet that leads home, approved as a public host only.
         for host in ["rebind.example.com", "self.example.com", "mapped.example.com", "mixed.example.com"] { try expect(try await refused("https://\(host)/") == .leadsHome(host), host) }
         try expect(town.dialled.all.count == before && FakeInternet.asked.all.isEmpty, "none of them was connected to: \(town.dialled.all) \(FakeInternet.asked.all)")
@@ -381,7 +383,8 @@ private func scratch() -> URL { FileManager.default.temporaryDirectory.appending
         let server = try openssl(["s_server", "-accept", "\(port)", "-key", "key.pem", "-cert", "cert.pem", "-www"])
         defer { server.terminate() }
         try await Task.sleep(for: .milliseconds(700))
-        let town = Neighbourhood(["hub.local": ["192.168.1.20"]], port: port), hub = try HostedHome.read("https://hub.local:8123")
+        for (at, address) in ["https://hub.local:8123", "https://192.168.1.20:8123", "https://100.101.102.103:8123"].enumerated() {
+        let town = Neighbourhood(["hub.local": ["192.168.1.20"]], port: port), hub = try HostedHome.read(address)
         var print = ""
         do {
             try await HostedFetch.knock(hub, pin: "", wires: town.wires, patience: 5)
@@ -391,15 +394,45 @@ private func scratch() -> URL { FileManager.default.temporaryDirectory.appending
         func ask(_ pin: String) async throws -> Int {
             let net = HostedFetch(app: "t", leave: .init(named: [hub], homes: [hub: pin]), wires: town.wires) { _ in }
             defer { net.close() }
-            return try await net.fetch(.init(url: "https://hub.local:8123/")).status
+            return try await net.fetch(.init(url: address + "/")).status
         }
         try expect(try await ask(print) == 200, "the one agreed to")
         for other in ["", String(print.reversed())] {
             do {
                 _ = try await ask(other)
                 throw Failed(message: "a certificate nobody agreed to")
-            } catch HostedHomeTrouble.untrusted(let its) { try expect(its == print, its) }
+            } catch HostedHomeTrouble.untrusted(let its) { try expect(its == print, "\(at): \(its)") }
         }
+        }
+        // All of the way, as a tester went it: a package with no hosts and two address fields, typed, saved, switched on, asked.
+        let package = try ZipMaker.app("""
+        iolocal.on('action', async () => {
+          if (!iolocal.fetch) return 'not switched on';
+          const said = [];
+          for (const key of ['home', 'away']) { try { said.push((await iolocal.fetch(iolocal.settings.get(key) + '/api/')).status); } catch (e) { said.push(e.message); } }
+          return said.join(' ');
+        });
+        """, ",\"networkHosts\":[],\"settings\":[{\"key\":\"home\",\"label\":\"At home\",\"kind\":\"address\",\"required\":true},{\"key\":\"away\",\"label\":\"Away\",\"kind\":\"address\"},{\"key\":\"test\",\"label\":\"Test\",\"kind\":\"action\"}]")
+        let town = Neighbourhood(["ha.home.arpa": ["192.168.1.20"], "ha.example.ts.net": ["100.101.102.103"]], port: port)
+        let (values, wrong) = HostedField.accept(["home": "https://ha.home.arpa", "away": "https://ha.example.ts.net"], package.fields)
+        try expect(wrong.isEmpty && values["home"] == .text("https://ha.home.arpa") && values["away"] == .text("https://ha.example.ts.net"), "\(wrong) \(values)")
+        let settings = HostedSettings(package.fields, kept: values)
+        try expect(package.named(settings).map(\.origin).sorted() == ["https://ha.example.ts.net", "https://ha.home.arpa"], "what there is to switch on")
+        var pins: [HostedHome: String] = [:]
+        for home in settings.homes {
+            do {
+                try await HostedFetch.knock(home, pin: "", wires: town.wires, patience: 5)
+                throw Failed(message: "an unknown certificate was accepted")
+            } catch HostedHomeTrouble.untrusted(let its) { pins[home] = its }
+        }
+        func run(_ homes: [HostedHome: String]) async -> String {
+            await HostedErrand.run(.action, "test", package: package, grants: .init(homes: homes, settings: settings), wires: town.wires) { _ in }.text
+        }
+        let off = await run([:]), on = await run(pins)
+        try expect(off == "not switched on" && on == "200 200", "\(off), then \(on)")
+        town.names = ["ha.home.arpa": ["100.101.102.103"]]
+        let moved = await run(pins)
+        try expect(moved.contains("ha.home.arpa leads to a Tailscale address") && moved.contains("finds no device named ha.example.ts.net"), moved)
     }
 }
 
@@ -530,20 +563,27 @@ func saveWithoutEnd(_ folder: String) -> Never {
     guard let folder = ProcessInfo.processInfo.environment["LENS_HOSTED_APPS"] else { return }
     await test("hosted apps on the glasses: the Home Assistant sample, from nothing filled in to a lamp switched on") {
         let token = "eyJhbGciOiJIUzI1NiJ9.stand-in.TOKEN"
-        let lit = Lines()
+        let lit = Lines(), admin = Lines()
         let device = try HomeDevice { line, headers, body in
-            let parts = line.split(separator: " ")
+            let parts = line.split(separator: " "), json = "Content-Type: application/json\r\n"
             guard headers["authorization"] == "Bearer \(token)" else { return HomeDevice.say("401 Unauthorized", "401: Unauthorized") }
             func state(_ id: String) -> String? {
                 switch id {
                 case "light.kitchen": #"{"entity_id":"light.kitchen","state":"\#(lit.all.count % 2 == 1 ? "on" : "off")","attributes":{"friendly_name":"Kitchen lamp"}}"#
                 case "climate.hall": #"{"entity_id":"climate.hall","state":"heat","attributes":{"friendly_name":"Hall","current_temperature":20.5}}"#
                 case "sensor.outside": #"{"entity_id":"sensor.outside","state":"4.2","attributes":{"friendly_name":"Outside","unit_of_measurement":"\u00b0C"}}"#
+                case "alarm_control_panel.house": #"{"entity_id":"alarm_control_panel.house","state":"armed_away","attributes":{"friendly_name":"House alarm"}}"#
                 default: nil
                 }
             }
+            if line.hasPrefix("GET /api/ ") { return HomeDevice.say("200 OK", #"{"message":"API running."}"#, json) }
+            if line.hasPrefix("GET /api/states ") { return HomeDevice.say("200 OK", "[" + ["light.kitchen", "climate.hall", "sensor.outside", "alarm_control_panel.house"].compactMap(state).joined(separator: ",") + #",{"entity_id":"sun.sun","state":"up"}]"#, json) }
+            if line.hasPrefix("POST /api/template "), body.contains("area_name(s.entity_id)") {
+                guard admin.all.isEmpty else { return HomeDevice.say("401 Unauthorized", "401: Unauthorized") }
+                return HomeDevice.say("200 OK", #"[["climate.hall","Hall","Hall"],["sensor.outside","Outside",""],["light.kitchen","Kitchen lamp","Kitchen"],["alarm_control_panel.house","House alarm",""],["sun.sun","Sun",""]]"#)
+            }
             if parts[0] == "GET", parts[1].hasPrefix("/api/states/") {
-                return state(String(parts[1].dropFirst(12))).map { HomeDevice.say("200 OK", $0, "Content-Type: application/json\r\n") } ?? HomeDevice.say("404 Not Found", #"{"message":"Entity not found."}"#)
+                return state(String(parts[1].dropFirst(12))).map { HomeDevice.say("200 OK", $0, json) } ?? HomeDevice.say("404 Not Found", #"{"message":"Entity not found."}"#)
             }
             if line.hasPrefix("POST /api/services/light/toggle "), body == #"{"entity_id":"light.kitchen"}"# {
                 lit.note("toggle")
@@ -554,29 +594,59 @@ func saveWithoutEnd(_ folder: String) -> Never {
         defer { device.stop() }
         try await until("the stand-in is up") { device.port != 0 }
         let package = try HostedPackage(Data(contentsOf: URL(filePath: folder).appending(path: "home-control.rpk")))
-        let town = Neighbourhood(["homeassistant.local": ["192.168.1.20"]], port: device.port), journal = Lines()
+        let town = Neighbourhood(["homeassistant.local": ["192.168.1.20"], "home.net-1.ts.net": ["100.101.102.103"]], port: device.port), journal = Lines()
         let runner = Stage.shared.play(journal: journal, town: town)
         let clock = Task { while !Task.isCancelled { await responder.command("T 50"); try? await Task.sleep(for: .milliseconds(50)) } }
-        let saved = scratch()
-        defer { clock.cancel(); try? FileManager.default.removeItem(at: saved) }
-        let storage = HostedStorage(folder: saved)
-        func offer(_ typed: [String: String], on: Bool) async throws {
+        let saved = scratch(), form = scratch()
+        defer { clock.cancel(); for folder in [saved, form] { try? FileManager.default.removeItem(at: folder) } }
+        let storage = HostedStorage(folder: saved), lists = HostedLists(storage: HostedStorage(folder: form))
+        func grants(_ typed: [String: String], on: Bool) throws -> HostedSandbox.Grants {
             let (values, wrong) = HostedField.accept(typed, package.fields)
             try expect(wrong.isEmpty, "\(wrong)")
             let settings = HostedSettings(package.fields, kept: values)
-            await runner.offer([.init(offer: .init(id: 1, icon: 0, name: package.name), package: package, grants: .init(homes: on ? Dictionary(uniqueKeysWithValues: settings.homes.map { ($0, "") }) : [:], settings: settings, storage: storage))])
+            return .init(homes: on ? Dictionary(uniqueKeysWithValues: settings.homes.map { ($0, "") }) : [:], settings: settings, storage: storage, lists: lists)
+        }
+        func offer(_ typed: [String: String], on: Bool) async throws {
+            await runner.offer([.init(offer: .init(id: 1, icon: 0, name: package.name), package: package, grants: try grants(typed, on: on))])
+        }
+        func errand(_ what: HostedErrand.What, _ key: String, _ typed: [String: String], on: Bool = true) async throws -> HostedErrand.Outcome {
+            await HostedErrand.run(what, key, package: package, grants: try grants(typed, on: on), wires: town.wires) { event in if case .log(let words) = event { journal.note(words) } }
         }
         func picture(_ name: String) async { await responder.command("T 700"); await responder.command("V " + name) }
+
+        // On the phone: test, fill the lists, and what is said when something is not right yet.
         var typed: [String: String] = [:]
-        try await offer(typed, on: false)
+        var came = try await errand(.action, "test", typed)
+        try expect(came == .init(text: "Still to fill in: At home, Long-lived token", went: false), "\(came)")
+        typed = ["home": "homeassistant.local:8123", "away": "home.net-1.ts.net:8123", "token": token]
+        came = try await errand(.offer, "shown", typed, on: false)
+        try expect(!came.went && came.text.contains("switch the address on") && device.heard.all.isEmpty, "\(came)")
+        came = try await errand(.action, "test", typed)
+        try expect(came == .init(text: "At home: answers. Over Tailscale: answers", went: true), "\(came)")
+        town.tailscale = false
+        came = try await errand(.action, "test", typed)
+        try expect(came == .init(text: "At home: answers. Over Tailscale: Tailscale is off on this iPhone", went: true), "\(came)")
+        town.tailscale = true
+        came = try await errand(.offer, "shown", typed)
+        let offered = lists.items("shown")
+        try expect(came == .init(text: "4 devices", went: true) && offered.map(\.value) == ["light.kitchen", "climate.hall", "alarm_control_panel.house", "sensor.outside"] && offered.map(\.group) == ["Lights", "Climate", "Alarms", "Sensors"], "\(came) \(offered)")
+        try expect(offered[0] == .init(value: "light.kitchen", label: "Kitchen lamp", detail: "light.kitchen \u{b7} Kitchen", group: "Lights", icon: "light") && ["folders", "climate", "alarm"].allSatisfy { key in package.fields.first { $0.key == key }?.source == "shown" }, "\(offered)")
+        try expect(lists.status("server") == .init(text: "Two routes, at home now", tone: .ok), "\(String(describing: lists.status("server")))")
+        admin.note("no administrator")
+        came = try await errand(.offer, "shown", typed)
+        try expect(came.text == "4 devices" && lists.items("shown").map(\.detail) == lists.items("shown").map(\.value), "\(came) \(lists.items("shown"))")
+        came = try await errand(.offer, "shown", typed.merging(["token": "wrong"]) { $1 })
+        try expect(came == .init(text: "Home Assistant does not accept the token", went: false) && lists.items("shown").count == 4, "\(came)")
+
+        // On the glasses.
+        try await offer([:], on: false)
         await wearer("apps", "press")
-        try await shows("what to fill in") { $0.joined(separator: " ").contains("Fill in on your phone") && $0.joined(separator: " ").contains("Access token") }
+        try await shows("what to fill in") { $0.joined(separator: " ").contains("Fill in on your phone") && $0.joined(separator: " ").contains("Long-lived token") }
         await picture("home_fill_in")
-        // Filled in while it runs, and not switched on yet.
-        typed = ["address": "homeassistant.local:8123", "token": "wrong", "entities": "light.kitchen, climate.hall, sensor.outside, light.gone"]
+        let shown = HostedValue.json(["light.kitchen", "climate.hall", "light.gone"]), folders = HostedValue.json([HostedFolder(name: "Downstairs", items: ["climate.hall", "sensor.outside"])])
+        typed.merge(["token": "wrong", "shown": shown, "folders": folders]) { $1 }
         try await offer(typed, on: false)
         try await shows("what to switch on") { $0.joined(separator: " ").contains("Switch on http://homeassistant.local:8123") }
-        try expect(device.heard.all.isEmpty, "nothing was sent")
         try await offer(typed, on: true)
         try await shows("closed, as it may do more now") { $0[0].hasPrefix("Dashboard") }
         await wearer("apps", "press")
@@ -584,29 +654,65 @@ func saveWithoutEnd(_ folder: String) -> Never {
         await picture("home_bad_token")
         typed["token"] = token
         try await offer(typed, on: true)
+        // The folder first, then what is in none.
         let screen = try await shows("the house") { $0.contains("Kitchen lamp") && $0.contains("off") && $0.contains("not found") }
-        try expect(screen.contains("heat, 20.5\u{b0}") && screen.contains("4.2 \u{b0}C"), "\(screen)")
-        await picture("home_list")
+        try expect(screen.contains("Downstairs") && screen.contains("2 >") && !screen.contains("Hall") && screen.contains("1 of 3"), "\(screen)")
+        await picture("home_folders")
         await wearer("press")
-        try await shows("the lamp on") { $0.contains("on") }
-        try expect(lit.all.count == 1, "switched once")
-        await picture("home_on")
-        await wearer("down", "press")
+        try await shows("in the folder") { $0.contains("< Back") && $0.contains("heat, 20.5\u{b0}") && $0.contains("4.2 \u{b0}C") && $0.contains("2 of 3") }
+        await picture("home_folder")
+        await wearer("press")
         try await shows("the thermostat, whose switch the stand-in lacks") { $0.joined(separator: " ").contains("answered 400") }
         await wearer("press")
-        try await shows("the list again") { $0.contains("Hall") }
+        try await shows("the folder again") { $0.contains("Hall") }
+        await wearer("up", "press")
+        try await shows("out of it") { $0.contains("Downstairs") && $0.contains("1 of 3") }
+        await wearer("down", "press")
+        try await shows("the lamp on") { $0.contains("on") }
+        try expect(lit.all.count == 1, "switched once")
         await wearer("long")
         try await until("let go") { journal.all.last?.hasSuffix(": closed") == true }
-        try expect(try storage.get("chosen") == "\"climate.hall\"", "\(try storage.keys())")
-        // Started anew it stands where it was left.
+        try expect(try storage.get("chosen") == "\"light.kitchen\"", "\(try storage.keys())")
+        // Started anew it stands where it was left; and the two other layouts.
         await wearer("apps", "press")
-        try await shows("the second of four") { $0.contains("2 of 4") && $0.contains("Hall") }
-        device.stop()
+        try await shows("the second of three") { $0.contains("2 of 3") && $0.contains("Kitchen lamp") }
+        typed["layout"] = "tiles"
+        try await offer(typed, on: true)
+        try await shows("tiles, the folder's among them") { $0.contains("Outside") && $0.contains("4.2 \u{b0}C") && $0.contains("Kitchen lamp") && $0.contains("1 of 4") }
+        await picture("home_tiles")
+        typed["layout"] = "quick"
+        try await offer(typed, on: true)
+        try await shows("one list") { $0.contains("Hall") && $0.contains("1 of 4") }
+        // The one alarm and the one thermostat, each chosen from the same list; the latter is there already.
+        (typed["climate"], typed["alarm"]) = ("climate.hall", "alarm_control_panel.house")
+        try await offer(typed, on: true)
+        try await shows("five, the alarm among them") { $0.contains("1 of 5") }
+        await wearer("down", "down", "down")
+        try await shows("the alarm, only to read") { $0.contains("House alarm") && $0.contains("armed away") && $0.contains("4 of 5") }
         await wearer("press")
-        try await Task.sleep(for: .milliseconds(300))
-        try await shows("no answer") { $0.joined(separator: " ").contains("does not answer") }
+        try await shows("no press can disarm it") { $0.contains("This one is only shown") }
+        (typed["climate"], typed["alarm"]) = (nil, nil)
+        await wearer("up", "up", "up")
+        try await offer(typed, on: true)
+        try await shows("four again") { $0.contains("1 of 4") }
+        // Away: home does not answer, Tailscale does; and then neither.
+        // What is being read now may still go by the address at home.
+        try await Task.sleep(for: .milliseconds(600))
+        town.names["homeassistant.local"] = nil
+        await wearer("press")
+        try await shows("an order is not given twice") { $0.joined(separator: " ").contains("finds no device named") }
+        try expect(lit.all.count == 1, "switched by the other way as well")
+        await wearer("press")
+        try await shows("read over Tailscale") { $0.contains("Kitchen lamp") && $0.contains("1 of 4") }
+        try expect(town.dialled.all.last == "100.101.102.103 8123" && lists.status("server") == .init(text: "Two routes, Tailscale now", tone: .ok), "\(town.dialled.all.suffix(2)) \(String(describing: lists.status("server")))")
+        await wearer("press")
+        try await until("the lamp by the way that works") { lit.all.count == 2 }
+        town.tailscale = false
+        await wearer("press")
+        try await shows("why not") { $0.joined(separator: " ").contains("Tailscale is off on this iPhone") }
         await picture("home_away")
         await wearer("long")
+        await runner.offer([])
         let log = journal.all.joined(separator: "\n")
         try expect(log.contains("request to homeassistant.local:8123") && !log.contains("TOKEN") && !log.contains("wrong") && !log.contains("light.kitchen"), log)
     }

@@ -20,7 +20,7 @@ final class Teleprompter {
     var showPage = false
 
     @ObservationIgnored private let files = Result { try ScriptFiles(folder: URL.applicationSupportDirectory.appending(path: "Scripts", directoryHint: .isDirectory)) }
-    @ObservationIgnored private var desk: PrompterDesk?
+    @ObservationIgnored private(set) var desk: PrompterDesk?
     @ObservationIgnored private var news: Task<Void, Never>?
 
     init() { scripts = (try? files.get().list()) ?? [] }
@@ -30,6 +30,7 @@ final class Teleprompter {
 
     func connected(_ session: GlassesSession) {
         news?.cancel()
+        VoiceFollow.shared.closed()
         (state, place) = (nil, nil)
         let desk = PrompterDesk(session: session)
         self.desk = desk
@@ -39,7 +40,13 @@ final class Teleprompter {
             if known == nil { known = await desk.state() }
             if Task.isCancelled { return }
             state = known
-            for await now in session.prompterNews { place = now }
+            // The page may have stayed open while the link was gone.
+            if known != nil { try? await desk.tell(PrompterWire.follow(0, .waits)) }
+            for await now in session.prompterNews {
+                place = now
+                VoiceFollow.shared.told(now)
+            }
+            if !Task.isCancelled { VoiceFollow.shared.closed() }
         }
     }
 
@@ -81,6 +88,12 @@ final class Teleprompter {
         return state.holds(ready)
     }
 
+    /// The script in a slot, if it is here as it is there: only then do its words count the same.
+    func script(in slot: Int) -> ScriptFiles.Script? {
+        guard let there = state?.slot(slot) else { return nil }
+        return (scripts.filter { $0.sent == there.crc } + scripts.filter { $0.sent != there.crc }).first { onGlasses($0)?.crc == there.crc }
+    }
+
     /// An earlier version of it is there.
     func older(_ script: ScriptFiles.Script) -> PrompterWire.Slot? {
         guard let slot = script.slot, let there = state?.slot(slot), there.crc == script.sent else { return nil }
@@ -95,11 +108,15 @@ final class Teleprompter {
 
     func send(_ script: ScriptFiles.Script) async { await change { _ = try await self.put(script, $0) } }
 
-    /// Open it on the display, sent first if it has to be. It scrolls three seconds later.
+    /// Open it on the display, sent first if it has to be. It follows the voice, or scrolls three seconds later.
     func start(_ script: ScriptFiles.Script) async {
         await change { desk in
             let slot = try await self.put(script, desk)
-            try await desk.show(slot, run: true)
+            let follows = script.follow == true && VoiceFollow.shared.why(script) == nil
+            // What is there is read again first: the script's words are matched with what the glasses say they have.
+            if follows, self.script(in: slot) == nil, let now = await desk.state() { self.state = now }
+            if follows { VoiceFollow.shared.begin(slot) }
+            try await desk.show(slot, run: !follows)
         }
     }
 

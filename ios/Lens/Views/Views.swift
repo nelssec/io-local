@@ -63,7 +63,7 @@ struct RecordView: View {
                 way("record.circle", "Meeting", "Recorded through your glasses, turned into text on this iPhone, and written up when you stop.")
                 Rule()
                 way("iphone", "On this phone",
-                    "Say \u{201C}\(WakePhrase.shared.phrase)\u{201D} to ask something, set a timer or be reminded. The answer comes up on your glasses.")
+                    "Say \u{201C}\(WakePhrase.shared.spoken)\u{201D} to ask something, set a timer or be reminded. The answer comes up on your glasses.")
             }
             Text("Sound is turned into text on this iPhone, and is deleted once its text is there. \(KeptWords.text) Where text goes: \(PhoneBrain.shared.setup.goes)")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.horizontal, 6)
@@ -74,7 +74,7 @@ struct RecordView: View {
                     "Recorded, transcribed on your own computer and written up with its decisions and action items.")
                 Rule()
                 way("ear", "All day",
-                    "A useful line on your glasses now and then, and what you promise to do goes to Reminders. Say \u{201C}\(WakePhrase.shared.phrase)\u{201D} to ask something.")
+                    "A useful line on your glasses now and then, and what you promise to do goes to Reminders. Say \u{201C}\(WakePhrase.shared.spoken)\u{201D} to ask something.")
             }
             Text("Audio is not kept once your relay has turned it into text. While the relay cannot be reached, it waits on this iPhone or on the glasses. The text is kept on your own computer, which sends it to your AI provider.")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.horizontal, 6)
@@ -255,7 +255,7 @@ struct RecordView: View {
         switch kind {
         case .task: "To do"
         case .reminder: "Remember"
-        case .card, .heard, .more: "Card"
+        case .card, .heard, .more, .called, .asked: "Card"
         }
     }
 

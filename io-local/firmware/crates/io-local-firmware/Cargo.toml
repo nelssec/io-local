@@ -6,6 +6,9 @@ license.workspace = true
 
 [features]
 log-codes = ["io-local-hal/log-codes"]
+# For the new boot switcher and the recovery program (`io-local/recovery`). Off in every build for the glasses until
+# the owner says so; needed from the moment the maker's package lies on the storage chip, so that sound stays off it.
+new-switcher = ["io-local-boot/new-switcher"]
 # Renode automated rollback verification hooks (NEVER enabled in default/release builds!)
 test-short-trial = []
 test-fault = []

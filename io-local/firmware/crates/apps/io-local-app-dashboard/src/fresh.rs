@@ -116,7 +116,12 @@ impl Ages {
         }
     }
 
-    fn set(&mut self, about: About, at_ms: u32) {
+    /// When a part was last known to be true, if anything is known of it.
+    pub fn at_ms(&self, about: About) -> Option<u32> {
+        (self.known & 1 << about as u8 != 0).then_some(self.at_ms[about as usize])
+    }
+
+    pub fn set(&mut self, about: About, at_ms: u32) {
         self.at_ms[about as usize] = at_ms;
         self.known |= 1 << about as u8;
     }

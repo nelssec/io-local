@@ -311,6 +311,7 @@ dependencies = [
  "cortex-m",
  "io-local-hal",
  "io-local-pac",
+ "recovery-choice",
 ]
 
 [[package]]

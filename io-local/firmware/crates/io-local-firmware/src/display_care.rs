@@ -3,8 +3,9 @@
 //!
 //! - [`Light`] (sensors task): once the W1160 has given its ID, the level follows the light
 //!   around the level the owner chose in Settings: lower in the dark (never under half of it),
-//!   the chosen level in a room, higher only outdoors. A change made by hand holds until the
-//!   display next wakes, as before.
+//!   the chosen level in a room, higher only outdoors. A change made by hand holds for five
+//!   seconds and then follows the light too, unless automatic brightness is off in Lens. With a
+//!   map in front in the dark the least is a quarter.
 //! - [`Heat`] (display task): each panel's temperature register is read once a minute while
 //!   the display is on; at stock's warnings the display is dimmed, at stock's limit it is
 //!   switched off for five minutes. Only with the panels' sensors switched on
@@ -14,12 +15,12 @@
 //! The factory record (NOR 0xFF2000, only ever read) gives the light sensor's coefficient and
 //! the panels' temperature offsets. Without the offsets the registers are only logged.
 
-use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use io_local_display::DisplayController;
 use io_local_hal::log_println;
 use io_local_sensors::panel_heat::{self as heat, HeatWatch, PanelHeat};
-use io_local_sensors::{SensorHub, SensorTelemetry, auto_brightness};
+use io_local_sensors::{AutoLevel, Chosen, SensorHub, SensorTelemetry};
 use io_local_storage::NorFlash;
 
 /// The display follows the light. Off: the display stays at the chosen level, as it always has.
@@ -29,13 +30,57 @@ pub const PANEL_HEAT_WATCH: bool = true;
 /// Stock does not read a panel's temperature until it has been on this long.
 const PANEL_SETTLE_MS: u64 = 10_000;
 
-/// The level the owner chose (Settings, the quick panel, or the phone).
-static CHOSEN: AtomicU8 = AtomicU8::new(200);
+/// The level the owner chose (Settings or the phone); bit 8: it holds whatever the light; bit 9: it
+/// was set by hand just now, not come back to by waking. And when the display was put to it.
+static CHOSEN: AtomicU32 = AtomicU32::new(200);
+static CHOSEN_AT_MS: AtomicU32 = AtomicU32::new(0);
+const FIXED: u32 = 1 << 8;
+const HELD: u32 = 1 << 9;
+/// A page with a map is in front.
+static MAP: AtomicBool = AtomicBool::new(false);
 
-/// The display task says what level was chosen.
-#[inline]
+fn put(word: u32) {
+    CHOSEN_AT_MS.store(io_local_hal::time::now_ms() as u32, Relaxed);
+    CHOSEN.store(word, Relaxed);
+}
+
+fn now_chosen() -> Chosen {
+    let word = CHOSEN.load(Relaxed);
+    Chosen { level: word as u8, fixed: word & FIXED != 0, at_ms: CHOSEN_AT_MS.load(Relaxed), held: word & HELD != 0 }
+}
+
+/// The display task says what level was chosen, and puts the display to it.
 pub fn chosen(level: u8) {
-    CHOSEN.store(level, Relaxed);
+    let fixed = level != io_local_app_sdk::BRIGHTNESS_AUTO && CHOSEN.load(Relaxed) & FIXED != 0;
+    put(level as u32 | if fixed { FIXED } else { 0 } | if level != io_local_app_sdk::BRIGHTNESS_AUTO { HELD } else { 0 });
+}
+
+/// All the settings at once. False when the brightness among them is what it was: the display
+/// then stays as it is, which may be dimmer than that.
+pub fn chosen_with(level: u8, fixed: bool) -> bool {
+    let was = now_chosen();
+    if (was.level, was.fixed) == (level, fixed) {
+        return false;
+    }
+    put(level as u32 | if fixed { FIXED } else { 0 } | if level != io_local_app_sdk::BRIGHTNESS_AUTO { HELD } else { 0 });
+    true
+}
+
+/// The display is on again, at the chosen level.
+pub fn woke() {
+    put(CHOSEN.load(Relaxed) & !HELD);
+}
+
+/// A level that the light asked for is still wanted: none was chosen by hand meanwhile.
+pub fn follows() -> bool {
+    let chosen = now_chosen();
+    let since = (io_local_hal::time::now_ms() as u32).wrapping_sub(chosen.at_ms);
+    !chosen.fixed && !(chosen.held && since < io_local_sensors::ambient::HOLD_MS)
+}
+
+/// Whether a page with a map is in front.
+pub fn map_in_front(shown: bool) {
+    MAP.store(shown, Relaxed);
 }
 
 /// What the factory record holds for the display.
@@ -73,9 +118,7 @@ pub fn read_factory() -> Factory {
 
 /// The display's level from the light, for the sensors task.
 pub struct Light {
-    smoothed: f32,
-    last_level: u8,
-    was_on: bool,
+    auto: AutoLevel,
     said_ms: u64,
 }
 
@@ -103,47 +146,30 @@ impl Light {
             },
             if AUTO_BRIGHTNESS { "on" } else { "off" }
         );
-        let level = CHOSEN.load(Relaxed);
-        Self { smoothed: level as f32, last_level: level, was_on: false, said_ms: 0 }
+        Self { auto: AutoLevel::new(), said_ms: 0 }
     }
 
     /// One reading. `Some(level)` when the display is to move to a new level.
-    pub fn step(&mut self, hub: &SensorHub, t: &SensorTelemetry, screen_on: bool, now_ms: u64) -> Option<u8> {
-        if !t.ambient_present || !screen_on {
-            self.was_on = false;
+    pub fn step(&mut self, hub: &SensorHub, t: &SensorTelemetry, screen_on: bool, dark: bool, now_ms: u64) -> Option<u8> {
+        if !AUTO_BRIGHTNESS || !t.ambient_present || !screen_on {
             return None;
         }
-        let chosen = CHOSEN.load(Relaxed);
-        if !self.was_on {
-            // The display wakes at the chosen level and moves from there.
-            self.was_on = true;
-            self.smoothed = chosen as f32;
-            self.last_level = chosen;
-        }
-        let target = auto_brightness(t.ambient_lux, chosen);
+        let chosen = now_chosen();
+        let moved = self.auto.step(t.ambient_lux, chosen, dark && MAP.load(Relaxed), now_ms as u32);
         if now_ms.saturating_sub(self.said_ms) >= 60_000 {
             self.said_ms = now_ms;
             let (ch0, ch1) = hub.ambient().last_raw();
             log_println!(
-                "[LIGHT] {} lux (channels {} {}) chosen level {} -> {}",
+                "[LIGHT] {} lux (channels {} {}) chosen level {} (held {}) -> {:?}",
                 t.ambient_lux,
                 ch0,
                 ch1,
-                chosen,
-                target
+                chosen.level,
+                chosen.fixed,
+                moved
             );
         }
-        if !AUTO_BRIGHTNESS {
-            return None;
-        }
-        // A quarter of the way each reading: a few seconds from one level to another.
-        self.smoothed += 0.25 * (target as f32 - self.smoothed);
-        let level = (self.smoothed + 0.5).clamp(0.0, 255.0) as u8;
-        if level.abs_diff(self.last_level) >= 5 || (level == target && level != self.last_level) {
-            self.last_level = level;
-            return Some(level);
-        }
-        None
+        moved
     }
 }
 
@@ -152,9 +178,9 @@ impl Light {
 /// nothing is read while the display is off. `LAST_PANELS`: bit 31 there is a reading, bits
 /// 30 and 29 the left and the right have degrees, then the two registers. `LAST_PANELS_C`:
 /// the degrees, the left in the high half.
-static LAST_PANELS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static LAST_PANELS_C: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static LAST_PANELS_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static LAST_PANELS: AtomicU32 = AtomicU32::new(0);
+static LAST_PANELS_C: AtomicU32 = AtomicU32::new(0);
+static LAST_PANELS_MS: AtomicU32 = AtomicU32::new(0);
 
 fn note_panels(left: u8, right: u8, degrees: (Option<i16>, Option<i16>)) {
     LAST_PANELS_C.store((degrees.0.unwrap_or(0) as u16 as u32) << 16 | degrees.1.unwrap_or(0) as u16 as u32, Relaxed);
@@ -240,7 +266,7 @@ impl Heat {
             return;
         }
         let Some((left, right)) = display.read_temperature_regs() else { return };
-        let chosen = CHOSEN.load(Relaxed);
+        let chosen = now_chosen().level;
         let degrees = self.offsets.map(|(off_l, off_r)| (heat::panel_temp_c(left, off_l), heat::panel_temp_c(right, off_r)));
         note_panels(left, right, degrees.unwrap_or((None, None)));
         let Some((off_l, off_r)) = self.offsets else {

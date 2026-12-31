@@ -31,6 +31,7 @@ use embassy_time::{Duration, Timer};
 use io_local_app_sdk::SystemSnapshot;
 use io_local_hal::log_println;
 use io_local_protocol::alerts::AlertRules;
+use io_local_protocol::system::EyeFit;
 use io_local_sensors::held;
 use io_local_storage::saved_log::{MAX_VALUE, Put, SaveError, SavedLog, Status, Why, key};
 
@@ -308,6 +309,24 @@ pub async fn task() {
 /// in `io_local_storage::saved_log::key`, which is where it belongs with the others.
 const KEY_MOTION: u16 = 5;
 
+/// How the two eyes' pictures are lined up: `EyeFit::to_bytes`, 4 bytes. It has no number in
+/// `io_local_storage::saved_log::key` yet. With `None` nothing is read or written: it holds until
+/// the glasses restart, and is then as it comes.
+const KEY_EYES: Option<u16> = Some(io_local_storage::saved_log::key::EYES);
+
+/// The wearer had them lined up, on the glasses or in Lens.
+pub fn keep_eyes(eyes: EyeFit) {
+    match KEY_EYES {
+        Some(key) => set_bytes(key, &eyes.to_bytes()),
+        None => log_println!("[SAVE] eyes {} {} {}: no place to save them yet", eyes.left as i32, eyes.right as i32, eyes.closer as i32),
+    }
+}
+
+fn load_eyes() -> Option<EyeFit> {
+    let mut bytes = [0u8; EyeFit::BYTES];
+    (get_bytes(KEY_EYES?, &mut bytes)? == EyeFit::BYTES).then(|| EyeFit::from_bytes(&bytes))?
+}
+
 fn switches(sys: &SystemSnapshot) -> u8 {
     sys.look_around as u8 | (sys.dwell_open as u8) << 1 | (sys.motion_full as u8) << 2 | (sys.factory_depth as u8) << 3
         | (sys.extra_memory as u8) << 4
@@ -325,6 +344,7 @@ pub fn load_settings(sys: &mut SystemSnapshot) {
     sys.factory_depth = get_bool(key::FACTORY_DEPTH, sys.factory_depth);
     sys.crown_level = get_u8(key::CROWN_LEVEL, sys.crown_level).min(2);
     sys.extra_memory = crate::extra_memory::load();
+    sys.eyes = load_eyes().unwrap_or(sys.eyes);
     sys.agents = get_bool(key::AGENTS, sys.agents);
     let mut rules = [0u8; AlertRules::BYTES];
     if get_bytes(key::ALERTS, &mut rules) == Some(AlertRules::BYTES) {

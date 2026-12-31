@@ -52,6 +52,7 @@ final class GlassesEars {
     @ObservationIgnored private var sendingLate = false
     @ObservationIgnored private var grace = UIBackgroundTaskIdentifier.invalid
     @ObservationIgnored private var graceEnd: Task<Void, Never>?
+    @ObservationIgnored private var awake = AwakeRule()
 
     /// Counted for the phone's log, a line a minute.
     @ObservationIgnored private var tally = Tally()
@@ -218,12 +219,13 @@ final class GlassesEars {
             sendLate(after: .seconds(3))
             return
         }
-        await feed(block)
+        await feed(block, offset: offset)
         store.remove(block, live: true)
     }
 
-    /// Gives a live block to the sentence cutter, with the quiet that lies before it.
-    private func feed(_ block: GlassesAudio.Block) async {
+    /// Gives a live block to the sentence cutter, with the quiet that lies before it. `offset` is the
+    /// phone's time when the glasses' clock read 0.
+    private func feed(_ block: GlassesAudio.Block, offset: Int64) async {
         let rate = GlassesAudio.rate
         tally.blocks += 1
         if let last, last.boot == block.boot, block.seq == last.seq + 1, !block.gap {
@@ -251,7 +253,7 @@ final class GlassesEars {
         }
         for stretch in stretches {
             switch stretch {
-            case .sound(_, let samples):
+            case .sound(let began, let samples):
                 let picked = bone?[sounds]
                 let marks = own?[sounds].enumerated().map { at, own in GlassesAudio.mark(own: own, bone: picked?[at]) }
                 sounds += 1
@@ -260,7 +262,8 @@ final class GlassesEars {
                 while at < samples.count {
                     let end = min(at + 2 * GlassesAudio.frameSamples, samples.count)
                     let frame = at / GlassesAudio.frameSamples
-                    sound(Array(samples[at..<end]), own: marks.map { Array($0[min(frame, $0.count)..<min(frame + 2, $0.count)]) })
+                    sound(Array(samples[at..<end]), own: marks.map { Array($0[min(frame, $0.count)..<min(frame + 2, $0.count)]) },
+                          until: offset + Int64(began) + Int64(end * 1000 / rate))
                     at = end
                     await settle()
                 }
@@ -273,10 +276,11 @@ final class GlassesEars {
     }
 
     /// Sound for the sentence finder, counted on the way.
-    private func sound(_ chunk: [Int16], own: [UInt8]? = nil) {
-        ears.add(chunk, own: own)
+    private func sound(_ chunk: [Int16], own: [UInt8]? = nil, until: Int64? = nil) {
+        ears.add(chunk, own: own, until: until)
         MeetingRecorder.shared.sound(chunk, own: own)
         SpeechTrial.shared.feed(chunk)
+        VoiceFollow.shared.feed(chunk)
         tally.samples += chunk.count
         for value in chunk {
             tally.squares += Double(value) * Double(value)
@@ -289,11 +293,16 @@ final class GlassesEars {
         ears.quiet(count)
         MeetingRecorder.shared.quiet(count)
         SpeechTrial.shared.quiet(count)
+        VoiceFollow.shared.quiet(count)
     }
+
+    /// How many were, since Lens was started.
+    @ObservationIgnored private(set) var sentencesCut = 0
 
     /// A sentence was cut from the glasses' sound and sent on.
     func sentenceCut() {
         tally.sentences += 1
+        sentencesCut += 1
     }
 
     // MARK: The phone's log
@@ -402,14 +411,27 @@ final class GlassesEars {
     /// gives it when the glasses send something. This asks for a little longer each time, so
     /// what was just read can be sent on.
     private func stayAwake() {
+        awake.heard(at: Date())
+        rest()
+    }
+
+    /// An answer is waited for, so many seconds at most (`LaterAsks`); nil: it has come, or is not waited for any more.
+    func waitsForAnswer(_ seconds: Double?) {
+        awake.waits(seconds, at: Date())
+        rest()
+    }
+
+    private func rest() {
+        graceEnd?.cancel()
+        let left = awake.left(at: Date())
+        guard left > 0 else { return letGo() }
         if grace == .invalid {
             grace = UIApplication.shared.beginBackgroundTask(withName: "Glasses audio") {
                 Task { @MainActor in GlassesEars.shared.letGo() }
             }
         }
-        graceEnd?.cancel()
         graceEnd = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(8))
+            try? await Task.sleep(for: .seconds(left))
             if !Task.isCancelled { self?.letGo() }
         }
     }

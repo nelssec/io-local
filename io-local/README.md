@@ -50,15 +50,21 @@ Built and tested on a computer, but not proven on the glasses:
 - The recovery of the link, the record of the last events and the list of the last 20 link ends.
 - The first install and updates from signed releases, with no relay.
 - The text of kept sound on the iPhone, with no relay.
-- The menu that opens in the middle, with nine items.
+- The menu that opens in the middle, with eleven items.
 - The levels of the crown, the stop at the end of a page, and the two quick turns that leave it.
+- The Navigation page: the map with no route, the zoom, its menu, the road ahead, the speed with the bends, and
+  the night look.
+- Ask as a conversation, the box of "Hey Claude", and the words in Translate before the translation.
+- Eye fit, the brightness that follows the light, and the banner that stays while you read.
 - Dashboards made in Lens: the preview, the store in blocks 996 to 999, and every way back to the
   built-in one.
-- The teleprompter.
+- The teleprompter, and the teleprompter that follows your voice.
 - Alarms, timers that outlast a restart, and the time kept by the glasses.
-- The list of 20 notifications, their buttons, the quiet rules, and how long the dashboard stays.
+- The list of 20 notifications, their buttons, ready replies, the quiet rules, and how long the dashboard stays.
 - Mark a moment with two taps.
-- To-dos ticked while the phone is away.
+- To-dos ticked or added while the phone is away, and the list kept over a restart.
+- Data cards on a dashboard.
+- "Look at the record area" in Maintenance.
 - What the iPhone plays, on a dashboard, and the Music page.
 - The mirror.
 - Mark my own voice. It only measures.
@@ -241,35 +247,37 @@ back, the glasses start stock.
 ## What is on the glasses
 
 A press on the dashboard opens the app menu, if no to-do is chosen. Turn the crown or tilt your head
-to choose, and press to open. A double press opens the quick panel on the dashboard. In the menu and
-in Settings it goes home. A long press goes home from an app. On the dashboard it puts the display
-to sleep. In the list of notifications it clears the list.
+to choose, and press to open. In the menu and in Settings, two quick presses go home. On other pages the
+second press is one more press, but it does not repeat something that you cannot take back. A long press goes
+home from an app. On the dashboard it puts the display to sleep. In the list of notifications it clears the
+list.
 
-The menu is one row: Navigation, Apps, Teleprompter, Settings, Dashboard, To-dos, Live, Agents, Day. It
-opens on Dashboard, in the middle. A turn of the head of 28 degrees reaches either end from there. The
-crown also goes round the ends of the row.
+The menu is one row: Navigation, Apps, Teleprompter, Settings, Ask, Dashboard, To-dos, Live, Translate,
+Agents, Day. It opens on Dashboard, in the middle. A turn of the head of 32 degrees reaches either end from
+there. The crown also goes round the ends of the row. If you do nothing for 8 seconds, the menu goes back to
+the dashboard.
 
 Agents is in the row only when there are coding agents to show. The relay looks for the `herdr` program,
 and Lens tells the glasses. The glasses save this (key 16 in `io-local-storage/src/saved_log.rs`). Glasses
 that were never told have no Agents, and neither do glasses with Lens without a relay. The row is then
-Navigation, Apps, Teleprompter, Settings, Dashboard, To-dos, Live, Day, and it also opens on Dashboard. Day
-is then 21 degrees to the right. The row does not change while the menu is open. A change shows the next
-time you open it.
+Navigation, Apps, Teleprompter, Settings, Ask, Dashboard, To-dos, Live, Translate, Day, and it also opens on
+Dashboard. Day is then about 26 degrees to the right. The row does not change while the menu is open. A change
+shows the next time you open it.
 
 | Item | What it does |
 |---|---|
 | Dashboard | A small clock, the date and the weather. Under them is the one thing that matters now, and under that a list of calendar entries, the next reminder and to-dos. Turn the crown to choose a to-do and press to tick it off. A second press in three seconds takes that back. |
 | Look around | On the dashboard, turn your head about 10 degrees to a side to see the page there. Look back to go home. |
 | More | Turn down past the last to-do. Notifications, Ask, Translate and a pause of 30 minutes are here. |
-| To-dos, Live, Agents, Day | Pages of the dashboard. Live has the cards and the other lines that Lens brings up by itself. Agents shows the coding agents on the desktop. You can read one, answer it, or speak a prompt. It needs Herdr: see [Coding agents](../relay/README.md#coding-agents). |
+| Ask, Translate | See [Ask, Hey Claude and Translate](#ask-hey-claude-and-translate). |
+| To-dos, Live, Agents, Day | Pages of the dashboard. To-dos ends with "Add". Live has the cards and the other lines that Lens brings up by itself. Agents shows the coding agents on the desktop. You can read one, answer it, or speak a prompt. It needs Herdr: see [Coding agents](../relay/README.md#coding-agents). |
 | Teleprompter | Scripts that you write in Lens. See [Teleprompter](#teleprompter). |
-| Navigation | The large map from upstream. Lens does not send routes to it. A route from Lens shows on the dashboard. |
+| Navigation | The streets around you, or the route. See [Navigation](#navigation). |
 | Apps | Apps whose JavaScript runs on the phone. See [Hosted apps](#hosted-apps). |
 | Settings | The list below. |
 
 Notifications come from the phone to the glasses directly, after you allow it in Lens. See
-[Notifications](#notifications). Ask takes a spoken question. Translate shows English under what was heard,
-and can show how to say your answer.
+[Notifications](#notifications).
 Lens sends every word that these pages show. The answers come from the relay, or from Lens itself when it runs
 without one. The dashboard app is in `firmware/crates/apps/io-local-app-dashboard`. The wire format is in
 `firmware/crates/io-local-bt/src/dashboard_wire.rs` and, for Lens, in
@@ -284,12 +292,53 @@ limit is 90 minutes for the weather, 60 for the calendar and the to-dos, and 12 
 itself says the age in words.
 
 You can tick a to-do or a reminder while the phone is away. The glasses keep up to 12 ticks and tell the
-phone when it is back. A restart of the glasses loses the ticks that wait. This is not proven on the
-glasses.
+phone when it is back. "Add" at the end of To-dos offers the ready items that you wrote in Lens and "Remind me
+later". It works with the phone away too, for up to 8 items. The glasses keep the list, the ticks and what you
+added over a restart. This is not proven on the glasses.
 
-While a route runs, the dashboard shows the next turn, a small map and the time of arrival. If you
-walk, and the compass is set up, an arrow shows the way to walk and turns with your head. Lens plans
-routes for cars only, so the route can be wrong for a walk.
+A small microphone shows on the display whenever Lens listens.
+
+### Navigation
+
+With no route, the page shows the streets around you. If the compass is set up, the map turns with your head. If
+not, north is up. It has signs for petrol, chargers, hospitals and railway stations. The map comes from Lens only
+while the page is in front, the display is on, and Lens is open on the phone. "Show the map with no route" in
+Lens switches it on and off. With a relay it is off as it comes, because the relay then gets your position.
+
+With a route, the page shows the route, the next turn and the time of arrival. The arrows show slight and sharp
+turns, forks, exits, merges, a turn back, and the number of the exit of a roundabout. If you walk, and the compass
+is set up, an arrow shows the way to walk and turns with your head. In Lens you choose driving or walking, and
+Lens plans the route for that. No speed limit is shown.
+
+| What you do | What happens |
+|---|---|
+| Turn the crown | The map gets closer or wider, in five steps. |
+| Press | A menu opens. |
+| Long press | The dashboard comes back. A route goes on, and its turns come as banners. |
+
+The menu has these items, as far as they fit what you do:
+
+- "Find a place". Say what you look for. Lens shows up to six places near you, and a press starts the route.
+- In a car, two of "Map", "Road ahead" and "Speed and bends".
+- "I am on foot" or "I am in a car".
+- "End the route".
+- "Dashboard".
+
+At night, or when the brightness is low, the map has fewer lines and less light. This page is not proven on the
+glasses. The page is in `firmware/crates/apps/io-local-app-nav`, and the drawing of the map is in
+`io-local-app-dashboard/src/map.rs`.
+
+### Ask, Hey Claude and Translate
+
+Open Ask and speak. The question ends when you stop. After the answer it listens again, so you can ask further. If
+nobody speaks for 8 seconds it stops, and a press starts it again. Hold the crown for a new topic.
+
+With the wake phrase you do not need to open anything. The display lights up with a small box that shows
+"Listening", then your question, then the answer. If you say only the phrase, what you say in the next 20 seconds
+is the question.
+
+Translate shows English under what was heard, and can show how to say your answer. The words that were heard come
+first, in a quieter tone, and the translation follows.
 
 ### Teleprompter
 
@@ -306,7 +355,17 @@ scripts of the full length do not fit.
 | Long press | Leaves | Leaves |
 
 A script opens paused. The speed goes from 60 to 300 words a minute and starts at 130. The glasses save the
-speed. You can also start a script from Lens. The teleprompter is not proven on the glasses.
+speed. You can also start a script from Lens.
+
+A script can follow your voice. You switch on "Follow my voice" for the script in Lens and choose how it looks:
+
+- "Scrolling": the text moves at your own pace and stands still when you stop.
+- "Line by line": one large line, with the next one small under it. The next line comes when you have said this
+  one.
+
+Press on the glasses to start. A turn of the crown takes over by hand while it scrolls, and a press follows again.
+Line by line, a turn goes one line and a press pauses. The iPhone turns your voice into text for this, so it needs
+the phone. The teleprompter is not proven on the glasses.
 
 The app is in `firmware/crates/apps/io-local-app-prompter`.
 
@@ -333,9 +392,14 @@ proven on the glasses. Do not use it for an alarm that must wake you.
 
 The glasses keep the last 20 notifications in memory. Open Notifications under More. Turn the crown to
 choose one and press to read it in full. If the iPhone gives a notification buttons, such as Clear, or
-Answer and Decline for a call, you can press them from the glasses. You cannot write a reply. A notification
-that goes from the phone goes from the glasses too. A long press on the list clears it on the glasses
-only. A restart also clears it.
+Answer and Decline for a call, you can press them from the glasses. "Remove from the list" takes one away, and
+"Clear all" at the end of the list, or a long press on it, clears the list. Both act on the glasses only. A
+notification that goes from the phone goes from the glasses too. A restart also clears the list.
+
+A banner stays while you keep your head on it, for three times its time or half a minute at most. A turn of the
+crown opens a message that you can answer. For Messages, WhatsApp and Telegram you can choose Reply and then one of up
+to three ready replies, which you write in Lens. The reply waits on the iPhone as a notification, and you tap it
+there. For sending without the tap, see [Answer messages](../ios/README.md#answer-messages).
 
 You set the rules in Lens, and the glasses save them:
 
@@ -347,7 +411,7 @@ You set the rules in Lens, and the glasses save them:
 - After a look up the dashboard stays for 3, 5, 10, 12 or 15 seconds, or until you put it away, for ten
   minutes at most. It is 12 seconds as it comes.
 
-The list, the buttons and the rules are not proven on the glasses.
+The list, the buttons, the replies and the rules are not proven on the glasses.
 
 ### Mark a moment
 
@@ -377,6 +441,9 @@ while such a dashboard is in use. Choose the music on the dashboard and press to
 press plays or pauses, and a turn changes the track. After a tap on the temple, a turn changes the volume. The
 built-in dashboard does not show music, and Music is not in the menu. I have not run this on the glasses yet.
 
+A dashboard can hold up to three data cards. Each shows one value that Lens fetches from an `https` address that you
+allowed. The glasses show an old value with a small clock.
+
 The microphone, pause and battery signs are drawn last on every page. A dashboard cannot cover them.
 The format is in [creator/FORMAT.md](../creator/FORMAT.md). The parser is in
 `firmware/crates/io-local-layout`, and the drawing is in `io-local-app-dashboard/src/made`.
@@ -385,7 +452,7 @@ The format is in [creator/FORMAT.md](../creator/FORMAT.md). The parser is in
 
 | Setting | What it does | As it comes |
 |---|---|---|
-| Brightness, Focus | The brightness, and the distance of the picture (1.5, 2.5 or 5 m). | 2.5 m |
+| Brightness, Focus | The brightness, with "Auto" at the end, and the distance of the picture (1.5, 2.5 or 5 m). With "Auto" the level follows the light. | 2.5 m |
 | Look Around | The side pages of the dashboard. | On |
 | Sensitivity, Auto Wake | The tap on the temple, and waking by a move of the head. | |
 | Hold to open | In the menu, an item opens if you keep your head still on it. | Off |
@@ -395,6 +462,7 @@ The format is in [creator/FORMAT.md](../creator/FORMAT.md). The parser is in
 | Crown | Light, Medium or Firm. A firmer crown needs a larger turn for each step. | Medium |
 | Extra memory | Keeps the clock of the extra memory on while the glasses are open. It costs about 2 mA. | On |
 | Dashboard | The built-in dashboard, or one that you made in Lens. | Built in |
+| Eye fit | A cross for lining up the two eyes: the left picture up or down, the right one up or down, and both closer or apart. Two quick presses leave it without saving. | No change |
 | About | The battery, the version and the state of the compass. | |
 | Roll Back | Goes back to the stock firmware. Press, turn to "Roll back", and press again. | |
 
@@ -430,10 +498,10 @@ minute still ends in stock. None of this is proven on the glasses.
 ### Sound and settings on the storage chip
 
 Sound is kept in the part of the storage chip that the stock firmware uses for its data, blocks 465
-to 1003. io-local writes to no other block of this chip. Your own dashboards and the scripts of the
-teleprompter are in blocks 996 to 999. The last four blocks hold the saved settings: Look Around, Hold to
-open, Motion, Factory depth, Crown, Extra memory, the choice of dashboard, the rules for notifications, and
-if there are agents to show. They also hold the compass, the alarms, the timers, what the clock needs after a
+to 1003. io-local writes to no other block of this chip. Your own dashboards, the scripts of the
+teleprompter and the to-do list are in blocks 996 to 999. The last four blocks hold the saved settings: Look
+Around, Hold to open, Motion, Factory depth, Crown, Extra memory, Eye fit, the choice of dashboard, the rules for
+notifications, and if there are agents to show. They also hold the compass, the alarms, the timers, what the clock needs after a
 restart, the marks that the phone does not have yet, the last events, and a copy of the settings that the
 batteries keep. The write waits three seconds after a change. Nothing is written in the first 75 seconds after a
 start or during an update. The trial switches are never saved, so they are off after each start.
@@ -518,7 +586,8 @@ it sends and give it turns of the crown and presses. No code from an app runs on
 
 An app has no network until its manifest names a host and you switch that host on in Lens. Hosts in
 China, hosts of RayNeo and TCL, and the large Chinese clouds are always refused. Lens has 11 of the
-166 exports of RayNeo's `rapp`, so most apps made for the stock firmware do not run. See
+166 exports of RayNeo's `rapp`, so most apps made for the stock firmware do not run. An app can reach a device of
+yours at home or over Tailscale after you type its address and switch it on. See
 [examples/hosted/README.md](../examples/hosted/README.md).
 
 ## Mirror
@@ -643,14 +712,18 @@ the package is built as intended. It does not say that your glasses accept it or
 
 ### Size
 
-The slot for io-local on the glasses is 778,240 bytes. The last build that I measured is 701,416 bytes and
-leaves 41,824 bytes of RAM free. The working memory of the microphone and the frame of the mirror are in the
+The slot for io-local on the glasses is 778,240 bytes. The last sizes in `tools/speed_baseline.json` are 687,468
+bytes, with 43,432 bytes of RAM free. The working memory of the microphone and the frame of the mirror are in the
 front of the update buffer, which only an update uses otherwise. So an update ends the mirror.
 
 `firmware/Cargo.toml` sets the size: most crates have `opt-level = "z"`, the smallest code. The GPU crate has `3`. The others, such as the boot, storage and Bluetooth crates, stay at `s`. Do not
 change the boot and storage crates to `z`, because part of their code runs from memory while the flash is busy.
 
 A larger slot needs a full install again, because the radio image starts right after it.
+
+`tools/speed_gate.sh` builds the firmware, draws each page on the computer, and compares size, free RAM and
+drawing work with that file. It fails if something got worse. `--raise` saves the new numbers. It never talks to
+the glasses.
 
 ### Where the code comes from
 
@@ -703,8 +776,9 @@ the real microphone.
 
 `cargo run --target x86_64-unknown-linux-gnu -p io-local-desktop-sim --bin dashboard_png -- <dir>`
 draws the views of the dashboard to PNG files with the simulator's renderer. `--bin menu_png --
-<dir>` draws the menu and the settings. `--bin prompter_png -- <dir>` draws the teleprompter. `--bin made_png -- <dir> creator/test/golden.json --font
-<file.ttf>` draws the nine templates of the dashboard creator.
+<dir>` draws the menu and the settings. `--bin nav_png` draws the Navigation page. `--bin prompter_png -- <dir>` draws the teleprompter. `--bin made_png -- <dir> creator/test/golden.json --font
+<file.ttf>` draws the dashboards in that file: the nine templates of the dashboard creator, one with every part for
+music, and one with data cards.
 
 `test_mux_10822.py` checks every boot decision (pending install, confirmed install, spent latch,
 crash marker, missing or damaged payload, latch that does not stick, stuck flash controller) and

@@ -16,6 +16,8 @@ final class LiveMicrophone: @unchecked Sendable {
         var quiet = 0.0
         /// How loud the last moment was, in decibels below full scale.
         var level: Float = -90
+        /// When the last loud moment was, in milliseconds since 1970, where the glasses' clock says.
+        var saidUntil: Int64?
 
         /// A pause ends a sentence. When people talk over each other there are no pauses, only
         /// dips, so after a few seconds the first short dip will do: pieces end between words,
@@ -41,6 +43,7 @@ final class LiveMicrophone: @unchecked Sendable {
     private var cut: (bytes: Int, own: String)?
     private var spoke = false
     private var lastLoud = 0
+    private var saidUntil: Int64?
     /// Off, everything heard is thrown away but the last moment.
     private var capturing = false
     /// Keeping everything, quiet stretches too: a voice sample, not a sentence.
@@ -62,6 +65,7 @@ final class LiveMicrophone: @unchecked Sendable {
         samples.removeAll(keepingCapacity: true)
         spoke = false
         lastLoud = 0
+        saidUntil = nil
     }
 
     /// Time in which nothing was recorded because nobody spoke (the glasses leave it out): it
@@ -74,8 +78,9 @@ final class LiveMicrophone: @unchecked Sendable {
     }
 
     /// A moment of sound, about 40 ms of it: the room's level is followed at that pace. `own`
-    /// is whose each 20 ms of it was, where the glasses said (`GlassesAudio.mark`).
-    func add(_ chunk: [Int16], own: [UInt8]? = nil) {
+    /// is whose each 20 ms of it was, where the glasses said (`GlassesAudio.mark`), and `until` when
+    /// it ended by their clock, in milliseconds since 1970.
+    func add(_ chunk: [Int16], own: [UInt8]? = nil, until: Int64? = nil) {
         var sum = 0.0
         for sample in chunk { sum += Double(sample) * Double(sample) }
         let level = Float(10 * log10(max(sum / Double(max(chunk.count, 1)), 1) / (32768.0 * 32768.0)))
@@ -90,6 +95,7 @@ final class LiveMicrophone: @unchecked Sendable {
         room = level < room ? level : min(room + 0.02, level)
         let speaking = level > max(room + Self.aboveRoom, Self.faintest)
         lastLevel = level
+        if speaking { saidUntil = until }
         keep(chunk, speaking: speaking, own: own)
     }
 
@@ -140,7 +146,21 @@ final class LiveMicrophone: @unchecked Sendable {
     var moment: Moment {
         lock.lock()
         defer { lock.unlock() }
-        return Moment(spoke: spoke, seconds: Double(samples.count) / Self.rate, quiet: Double(samples.count - lastLoud) / Self.rate, level: lastLevel)
+        return Moment(spoke: spoke, seconds: Double(samples.count) / Self.rate, quiet: Double(samples.count - lastLoud) / Self.rate, level: lastLevel, saidUntil: saidUntil)
+    }
+
+    /// What is held of the sentence being said, past the first `taken` samples.
+    func held(after taken: Int) -> [Int16] {
+        lock.lock()
+        defer { lock.unlock() }
+        return taken < samples.count ? Array(samples[max(0, taken)...]) : []
+    }
+
+    /// Whose it was so far, as `own(of:)` says of a whole sentence.
+    var ownSoFar: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return GlassesAudio.ownQuery(own)
     }
 
     /// What has been said so far, as a WAV file; `clear` starts the next sentence.
@@ -153,6 +173,7 @@ final class LiveMicrophone: @unchecked Sendable {
             samples.removeAll(keepingCapacity: true)
             spoke = false
             lastLoud = 0
+            saidUntil = nil
         }
         lock.unlock()
         var file = Data(capacity: 44 + held.count * 2)

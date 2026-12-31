@@ -26,6 +26,19 @@ pub const TOAST_HIDDEN_Y: f32 = -58.0;
 /// Visible settled top Y coordinate (`6.0 px`).
 pub const TOAST_VISIBLE_Y: f32 = 6.0;
 
+/// A banner that is being read stays up for this many times its own time at most, and never
+/// longer than [`HOLD_LONGEST_S`]: a head at rest on a sofa does not keep the display on.
+pub const HOLD_TIMES: f32 = 3.0;
+pub const HOLD_LONGEST_S: f32 = 30.0;
+/// A banner shorter than this only says that something was done ("Marked 14:02"): it is read in
+/// less, is not held, and leaves the crown to the page.
+pub const HOLD_FROM_S: f32 = 3.0;
+
+/// How much longer than `time_s` something shown for that long may stay while it is being read.
+pub fn hold_s(time_s: f32) -> f32 {
+    ((time_s * HOLD_TIMES).min(HOLD_LONGEST_S) - time_s).max(0.0)
+}
+
 /// Default toast display lifetime when `ttl_ms == 0` (`4.5 s`).
 pub const DEFAULT_TOAST_TTL_S: f32 = 4.5;
 
@@ -68,6 +81,9 @@ pub fn toast_height(lines: usize) -> f32 {
     TOAST_H + TOAST_LINE_STEP * lines.clamp(1, TOAST_MAX_LINES).saturating_sub(1) as f32
 }
 
+/// What is over the box for "Hey Claude" while it listens and while the answer is made.
+pub const ASK_TITLE: &str = "Ask";
+
 /// A banner of the glasses' own for a card, a task or a reminder: `title` over all of its
 /// `words`, shown for `ttl_ms`. A newer one takes the place of the one showing.
 pub fn own_card_toast(title: &str, words: &str, ttl_ms: u16) -> NotificationToast {
@@ -78,7 +94,7 @@ pub fn own_card_toast(title: &str, words: &str, ttl_ms: u16) -> NotificationToas
         }
     }
     let mut preview = String::new();
-    for ch in words.chars().filter(|ch| !ch.is_control()) {
+    for ch in words.chars().filter(|&ch| ch == '\n' || !ch.is_control()) {
         if preview.push(ch).is_err() {
             break;
         }
@@ -94,13 +110,32 @@ pub fn own_card_toast(title: &str, words: &str, ttl_ms: u16) -> NotificationToas
 }
 
 /// `text` broken between words into lines no wider than `max_w`, as `measure` measures them.
-/// A word wider than a line is cut to fit. If there is more than [`TOAST_MAX_LINES`] lines of
+/// A word wider than a line is cut to fit; a "\n" between two spaces begins a line. If there is more than [`TOAST_MAX_LINES`] lines of
 /// it, the last line shown ends in "...".
 pub fn wrap_toast_text(text: &str, max_w: f32, measure: &dyn Fn(&str) -> f32) -> heapless::Vec<ToastLine, TOAST_MAX_LINES> {
+    wrap_toast_window(text, max_w, 0, measure).0
+}
+
+/// [`wrap_toast_text`] from line `first` on, and how many lines there are in all. The lines are
+/// the same ones wherever it begins, so the words after "..." are in the next line down.
+pub fn wrap_toast_window(text: &str, max_w: f32, first: usize, measure: &dyn Fn(&str) -> f32) -> (heapless::Vec<ToastLine, TOAST_MAX_LINES>, usize) {
     let mut out: heapless::Vec<ToastLine, TOAST_MAX_LINES> = heapless::Vec::new();
+    let mut total = 0;
     let mut current = ToastLine::new();
-    let mut cut_short = false;
+    let mut ended = |line: ToastLine| {
+        if total >= first {
+            // Full: it is past the last line shown.
+            let _ = out.push(line);
+        }
+        total += 1;
+    };
     for word in text.split(' ').filter(|word| !word.is_empty()) {
+        if word == "\n" {
+            if !current.is_empty() {
+                ended(core::mem::take(&mut current));
+            }
+            continue;
+        }
         let mut longer = current.clone();
         let fits = (longer.is_empty() || longer.push(' ').is_ok())
             && longer.push_str(word).is_ok()
@@ -110,11 +145,7 @@ pub fn wrap_toast_text(text: &str, max_w: f32, measure: &dyn Fn(&str) -> f32) ->
             continue;
         }
         if !current.is_empty() {
-            if out.len() + 1 == TOAST_MAX_LINES {
-                cut_short = true;
-                break;
-            }
-            let _ = out.push(core::mem::take(&mut current));
+            ended(core::mem::take(&mut current));
         }
         // A new line starts with this word, cut if it is wider than a whole line.
         for ch in word.chars() {
@@ -127,19 +158,21 @@ pub fn wrap_toast_text(text: &str, max_w: f32, measure: &dyn Fn(&str) -> f32) ->
             }
         }
     }
-    if cut_short {
-        while !current.is_empty() && (current.len() + 3 > TOAST_LINE_BYTES || measure(&current) + measure("...") > max_w) {
-            current.pop();
-        }
-        while current.ends_with(' ') {
-            current.pop();
-        }
-        let _ = current.push_str("...");
-    }
     if !current.is_empty() {
-        let _ = out.push(current);
+        ended(current);
     }
-    out
+    if total > first + TOAST_MAX_LINES
+        && let Some(last) = out.last_mut()
+    {
+        while !last.is_empty() && (last.len() + 3 > TOAST_LINE_BYTES || measure(last) + measure("...") > max_w) {
+            last.pop();
+        }
+        while last.ends_with(' ') {
+            last.pop();
+        }
+        let _ = last.push_str("...");
+    }
+    (out, total)
 }
 
 /// Logical pixel pitch for each 1-bit pixel of a 16×16 monochrome app icon (`16 × 1.5 = 24 px`).
@@ -182,6 +215,13 @@ pub struct ToastOverlay {
     total_ttl_s: f32,
     /// ID of the most recently nod-acknowledged toast (useful for telemetry/tests).
     last_acknowledged_id: Option<u32>,
+    /// The wearer seems to be reading it, as the shell last said.
+    reading: bool,
+    /// Seconds it has been up past its own time because of that.
+    held_s: f32,
+    /// The first line of the message shown, and how many there are, as last drawn.
+    first_line: u8,
+    lines: u8,
 }
 
 impl Default for ToastOverlay {
@@ -200,6 +240,10 @@ impl ToastOverlay {
             remaining_s: 0.0,
             total_ttl_s: DEFAULT_TOAST_TTL_S,
             last_acknowledged_id: None,
+            reading: false,
+            held_s: 0.0,
+            first_line: 0,
+            lines: 0,
         }
     }
 
@@ -211,6 +255,13 @@ impl ToastOverlay {
             (toast.ttl_ms as f32) * 0.001
         };
         let was_hidden = !self.is_visible();
+        // More of the message that is being read does not take the reader back to its beginning.
+        let more = self.presenting
+            && self.active.as_ref().is_some_and(|now| now.id == toast.id && now.sender == toast.sender && toast.preview.starts_with(now.preview.as_str()));
+        if !more {
+            (self.first_line, self.lines) = (0, 0);
+        }
+        (self.reading, self.held_s) = (false, 0.0);
         self.active = Some(toast);
         self.presenting = true;
         self.total_ttl_s = ttl_s;
@@ -219,6 +270,50 @@ impl ToastOverlay {
             self.y_spring.snap(TOAST_HIDDEN_Y);
         }
         self.y_spring.set_target(TOAST_VISIBLE_Y);
+    }
+
+    /// The crown was turned while it shows: its time begins again, and a message with more lines
+    /// than fit moves on by as many.
+    pub fn turned(&mut self, steps: i16) {
+        if !self.presenting {
+            return;
+        }
+        (self.remaining_s, self.held_s) = (self.total_ttl_s, 0.0);
+        let last = self.lines.saturating_sub(TOAST_MAX_LINES as u8);
+        self.first_line = (self.first_line as i16).saturating_add(steps).clamp(0, last as i16) as u8;
+    }
+
+    /// It shows, and there is no more of the message below the lines last drawn.
+    pub fn is_at_end(&self) -> bool {
+        self.presenting && self.first_line as usize + TOAST_MAX_LINES >= self.lines as usize
+    }
+
+    /// It shows, and there is something to read in it: see [`HOLD_FROM_S`].
+    pub fn is_to_read(&self) -> bool {
+        self.presenting && self.total_ttl_s >= HOLD_FROM_S
+    }
+
+    /// The box for "Hey Claude". It says what is going on, and goes at its time: with nothing asked
+    /// there is nothing on it to read.
+    fn is_ask(&self) -> bool {
+        self.active.as_ref().is_some_and(|toast| toast.id == io_local_app_sdk::OWN_TOAST_ID && toast.sender == ASK_TITLE)
+    }
+
+    /// Whether the wearer seems to be reading it: then it stays past its own time, within
+    /// [`hold_s`]. Said before each [`Self::tick`].
+    pub fn set_reading(&mut self, reading: bool) {
+        self.reading = reading;
+    }
+
+    /// It is up past its own time. Nothing on it moves then; the shell only looks whether it is
+    /// still being read.
+    pub const fn is_held(&self) -> bool {
+        self.presenting && self.held_s > 0.0
+    }
+
+    /// The first line of the message shown, and how many it has.
+    pub const fn lines(&self) -> (u8, u8) {
+        (self.first_line, self.lines)
     }
 
     /// Dismiss the currently displayed toast if its `id` matches.
@@ -283,9 +378,13 @@ impl ToastOverlay {
             return;
         }
         if self.presenting {
-            self.remaining_s -= dt_s;
+            self.remaining_s = (self.remaining_s - dt_s).max(0.0);
             if self.remaining_s <= 0.0 {
-                self.start_hide();
+                self.held_s += dt_s;
+                let longest = if self.is_to_read() && !self.is_ask() { hold_s(self.total_ttl_s) } else { 0.0 };
+                if !self.reading || self.held_s > longest {
+                    self.start_hide();
+                }
             }
         }
         self.y_spring.step(dt_s);
@@ -389,6 +488,7 @@ impl ToastOverlay {
         } else {
             h.write_u32(0);
         }
+        h.write_u8(self.first_line);
         h.write_f32_quantized(self.y_spring.value(), 0.25);
         if self.presenting && self.total_ttl_s > 0.0 {
             // Quarter-pixel quantization (`bar_w_q4`) so every 60 Hz shrink step of the
@@ -404,7 +504,7 @@ impl ToastOverlay {
         match self.active {
             Some(ref toast) if vis > 0.005 => {
                 let measure = |text: &str| painter.measure_text(text, TOAST_TEXT_SIZE).0;
-                let lines = wrap_toast_text(toast_source(toast).2, TOAST_TEXT_W, &measure).len();
+                let lines = wrap_toast_window(toast_source(toast).2, TOAST_TEXT_W, self.first_line as usize, &measure).0.len();
                 toast_height(lines).max(TOAST_BAND_MIN_H) * vis
             }
             _ => 0.0,
@@ -413,7 +513,7 @@ impl ToastOverlay {
 
     /// `page_lit`: what is under the banner stays as bright as it is (the teleprompter: it is
     /// being read aloud).
-    pub fn render<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>, page_lit: bool) {
+    pub fn render<B: RenderBackend>(&mut self, painter: &mut StereoPainter<'_, B>, page_lit: bool) {
         let Some(ref toast) = self.active else {
             return;
         };
@@ -424,10 +524,11 @@ impl ToastOverlay {
 
         let (icon, label, words) = toast_source(toast);
         // The message, broken into the lines it needs; the band is as tall as they are.
-        let lines = {
+        let (lines, total) = {
             let measure = |text: &str| painter.measure_text(text, TOAST_TEXT_SIZE).0;
-            wrap_toast_text(words, TOAST_TEXT_W, &measure)
+            wrap_toast_window(words, TOAST_TEXT_W, self.first_line as usize, &measure)
         };
+        self.lines = total.min(u8::MAX as usize) as u8;
         let height = toast_height(lines.len());
         // It comes down from above the lens, and the page dims as it comes.
         let band = height.max(TOAST_BAND_MIN_H);

@@ -15,6 +15,8 @@ enum RelayTodos {
         var due: String?
         /// When the relay put it on its list, or ticked it off.
         var at: Date
+        /// The relay's name for it. An older relay gives none.
+        var id: String?
     }
 
     /// One completed in Reminders in the last days.

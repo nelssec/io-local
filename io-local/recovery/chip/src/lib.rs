@@ -370,7 +370,7 @@ fn under_guard(offset: u32, length: u32, change: impl FnOnce() -> bool) -> bool 
 
 /// The only places these programs ever program, 16 bytes at a time.
 fn is_record(offset: u32) -> bool {
-    let sectors = [place::IO_LOCAL_TRIES, place::STARTS_A, place::STARTS_B, place::PACKAGE];
+    let sectors = [place::IO_LOCAL_TRIES, place::STARTS_A, place::STARTS_B, place::PACKAGE, place::TURN];
     offset.is_multiple_of(16) && sectors.contains(&(offset & !(place::SECTOR - 1)))
 }
 
@@ -407,6 +407,34 @@ pub fn restoring_is_over() -> bool {
     program(place::RESTORING, [0; 4])
 }
 
+/// Give `copy` the next start, once.
+pub fn give_turn(copy: Copy) -> bool {
+    let blank = (0..4).all(|n| r32(FLASH + place::TURN + 4 * n) == BLANK);
+    let words = copy.turn();
+    (blank || forget(place::TURN)) && program(place::TURN, [words[0], words[1], BLANK, BLANK])
+}
+
+/// The switcher, before the start that was given away.
+pub fn turn_is_over() -> bool {
+    program(place::TURN, [0; 4])
+}
+
+/// `at` and `length` lie in the place of `copy`, and it is not the one that runs.
+fn is_copys(copy: Copy, at: u32, length: u32) -> bool {
+    let image = Program::Recovery(copy).image();
+    copy != running_copy() && at >= image.base && length <= image.size && at - image.base <= image.size - length
+}
+
+/// Erase one sector of the other recovery copy.
+pub fn copy_erase(copy: Copy, sector: u32) -> bool {
+    is_copys(copy, sector, place::SECTOR) && sector.is_multiple_of(place::SECTOR) && guarded(sector, &[0; 4], true)
+}
+
+/// Program a piece of the other recovery copy. `data` as for [`stock_program`].
+pub fn copy_program(copy: Copy, at: u32, data: &[u8]) -> bool {
+    is_copys(copy, at, data.len() as u32) && pages(at, data)
+}
+
 /// Stock's program area, where only a checked package may be written: `at` and `length` lie in it.
 fn is_stocks(at: u32, length: u32) -> bool {
     at >= place::FIRST_SECTOR && at < place::SWITCHER + place::SWITCHER_SIZE && length <= place::SWITCHER + place::SWITCHER_SIZE - at
@@ -419,10 +447,14 @@ pub fn stock_erase(_right: &impl PackageIsRight, sector: u32) -> bool {
 
 /// Program a piece of stock. `data` lies in ordinary memory and stays inside one page.
 pub fn stock_program(_right: &impl PackageIsRight, at: u32, data: &[u8]) -> bool {
+    is_stocks(at, data.len() as u32) && pages(at, data)
+}
+
+fn pages(at: u32, data: &[u8]) -> bool {
     let page = if r32(CHIPS) & BOTH_DIES != 0 { 512 } else { 256 };
     let length = data.len() as u32;
     let in_flash = [FLASH, CODE].iter().any(|from| (*from..*from + 0x100_0000).contains(&(data.as_ptr() as u32)));
-    if in_flash || length == 0 || at % 512 + length > 512 || !is_stocks(at, length) {
+    if in_flash || length == 0 || at % 512 + length > 512 {
         return false;
     }
     data.chunks(page).zip((at..).step_by(page)).all(|(piece, at)| {

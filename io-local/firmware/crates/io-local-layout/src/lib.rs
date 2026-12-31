@@ -13,7 +13,7 @@
 pub mod link;
 
 /// The version of the format this reads, and every one before it.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 pub const MAX_BYTES: usize = 1984;
 pub const MAX_WIDGETS: usize = 48;
 pub const MAX_PAGE_WIDGETS: usize = 32;
@@ -89,6 +89,8 @@ pub mod field {
     pub const MUSIC_APP: u8 = 123;
     pub const MUSIC_PLAYING: u8 = 124;
     pub const MUSIC_ALBUM: u8 = 125;
+    pub const DATA_1: u8 = 130;
+    pub const DATA_3: u8 = 132;
 }
 
 /// What a field holds.
@@ -102,6 +104,8 @@ pub enum Holds {
     Icon,
     List,
     Live,
+    /// A label and a value the phone fetched.
+    Data,
 }
 
 /// What a field holds, or `None` where there is no such field.
@@ -114,6 +118,7 @@ pub const fn holds(id: u8) -> Option<Holds> {
         32 => Holds::Icon,
         100..=103 => Holds::List,
         110 | 111 => Holds::Live,
+        130..=132 => Holds::Data,
         _ => return None,
     })
 }
@@ -139,12 +144,13 @@ pub enum Kind {
     Notes,
     Note,
     Music,
+    Data,
 }
 
-const KINDS: [Kind; 18] = [
+const KINDS: [Kind; 19] = [
     Kind::Text, Kind::Clock, Kind::Number, Kind::Countdown, Kind::Icon, Kind::Line, Kind::Bar, Kind::Ring, Kind::List,
     Kind::Live, Kind::DayLine, Kind::Rain, Kind::Turn, Kind::Focus, Kind::Weather, Kind::Notes, Kind::Note,
-    Kind::Music,
+    Kind::Music, Kind::Data,
 ];
 
 /// What a kind of widget can have. The heights are `HEIGHTS`'.
@@ -165,7 +171,7 @@ mod has {
 
 impl Kind {
     pub const fn from_id(id: u8) -> Option<Self> {
-        if id >= 1 && id <= 18 { Some(KINDS[id as usize - 1]) } else { None }
+        if id >= 1 && id <= 19 { Some(KINDS[id as usize - 1]) } else { None }
     }
 
     const fn has(self) -> u16 {
@@ -184,6 +190,7 @@ impl Kind {
             Self::Notes => SIZE | PRESS | SKIP | SHOW | ROWS,
             Self::Note => PRESS | SHOW,
             Self::Music => SIZE | PRESS | PLAYER | ROWS,
+            Self::Data => SIZE | FIELD,
         }
     }
 
@@ -197,7 +204,7 @@ impl Kind {
             Self::List => (120, 8),
             Self::Live => (90, 3),
             Self::DayLine | Self::Turn => (200, 0),
-            Self::Rain => (96, 0),
+            Self::Rain | Self::Data => (96, 0),
             Self::Focus | Self::Note => (160, 0),
             Self::Weather => (64, 0),
             Self::Notes => (160, 5),
@@ -535,6 +542,11 @@ impl<'a> Layout<'a> {
             || (0..self.conditions() as u8).any(|condition| (0..2).filter_map(|which| self.test(condition, which)).any(|test| of_music(test.field)))
     }
 
+    /// Whether a data card is on any page. Nothing else can say anything of one.
+    pub fn has_data(&self) -> bool {
+        (0..self.widgets() as u8).filter_map(|index| self.widget(index)).any(|widget| widget.kind == Kind::Data)
+    }
+
     /// Whether the widgets of a page show anything of a route: a page that does is shown while
     /// one runs, in place of the driving screen.
     pub fn follows_route(&self, page: Page) -> bool {
@@ -662,8 +674,8 @@ pub fn check(bytes: &[u8]) -> Result<Layout<'_>, Refused> {
     if layout.page(0).is_none() {
         return no(Why::NoHome);
     }
-    // Version 2 brought the music, and nothing else.
-    if bytes[2] == 1 && layout.follows_music() {
+    // Version 2 brought the music, version 3 the data cards.
+    if bytes[2] < 3 && layout.has_data() || bytes[2] < 2 && layout.follows_music() {
         return no(Why::Version);
     }
     Ok(layout)
@@ -734,6 +746,7 @@ fn check_widget(layout: &Layout<'_>, index: usize) -> Result<(), Why> {
             Kind::Number => matches!(what, Holds::Number | Holds::Time),
             Kind::List => what == Holds::List,
             Kind::Live => what == Holds::Live,
+            Kind::Data => what == Holds::Data,
             _ => what == Holds::Number,
         };
         must(fits, Why::Field)?;
@@ -743,7 +756,7 @@ fn check_widget(layout: &Layout<'_>, index: usize) -> Result<(), Why> {
         for test in (0..2).filter_map(|which| layout.test(condition, which)) {
             let what = holds(test.field).ok_or(Why::Condition)?;
             let counted = matches!(what, Holds::Number | Holds::Time | Holds::Flag);
-            must(!matches!(what, Holds::List | Holds::Live) && (counted || test.op as u8 >= 5), Why::Condition)?;
+            must(!matches!(what, Holds::List | Holds::Live | Holds::Data) && (counted || test.op as u8 >= 5), Why::Condition)?;
         }
     }
     let events = matches!(widget.field, field::TODAY | field::AGENDA);
@@ -783,6 +796,7 @@ fn check_widget(layout: &Layout<'_>, index: usize) -> Result<(), Why> {
         Kind::Turn => high == 88,
         Kind::Focus | Kind::Note => high == 52,
         Kind::Weather => high == 24,
+        Kind::Data => high as u16 == 20 + line,
     };
     let (x, y, right, bottom) = (widget.x as u32, widget.y as u16, widget.x as u32 + widget.w as u32, widget.y as u16 + high as u16);
     must(fits && widget.w >= least && x >= SAFE.0 as u32 && y >= SAFE.1 && right <= SAFE.2 as u32 && bottom <= SAFE.3, Why::Place)?;

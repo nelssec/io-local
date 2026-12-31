@@ -13,7 +13,7 @@ use io_local_icons::Icon;
 use io_local_protocol::{AppPayload, HostedReply, PrompterWhere};
 use io_local_protocol::music::MusicControl;
 use io_local_protocol::notify::{NotificationToast, NotifyAppKind};
-use io_local_protocol::system::WakeMode;
+use io_local_protocol::system::{EyeFit, WakeMode};
 use io_local_ui::{HitTable, RenderBackend, StateHasher, StereoPainter, WidgetId};
 
 pub mod alarms;
@@ -111,7 +111,7 @@ impl AppId {
 pub struct AppCapabilities {
     /// Whether this app wants the subpixel radial IMU pointer active.
     ///
-    /// By default only the Shell's double-click Quick Panel enables the pointer;
+    /// By default nothing enables the pointer;
     /// apps opt in selectively as needed.
     pub imu_pointer: bool,
     /// Whether head orientation changes (`ImuMotion`) affect visual layout or scrolling
@@ -151,6 +151,19 @@ pub enum AppInput {
     },
 }
 
+/// Less light than this on the sensor is the dark.
+pub const DARK_LUX: u16 = 20;
+/// A chosen brightness up to this (a third) is that of someone in the dark, or who wants it dim.
+pub const DIM_LEVEL: u8 = 85;
+
+impl SystemSnapshot {
+    /// Maps are drawn dim: it is dark, or the brightness was set low. The light is told when it
+    /// gets dark and when it no longer is, not with every reading.
+    pub fn night(&self) -> bool {
+        self.ambient_lux < DARK_LUX || self.brightness <= DIM_LEVEL
+    }
+}
+
 /// Read-only system telemetry & preference snapshot visible to every app.
 #[derive(Debug, Clone)]
 pub struct SystemSnapshot {
@@ -181,11 +194,11 @@ pub struct SystemSnapshot {
     pub unread_count: u8,
     pub unread_apps: [NotifyAppKind; 4],
 
-    /// User preferences synced between Glasses Settings, Quick Panel, and Companion App.
+    /// User preferences synced between Glasses Settings and Companion App.
     pub wake_mode: WakeMode,
     /// `0` = Near 1.5m, `1` = Med 2.5m, `2` = Far 5.0m.
     pub distance_preset: u8,
-    /// `0..=255` panel brightness level.
+    /// `0..=255` panel brightness level; [`BRIGHTNESS_AUTO`] is "Auto".
     pub brightness: u8,
     /// `0..=160` stereo parallax intensity percentage (100 = 1.0x).
     pub parallax_pct: u8,
@@ -203,6 +216,8 @@ pub struct SystemSnapshot {
     pub translation_enabled: bool,
     /// Top panel row of the picture, `0..=60`.
     pub picture_row: u8,
+    /// The brightness does not follow the light, until "Auto" is chosen.
+    pub brightness_fixed: bool,
     /// "Look around": turning the head on the resting dashboard brings what is beside it into
     /// view. On as it comes; the wearer can switch it off, and that is remembered.
     pub look_around: bool,
@@ -221,6 +236,9 @@ pub struct SystemSnapshot {
     /// How that stands: 0 off, 1 ready, 2 not now, 3 switched off by itself, 4 in use by the
     /// test from Lens's Maintenance, 16 and up not available (`io_local_hal::psram_keep::Keep::note`).
     pub extra_memory_note: u8,
+    /// How this wearer's two pictures are lined up, as shown now (not yet kept while the page
+    /// for it is open).
+    pub eyes: EyeFit,
     /// There are coding agents to show: the phone's relay has the program that runs them. Off as
     /// it comes, told by the phone and saved. Without it nothing leads to the dashboard's Agents
     /// page. The app menu looks at it only as it opens.
@@ -245,8 +263,6 @@ pub struct SystemSnapshot {
     /// Apps that move with the head hold still: a banner is on the display, or the display is
     /// only now coming on or changing apps. The shell keeps this; apps only read it.
     pub hold_still: bool,
-    /// The quick panel is open over the app. The shell keeps this; apps only read it.
-    pub panel_open: bool,
     /// The dashboard that is home: 0 the built-in one, else the slot of one made in Lens (1 to
     /// 8); which slots are full, a bit each; and the name of the one that is home.
     pub dashboard: u8,
@@ -293,8 +309,7 @@ pub struct SystemSnapshot {
     pub imu_yaw_x10: i16,
     pub imu_pitch_x10: i16,
 
-    /// Optional ultra-minimal live activity lines for Glance / Hub footer.
-    pub live_nav_hint: String<64>,
+    /// An optional ultra-minimal live activity line for Glance / Hub footer.
     pub live_music_hint: String<64>,
 }
 
@@ -322,7 +337,7 @@ impl Default for SystemSnapshot {
             unread_apps: [NotifyAppKind::Generic; 4],
             wake_mode: WakeMode::HeadUp,
             distance_preset: 1,
-            brightness: 210,
+            brightness: BRIGHTNESS_AUTO,
             parallax_pct: 100,
             light_home: false,
             tap_sensitivity: 1,
@@ -331,6 +346,7 @@ impl Default for SystemSnapshot {
             captions_enabled: true,
             translation_enabled: true,
             picture_row: 60,
+            brightness_fixed: false,
             look_around: true,
             dwell_open: false,
             motion_full: true,
@@ -338,6 +354,7 @@ impl Default for SystemSnapshot {
             crown_level: 1,
             extra_memory: true,
             extra_memory_note: 0,
+            eyes: EyeFit { left: 0, right: 0, closer: 0 },
             agents: false,
             motion: io_local_ui::motion::MotionPolicy::Full,
             speech_level: 0,
@@ -346,7 +363,6 @@ impl Default for SystemSnapshot {
             compass_set_up: false,
             launch_view: None,
             hold_still: false,
-            panel_open: false,
             dashboard: 0,
             dashboards: 0,
             dashboard_name: String::new(),
@@ -372,7 +388,6 @@ impl Default for SystemSnapshot {
             perf_atlas_evicts: 0,
             imu_yaw_x10: 0,
             imu_pitch_x10: 0,
-            live_nav_hint: String::new(),
             live_music_hint: String::new(),
         }
     }
@@ -440,15 +455,42 @@ impl SystemSnapshot {
     }
 }
 
-/// Settings mutations emitted by Settings App or Quick Panel.
+/// The brightness that stands for "Auto": the level as it comes. The display follows the light
+/// around it at once, and around any other level a few seconds after it was chosen, unless that is
+/// to hold (`SystemSnapshot::brightness_fixed`).
+pub const BRIGHTNESS_AUTO: u8 = 210;
+/// Brightness for each step of the crown, and the darkest it goes to.
+pub const BRIGHTNESS_STEP: i16 = 15;
+pub const BRIGHTNESS_LEAST: i16 = 15;
+
+/// Brightness after `steps` of the crown. Up from the brightest is Auto, the end of the row;
+/// down from Auto goes on from its own level, so that nobody is dazzled on the way.
+pub fn step_brightness(level: u8, steps: i16) -> u8 {
+    if steps == 0 || (level == BRIGHTNESS_AUTO || level == u8::MAX) && steps > 0 {
+        return if steps > 0 { BRIGHTNESS_AUTO } else { level };
+    }
+    let next = (level as i16).saturating_add(steps.saturating_mul(BRIGHTNESS_STEP)).clamp(BRIGHTNESS_LEAST, 255) as u8;
+    // On the way past, not Auto by chance.
+    if next == BRIGHTNESS_AUTO { next.saturating_add_signed(steps.signum() as i8) } else { next }
+}
+
+/// Brightness as it is said: "Auto" or "70%".
+pub fn write_brightness(level: u8, out: &mut impl core::fmt::Write) {
+    let _ = if level == BRIGHTNESS_AUTO { out.write_str("Auto") } else { write!(out, "{}%", (level as u16 * 100 + 127) / 255) };
+}
+
+/// Settings mutations emitted by Settings App.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingDelta {
     CycleWakeMode,
     SetWakeMode(WakeMode),
     CycleDistancePreset,
     SetDistancePreset(u8),
-    StepBrightness(i16),
     SetBrightness(u8),
+    /// Line the two eyes' pictures up so, for now: it goes back when Settings is left.
+    SetEyes(EyeFit),
+    /// Keep them as they now are.
+    KeepEyes,
     CycleParallax,
     SetParallaxPct(u8),
     ToggleLightHome,
@@ -476,6 +518,12 @@ pub enum DashboardView {
     Agents,
     /// Today: the agenda and the meetings written up.
     Day,
+    /// A question asked out loud, and the last answer.
+    Ask,
+    /// Speech in another language, in English.
+    Translate,
+    /// The notification whose banner has this number, opened: what a turn on its banner does.
+    Notice(u32),
 }
 
 /// Commands an [`IoLocalApp`] emits back to `io-local-shell`.
@@ -508,10 +556,12 @@ pub enum ShellCmd {
     SendPrompter(PrompterWhere),
     /// Press one of the two buttons a notification has on the phone. `uid` is the phone's number for it.
     PressNotification { uid: u32, positive: bool },
+    /// Have the phone send ready reply `index`, of those it gave under the number `tag`, to whoever
+    /// notification `uid` is from.
+    Reply { uid: u32, index: u8, tag: u8 },
     /// Surface a brief top-level preview notification toast.
     ShowToast(NotificationToast),
-    /// Update background Glance/Hub summary hint for Nav or Music.
-    SetLiveNavHint(String<64>),
+    /// Update background Glance/Hub summary hint for Music.
     SetLiveMusicHint(String<64>),
 }
 
@@ -543,6 +593,15 @@ pub enum DashboardActionKind {
     AgentApprove,
     /// A to-do ticked off while the phone was away. `index`, `rev` and `arg` are the bytes of its tag.
     TodoLate,
+    /// The Navigation page is in front with the display on (`arg` 1), said again every
+    /// 20 seconds, or no longer (0): only meanwhile does the phone send where the wearer is. 3 is
+    /// the driving screen on the dashboard in its place: with either the speed goes along. 2 is
+    /// not a page but a press: on foot from now on, or in a car; 4 ends the route, and 5 starts one to the place
+    /// `index` of those found. `index` says what
+    /// a page shows: 1 the map, 2 the speed and the bends, 3 the road ahead (0, from older firmware, the map).
+    Map,
+    /// A reply menu was opened: send the ready replies under the number `arg`.
+    ReplyOpen,
 }
 
 impl DashboardActionKind {
@@ -561,6 +620,8 @@ impl DashboardActionKind {
             Self::Pause => "pause",
             Self::AgentApprove => "approve",
             Self::TodoLate => "todoLate",
+            Self::Map => "map",
+            Self::ReplyOpen => "replyOpen",
         }
     }
 }
@@ -636,21 +697,23 @@ pub trait IoLocalApp {
     }
 
     /// A long press while this app is the home screen, before [`Self::go_home`]: `true` if the
-    /// page in front has a use of its own for it, which it has then been put to.
+    /// page in front has a use of its own for it, which it has then been put to. Any other app is
+    /// only told, before it is closed.
     fn held(&mut self) -> bool {
         false
     }
 
-    /// Whether a press of the crown must wait until it is known that no second press follows
-    /// (about a third of a second), rather than act at once. True for what cannot be taken
-    /// back: something is sent, or done for good. An app that says nothing waits.
-    fn press_waits(&self, _sys: &SystemSnapshot) -> bool {
+    /// Whether what a press of the crown would do now stays done: something is sent, or done for
+    /// good. The press acts at once all the same, but is never taken back, and a second one within
+    /// a third of a second does nothing. Only in Settings, where two presses leave, it waits until it
+    /// is known that no second one follows.
+    fn press_stays(&self, _sys: &SystemSnapshot) -> bool {
         true
     }
 
     /// The press just acted on was the first of a double press, which means something else:
     /// put things back as they were before it. The app is still the one on the display.
-    /// Called only after a press for which [`Self::press_waits`] was false.
+    /// Called only after a press for which [`Self::press_stays`] was false.
     fn undo_press(&mut self) {}
 
     /// Whether two taps on the temple mark the moment now. Only for an app in which one tap does
@@ -695,9 +758,15 @@ pub trait AppRegistry {
     fn look_in_ms(&self, _id: AppId) -> Option<u32> {
         None
     }
-    /// See [`IoLocalApp::press_waits`].
-    fn press_waits(&self, _id: AppId, _sys: &SystemSnapshot) -> bool {
+    /// See [`IoLocalApp::press_stays`].
+    fn press_stays(&self, _id: AppId, _sys: &SystemSnapshot) -> bool {
         true
+    }
+    /// Which page that lives on the phone's position the app shows ([`DashboardActionKind::Map`]), and from
+    /// the fifth bit on what of it: 1 the map, 2 the speed and the bends without one, 3 the map as the
+    /// road ahead.
+    fn map_page(&self, id: AppId) -> u8 {
+        (id == AppId::Nav) as u8
     }
     /// See [`IoLocalApp::undo_press`].
     fn undo_press(&mut self, _id: AppId) {}

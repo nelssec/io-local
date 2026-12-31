@@ -96,7 +96,7 @@ struct DriveIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        await Navigator.shared.start(place)
+        await Navigator.shared.start(place, by: .driving)
         return .result()
     }
 }

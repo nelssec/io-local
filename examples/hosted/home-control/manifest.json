@@ -1,17 +1,31 @@
 {
   "package": "local.example.home-control",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "name": "Home control",
+  "subtitle": "Choose what appears on your glasses",
   "iolocalIcon": "apps",
   "permissions": [],
   "networkHosts": [],
+  "sections": [
+    { "key": "server", "title": "Home Assistant", "icon": "home", "fields": ["home", "away", "test"] },
+    { "key": "access", "title": "Secure access", "icon": "lock", "fields": ["token"] },
+    { "key": "devices", "title": "Your devices", "icon": "layers", "fields": ["shown", "folders", "climate", "alarm"] },
+    { "key": "glasses", "title": "Glasses layout", "icon": "glasses", "fields": ["layout", "every"] }
+  ],
   "settings": [
-    { "key": "address", "label": "Home Assistant address", "kind": "address", "required": true,
-      "help": "As you open it at home, for example http://192.168.1.20:8123 or http://homeassistant.local:8123." },
-    { "key": "token", "label": "Access token", "kind": "secret", "required": true,
+    { "key": "home", "label": "At home", "kind": "address", "required": true,
+      "help": "As you open it at home, for example http://homeassistant.local:8123." },
+    { "key": "away", "label": "Away, over Tailscale", "kind": "address",
+      "help": "Its Tailscale address, for example http://100.101.102.103:8123 or http://home.your-net.ts.net:8123. You can leave it empty." },
+    { "key": "test", "label": "Test connection", "kind": "action" },
+    { "key": "token", "label": "Long-lived token", "kind": "secret", "required": true,
       "help": "In Home Assistant open your profile, then Security, and create a long-lived access token." },
-    { "key": "entities", "label": "What to show", "kind": "text", "required": true,
-      "help": "Entity IDs with commas between them, 12 at most: light.kitchen, switch.tv, climate.hall" },
+    { "key": "shown", "label": "Devices", "kind": "pick", "from": "app", "inline": true, "max": 40 },
+    { "key": "folders", "label": "Folders", "kind": "groups", "from": "app", "list": "shown" },
+    { "key": "climate", "label": "Thermostat", "kind": "choice", "from": "app", "list": "shown", "group": "Climate" },
+    { "key": "alarm", "label": "Alarm", "kind": "choice", "from": "app", "list": "shown", "group": "Alarms" },
+    { "key": "layout", "label": "Show as", "kind": "choice", "style": "segments", "default": "folders",
+      "options": [{ "value": "folders", "label": "Folders" }, { "value": "tiles", "label": "Tiles" }, { "value": "quick", "label": "Quick" }] },
     { "key": "every", "label": "Read again after, in seconds", "kind": "number", "min": 5, "max": 120, "step": 5, "default": 15 }
   ]
 }

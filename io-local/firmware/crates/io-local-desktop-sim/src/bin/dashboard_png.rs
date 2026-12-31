@@ -1,12 +1,12 @@
 //! Draw the dashboard's views with the simulator's software renderer, to look at the layout.
 //!
 //!     cargo run --target x86_64-unknown-linux-gnu -p io-local-desktop-sim --bin dashboard_png -- \
-//!         <out-dir> [--look <dir>] [--focus <dir>] [--font <file.ttf>]
+//!         <out-dir> [--look <dir>] [--focus <dir>] [--map <dir>] [--font <file.ttf>]
 //!
 //! With only a directory it walks the pages as the wearer reaches them: home, the app menu, each
 //! view the menu opens, and the list a turn of the crown brings up. `--focus` draws only the
 //! resting dashboard, in each of its states, and `--look` adds the "Look around" frames after
-//! the walk. The words are drawn with the TrueType font named by
+//! the walk. `--map` draws the Navigation page with no route, and the notifications' list. The words are drawn with the TrueType font named by
 //! `--font` or `IO_LOCAL_TEST_FONT`, else the first of [`FONTS`] that the glasses' own font
 //! reader can open (it reads TrueType outlines, not the CFF ones in a `.ttc`), else with the
 //! built-in bitmap letters.
@@ -256,8 +256,155 @@ fn focus(out: &std::path::Path, backend: &mut SoftBackend) {
     }
 }
 
+/// The Navigation page with no route, and the notifications' list with what clears it.
+fn map(out: &std::path::Path, backend: &mut SoftBackend) {
+    use ShellInput::{CrownRotate, CrownShortPress as CrownPress};
+    std::fs::create_dir_all(out).unwrap();
+    dashboard::reset();
+    let mut apps = IoLocalAppSet::new();
+    apps.nav = io_local_app_nav::NavApp::new_standby();
+    let mut shell = IoLocalShell::new_active(&mut apps);
+    let sys = shell.system_mut();
+    (sys.ble_connected, sys.hour, sys.minute, sys.agents) = (true, 9, 41, true);
+    (sys.compass_set_up, sys.compass_true, sys.compass_deg) = (true, true, Some(20));
+    shell.set_home(io_local_app_sdk::AppId::Dashboard, &mut apps);
+    let run = |shell: &mut IoLocalShell, apps: &mut IoLocalAppSet| {
+        for _ in 0..90 {
+            shell.tick(1.0 / 60.0, apps);
+        }
+    };
+    // Four notifications: one opened, on what removes it; then the end of the list.
+    for (from, body) in [("Dana", "The room is booked."), ("Sam", "Lunch at one?"), ("Priya", "The drawing is on your desk, with two notes on the second page."), ("Jo", "Running late")] {
+        dashboard::notified_now("Messages", from, body);
+    }
+    run(&mut shell, &mut apps);
+    let turn = |shell: &mut IoLocalShell, apps: &mut IoLocalAppSet| {
+        shell.handle_input(CrownRotate(1), apps);
+        run(shell, apps);
+    };
+    turn(&mut shell, &mut apps);
+    if apps.dashboard().view() == dashboard::View::Glance {
+        turn(&mut shell, &mut apps);
+    }
+    shell.handle_input(CrownPress, &mut apps);
+    turn(&mut shell, &mut apps);
+    draw("n1_list", out, &mut shell, &mut apps, backend);
+    shell.handle_input(CrownPress, &mut apps);
+    turn(&mut shell, &mut apps);
+    draw("n2_remove", out, &mut shell, &mut apps, backend);
+    shell.handle_input(CrownPress, &mut apps);
+    run(&mut shell, &mut apps);
+    for _ in 0..4 {
+        turn(&mut shell, &mut apps);
+    }
+    draw("n3_clear_all", out, &mut shell, &mut apps, backend);
+    shell.handle_input(CrownPress, &mut apps);
+    run(&mut shell, &mut apps);
+    draw("n4_press_again", out, &mut shell, &mut apps, backend);
+
+    shell.open_menu(&mut apps);
+    run(&mut shell, &mut apps);
+    assert!(apps.hub.focus(io_local_app_hub::MenuTarget::App(io_local_app_sdk::AppId::Nav)));
+    shell.handle_input(CrownPress, &mut apps);
+    run(&mut shell, &mut apps);
+    draw("m0_no_map", out, &mut shell, &mut apps, backend);
+    // A made-up town: a block every 120 m, one wide street, one that bends, and a park without any.
+    let point = |x: i32, y: i32| format!("{:02x}{:02x}", x.clamp(0, 255), y.clamp(0, 255));
+    let mut town = vec![format!("0{}{}", point(0, 104), point(255, 116)), format!("1{}{}{}{}", point(150, 0), point(150, 120), point(168, 160), point(190, 255))];
+    for block in 0..8 {
+        let at = 20 + block * 24;
+        town.push(format!("2{}{}", point(at, 20), point(at, if block == 3 { 100 } else { 230 })));
+        town.push(format!("3{}{}", point(20, at), point(230, at)));
+    }
+    let town: Vec<&str> = town.iter().map(String::as_str).collect();
+    rows(dashboard::FIELD_NAV_ROAD, 1, &town);
+    dashboard::update_feed(dashboard::FIELD_NAV_POSE, b"80747f00");
+    dashboard::update_feed(dashboard::FIELD_NAV, b"w\x1fOld Market St\x1f\x1f\x1f\x1fmap");
+    run(&mut shell, &mut apps);
+    draw("m1_map", out, &mut shell, &mut apps, backend);
+    shell.system_mut().compass_deg = Some(115);
+    run(&mut shell, &mut apps);
+    draw("m2_map_head_turned", out, &mut shell, &mut apps, backend);
+    dashboard::update_feed(dashboard::FIELD_NAV, b"d42 mph\x1fOld Market St\x1f\x1f\x1f\x1fmap");
+    run(&mut shell, &mut apps);
+    draw("m2b_in_a_car", out, &mut shell, &mut apps, backend);
+    shell.system_mut().compass_deg = None;
+    dashboard::update_feed(dashboard::FIELD_NAV_POSE, b"80740000");
+    dashboard::update_feed(dashboard::FIELD_NAV, b"w\x1fOld Market St\x1f\x1f\x1f\x1fmap");
+    run(&mut shell, &mut apps);
+    draw("m2c_north_up", out, &mut shell, &mut apps, backend);
+    dashboard::update_feed(dashboard::FIELD_NAV_POSE, b"8074007f");
+    let route = "670 ft\x1fTurn left onto Main St\x1f2.7 mi - 8 min - ETA 9:49 AM\x1fright onto Oak Ave\x1fto City Library\x1fleft\x1f\x1fd42 mph";
+    dashboard::update_feed(dashboard::FIELD_NAV_ROUTE, b"8074a074a0a0d0a0");
+    dashboard::update_feed(dashboard::FIELD_NAV, route.as_bytes());
+    run(&mut shell, &mut apps);
+    draw("m5_route", out, &mut shell, &mut apps, backend);
+    shell.handle_input(ShellInput::CrownLongPressStart, &mut apps);
+    run(&mut shell, &mut apps);
+    shell.handle_input(ShellInput::CrownLongPressEnd, &mut apps);
+    run(&mut shell, &mut apps);
+    draw("m6_route_home", out, &mut shell, &mut apps, backend);
+    dashboard::update_feed(dashboard::FIELD_NAV_ROUTE, b"");
+    dashboard::update_feed(dashboard::FIELD_NAV, b"w\x1fOld Market St\x1f\x1f\x1f\x1fmap");
+    shell.open_menu(&mut apps);
+    run(&mut shell, &mut apps);
+    assert!(apps.hub.focus(io_local_app_hub::MenuTarget::App(io_local_app_sdk::AppId::Nav)));
+    shell.handle_input(CrownPress, &mut apps);
+    // How much light the maps put out, by day and in the dark, with a few streets and with many.
+    for (name, step) in [("town", 24), ("city", 9)] {
+        let mut town = vec![format!("0{}{}", point(0, 104), point(255, 116)), format!("1{}{}{}{}", point(150, 0), point(150, 120), point(168, 160), point(190, 255))];
+        for at in (20..=212).step_by(step) {
+            town.push(format!("2{}{}", point(at, 20), point(at, 230)));
+            town.push(format!("3{}{}", point(20, at), point(230, at)));
+        }
+        let town: Vec<&str> = town.iter().map(String::as_str).collect();
+        rows(dashboard::FIELD_NAV_ROAD, step as u8, &town);
+        for (light, lux) in [("day", 220), ("night", 5)] {
+            shell.system_mut().ambient_lux = lux;
+            dashboard::update_feed(dashboard::FIELD_NAV_POSE, b"8074007f");
+            dashboard::update_feed(dashboard::FIELD_NAV, b"d42 mph\x1fOld Market St\x1f\x1f\x1f\x1fmap");
+            run(&mut shell, &mut apps);
+            draw(&format!("light_idle_{name}_{light}"), out, &mut shell, &mut apps, backend);
+            dashboard::update_feed(dashboard::FIELD_NAV_ROUTE, b"8074a074a0a0d0a0");
+            dashboard::update_feed(dashboard::FIELD_NAV, route.as_bytes());
+            run(&mut shell, &mut apps);
+            draw(&format!("light_route_{name}_{light}"), out, &mut shell, &mut apps, backend);
+            shell.set_home(io_local_app_sdk::AppId::Dashboard, &mut apps);
+            run(&mut shell, &mut apps);
+            draw(&format!("light_drive_{name}_{light}"), out, &mut shell, &mut apps, backend);
+            // Back to the dashboard, and to the page.
+            shell.handle_input(ShellInput::CrownHoldProgress { holding: true, dt_s: 3.0 }, &mut apps);
+            shell.handle_input(ShellInput::CrownLongPressEnd, &mut apps);
+            run(&mut shell, &mut apps);
+            draw(&format!("light_back_{name}_{light}"), out, &mut shell, &mut apps, backend);
+            dashboard::update_feed(dashboard::FIELD_NAV, b"");
+            dashboard::update_feed(dashboard::FIELD_NAV_ROUTE, b"");
+            shell.open_menu(&mut apps);
+            run(&mut shell, &mut apps);
+            assert!(apps.hub.focus(io_local_app_hub::MenuTarget::App(io_local_app_sdk::AppId::Nav)));
+            shell.handle_input(CrownPress, &mut apps);
+        }
+    }
+    shell.system_mut().ambient_lux = 220;
+    dashboard::update_feed(dashboard::FIELD_NAV, b"w\x1fOld Market St\x1f\x1f\x1f\x1fmap");
+    rows(dashboard::FIELD_NAV_ROAD, 2, &town);
+    run(&mut shell, &mut apps);
+    // As without a relay: the few streets found around the wearer.
+    rows(dashboard::FIELD_NAV_ROAD, 2, &["2807480a0", "28074a074a088", "280746070", "2807480486048"]);
+    run(&mut shell, &mut apps);
+    draw("m3_map_phone_only", out, &mut shell, &mut apps, backend);
+    dashboard::update_feed(dashboard::FIELD_NAV_POSE, b"");
+    dashboard::update_feed(dashboard::FIELD_NAV, b"\x1fOpen Lens on your phone to see the map\x1f\x1f\x1f\x1fmap");
+    run(&mut shell, &mut apps);
+    draw("m4_lens_not_open", out, &mut shell, &mut apps, backend);
+}
+
 fn main() {
     let mut backend = backend_with_font();
+    if let Some(out) = flag("--map") {
+        map(std::path::Path::new(&out), &mut backend);
+        return;
+    }
     if let Some(out) = flag("--focus") {
         focus(std::path::Path::new(&out), &mut backend);
         return;

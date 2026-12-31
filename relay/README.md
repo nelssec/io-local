@@ -68,8 +68,8 @@ journalctl --user -u glasses-relay -n 20 --no-pager
 ```
 
 While the relay restarts, Lens keeps what it could not send and sends it when the relay answers again. It gets no
-card and no answer for those sentences. Reminders, timers and answers that waited in the relay for the phone are lost.
-Do not restart during a meeting.
+card and no answer for those sentences. Cards, reminders, timers and answers that are ready and wait for the phone are
+lost. What still waits for the model is in `waiting.json` and is done after the restart. Do not restart during a meeting.
 
 `npm test` runs `shared/prompts/check.mjs` and then the tests. They use a made-up Whisper and made-up models.
 Some of them need the settings core, so run `cargo build` in `control/` first.
@@ -158,7 +158,8 @@ The provider that you choose gets the text of what the glasses hear.
   - what was heard, with the names of the people you have named. With cards on, this is each sentence with up to 39
     before it and the cards already shown. Live notes and write-ups send the transcript.
   - your questions, and with each question the town and the weather your phone last reported, if they are less than
-    three hours old.
+    three hours old. A question on the Ask page also takes the earlier questions and answers of that conversation with
+    it, at most eight and 6,000 characters.
   - lines to translate, with the few before them.
   - for a question about the past: write-ups of days, open to-dos, moments you marked with your notes, and lines of
     the transcripts.
@@ -199,6 +200,7 @@ reports.
 | Upcoming Apple Reminders, as Lens last sent them | `reminders.json` |
 | Calendar entries, weather with the town, and the battery of the phone, as Lens last sent them | `dashboard.json` |
 | The last question and its answer | `last-answer.json` |
+| What waits for the model: lines for cards, look-ups, reminders, to-dos and notes | `waiting.json` |
 | What your corrections taught about television and radio: numbers and voice ids, no words | `media.json` |
 | Voiceprints | `voices.json` |
 | The wake phrase | `wake-phrase.txt` |
@@ -221,11 +223,14 @@ reports.
 | `server.mjs` | The service. |
 | `llm.mjs`, `llm-config.mjs`, `llm-http.mjs`, `llm-claude.mjs`, `llm-openai.mjs`, `llm-gemini.mjs` | The one way the relay asks a language model anything, and one file for each way of asking. |
 | `marks.mjs`, `media.mjs`, `own.mjs`, `voices.mjs` | Marked moments, television and radio, which words are the wearer's, and voices. |
+| `turns.mjs`, `work-queue.mjs`, `handover.mjs` | Sentences gathered into a turn, the work that waits for the model, and what waits for the phone. |
+| `nonspeech.mjs` | Clicks, typing and other sounds that are not speech, kept out of the transcript. |
+| `live-first.mjs`, `live-timing.mjs` | Translation: the words before the translation, and how long each stage takes. |
 | `release-words.mjs`, `glasses-log.mjs` | The words for the log of the glasses, and the log made readable. |
 | `../shared/prompts/` | The prompts and small rules that the relay and Lens without a relay both use. `prompts.json` has the prompts, `rules.mjs` the rules, `media.mjs` the rule for television and radio, and `vectors.json` what each rule must give. The relay does not start without this folder. |
 | `glasses-relay.service` | The user unit for systemd. |
 
-`shared/prompts/VERSION` has the version of the prompts and rules, 1.3.0, and a hash. The relay writes both in its log
+`shared/prompts/VERSION` has the version of the prompts and rules, 1.5.0, and a hash. The relay writes both in its log
 when it starts. If you change a prompt or a rule on purpose, raise the number and run
 `node shared/prompts/check.mjs --write`.
 
@@ -291,9 +296,10 @@ Synthetic voices (espeak-ng) are not told apart by the model at all and say noth
 
 ## Asking, keeping and approving
 
-`POST /api/ask` with `{ question }` takes one thing said to the glasses and answers
+`POST /api/ask` with `{ question, talk }` takes one thing said to the glasses and answers
 `{ answer, from, when }`. The quick model sorts it while the plain answer is already being written, so a
-plain question takes no longer than before:
+plain question takes no longer than before. `talk` is optional. It has the earlier turns of the conversation, oldest
+first, as `[{ question, answer }]`. The relay uses the last eight, at most 6,000 characters, and keeps none of them.
 
 - `from: "general"`: answered from what the model knows.
 - `from: "memory"`: a question about the wearer's own past ("what did Dana say about the deadline"). It is
@@ -333,7 +339,8 @@ kept in `wake-phrase.txt` in the data folder. The rules and the matching are in 
 words, letters only, at least 3 syllables and at most 32 characters, and not only everyday words. A phrase of
 your own is matched by its sound as well as its spelling, so a word that Whisper writes wrong can still count.
 "Hey", "hi" and "okay" in front count as the same word. Without one of them in front, the same words in ordinary
-talk also wake it. The matching is tested with written text only. I have not measured it with real speech.
+talk also wake it. "Hey Claude" also works while the phrase is "Hey Assistant". If only the phrase is said, what is said in
+the next 20 seconds is the question. The matching is tested with written text only. I have not measured it with real speech.
 
 Every answer fits the 240 bytes the glasses hold. The journal has which way a question went, sizes and
 timings, never the words.
@@ -399,7 +406,11 @@ The wake phrase still works when it comes from a television.
 ## To-dos and Apple Reminders
 
 The relay has its own list of to-dos. They come from write-ups and from what you ask it to keep. `GET /api/todos` gives
-`{ todos, done }`, and `POST /api/todos/done` with `{ title }` ticks one off. A to-do leaves the list after seven days.
+`{ todos, done }`, each to-do with an `id`, and `POST /api/todos/done` with `{ title }` ticks one off. A to-do leaves the
+list after seven days, but one that you wrote in Lens stays until it is done or removed.
+
+`POST /api/todos` with `{ title, due }` adds one from Lens, or puts back one that was done. `DELETE /api/todos/<id>` removes
+one.
 
 "Show Apple Reminders as my to-dos" in Lens is off at first when you use a relay. With it on, the glasses show your
 reminders in place of the relay's list. Lens adds the relay's to-dos to Reminders, and what you tick off in one is
@@ -433,6 +444,12 @@ If Lens sends that back as `&mark=` and nothing changed, the relay answers only 
 `POST /api/translate` takes a WAV file of one sentence and answers `{ heard, english }`. `?from=` names the
 language, such as `de`, or a conversation in two languages: `de-en`, `es-en`, `hi-en` or `mr-en`. `auto` lets the
 relay find out. `?partial=1` is the sentence so far, sent while the person is still talking.
+
+- With `early=1` the answer comes as soon as the words are heard: `{ heard, english: "", pending }`. `GET
+  /api/translate/rest/<pending>` then gives the rest. It waits for up to 28 seconds. The relay keeps the rest in memory
+  for two minutes. If the translation is ready at once, the first answer has all of it.
+- `waited=` and `shown=` are times in ms that Lens measured. `translation` in `/api/health` has the middle and the slow end
+  (`median`, `p90`) of each stage for the last 50 sentences. These are numbers only.
 
 - With `from=auto` and `two=1` the relay learns the language of the other person from what they say. The wearer
   can also name it aloud: "in German". What the wearer then says in English comes back in that language. It is
@@ -544,6 +561,21 @@ is never sent to a model. The journal has counts and timings, never the lines.
   written-up days and the earlier meeting write-ups that name one of the people or carry the title's
   words. A title that says nothing ("Weekly sync") is matched by its people alone. When nothing was kept
   about it the lines are empty and the model is not asked.
+
+## Cards for talk, and what waits for the phone
+
+With `GLASSES_TURN_QUIET_MS=6000` in the relay's environment, sentences said close together are put to the model as one
+turn, when nobody has spoken for six seconds. A question ends the turn after 2.5 seconds. A turn has at most 20 seconds or
+8 lines. I have not tried this on a real phone. It is 0 unless you set it: then each sentence is put to it by itself.
+
+- The reply to `POST /api/proactive` carries `pending`, a number, when something is still being made. With turns, all
+  sentences of a turn give the same number, and `askIn` says in how many ms the turn ends if nobody speaks.
+  `GET /api/proactive/later/<number>` answers when it is done, so the phone asks once for a turn.
+- `DELETE` on the same address is for when listening is paused. No card is made of the turn under way, and requests that wait
+  end at once.
+- Cards, answer lines, reminders and timers stay on the relay until the phone has them (`handover.mjs`). If the connection
+  closes before the reply is out, they go with the next one. A phone that sends `?got=` with the `ids` it has had is also
+  sent again what it does not name. A card goes out for three minutes after the talk it is about, a line for an hour.
 
 ## Sound that arrives late
 

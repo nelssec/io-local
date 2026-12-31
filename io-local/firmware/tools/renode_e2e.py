@@ -10,15 +10,14 @@ input channel supported by the emulator:
   3. Dirty-driven zero-redraw clock-gating verification (`FrameCount` delta == 0 over 1.0 s idle)
   4. Bidirectional BLE HCI -> ATT/GATT `0xB81D` -> RNLink -> Guest Auth -> `0xF3` Diag +
      live `io-local-protocol` injection (`0x0F` ClockSync/PhoneState/HandoffCmd, `0x15` Toast,
-     `0xF1` Nav/Music/Reader) + unsolicited glasses-to-phone `0x0F` `SettingsSync` verification
+     `0xF1` Music/Reader) + unsolicited glasses-to-phone `0x0F` `SettingsSync` verification
      via a run-local TCP bridge on `BesBluetooth.cs`
   5. MixoOts optical rotary crown wheel (`i2c0.ots Rotate`)
-  6. GPIO crown button (`gpio0` pin 1): short-click, double-click (Quick Panel), long-press hold
+  6. GPIO crown button (`gpio0` pin 1): short-click, long-press hold
      (0.85 s Charge Ring + exit to Hub)
   7. GPIO Hall temple-fold sensor (`gpio0` pin 0): fold -> hard display power_off, unfold -> wake
   8. Dynamically attached ST LSM6DSO 6-axis hardware IMU (`i2c1.apImu`, `WHO_AM_I=0x6C`)
      transformed through Venus's physical right-temple `MountMatrix(101, -65, -65)` for:
-       - Quick Panel subpixel `ImuPointer` movement
        - `ShakeSleep` gesture -> display `power_off`
        - Inbound BLE `0x15` Toast waking a `PowerState::Off` display cleanly and returning to sleep
        - `HeadUp` `WakeGesture` -> split-slide `Glance` screen
@@ -386,56 +385,6 @@ def encode_notify_dismiss(toast_id: int) -> bytes:
     return struct.pack("<BBI", 0x01, 0x02, toast_id)
 
 
-def encode_nav_summary(
-    maneuver: int,
-    dist_to_turn_m: int,
-    remaining_m: int,
-    remaining_min: int,
-    near_junction: bool,
-    mode: int,
-    road_name: str,
-    eta_text: str,
-) -> bytes:
-    return (
-        struct.pack(
-            "<BBBBIIHBB",
-            0x01,
-            0x01,
-            0x01,
-            maneuver,
-            dist_to_turn_m,
-            remaining_m,
-            remaining_min,
-            int(near_junction),
-            mode,
-        )
-        + proto_str(road_name)
-        + proto_str(eta_text)
-    )
-
-
-def encode_nav_vector_frame(
-    seq: int,
-    heading_cdeg: int,
-    speed_cms: int,
-    route: list[tuple[int, int]],
-    buildings: list[tuple[int, int, int, int, int, int]],
-    pois: list[tuple[int, int, str]],
-) -> bytes:
-    # Header: [ver=1, app=1, tag=2, seq:u16, heading:i16, speed:u16]
-    out = bytearray(struct.pack("<BBBHhH", 0x01, 0x01, 0x02, seq, heading_cdeg, speed_cms))
-    out.append(len(route))
-    for x_dm, z_dm in route:
-        out += struct.pack("<hh", x_dm, z_dm)
-    out.append(len(buildings))
-    for cx, cz, w, d, h, yaw in buildings:
-        out += struct.pack("<hhHHHh", cx, cz, w, d, h, yaw)
-    out.append(len(pois))
-    for px, pz, name in pois:
-        out += struct.pack("<hh", px, pz) + proto_str(name)
-    return bytes(out)
-
-
 def encode_music_meta(
     playing: bool, volume_pct: int, duration_ms: int, position_ms: int, title: str, artist: str
 ) -> bytes:
@@ -780,36 +729,6 @@ class VirtualBlePhone:
             self.results["connect_and_auth"] = out
             return out
 
-        if action == "send_nav_live":
-            # Push live Shanghai Jing'an / Huashan Rd navigation summary + 3D vector frame (Lite mode + near_junction)
-            summary = encode_nav_summary(
-                maneuver=2,  # TurnLeft
-                dist_to_turn_m=55,
-                remaining_m=950,
-                remaining_min=11,
-                near_junction=True,
-                mode=1,  # Lite (with near-junction slide-down banner!)
-                road_name="复兴中路",
-                eta_text="20:20 到达",
-            )
-            frame = encode_nav_vector_frame(
-                seq=1,
-                heading_cdeg=0,
-                speed_cms=140,
-                route=[(0, 0), (0, 220), (0, 480), (-140, 620), (-360, 740)],
-                buildings=[
-                    (-130, 220, 90, 120, 180, 0),
-                    (140, 260, 100, 130, 220, 0),
-                    (-160, 460, 110, 100, 260, 0),
-                    (150, 500, 100, 110, 190, 0),
-                ],
-                pois=[(-110, 280, "全家便利店"), (125, 360, "星巴克")],
-            )
-            self.send_rnlink(0xF1, summary, expect_reply=False)
-            self.send_rnlink(0xF1, frame, expect_reply=False)
-            self.results["nav_live_sent"] = True
-            return {"nav_live_sent": True}
-
         if action == "send_toast":
             toast = encode_notify_toast(
                 toast_id=42,
@@ -1117,18 +1036,6 @@ def imu_head_up_wake():
         t_ms += step_ms
     imu_level()
 
-def imu_pointer_pan(yaw_dps, pitch_dps, duration_ms):
-    # Rotate smoothly for duration_ms, then hold steady
-    step_ms = 25
-    t_ms = 0
-    pitch = 0.0
-    while t_ms < duration_ms:
-        pitch += pitch_dps * (step_ms / 1000.0)
-        set_imu_body(pitch, 0.0, pitch_dps, 0.0, yaw_dps)
-        run_ms(step_ms)
-        t_ms += step_ms
-    set_imu_body(pitch, 0.0, 0.0, 0.0, 0.0)
-
 def wait_stereo_aligned(max_wait_ms=400):
     # DisplayController::init() and power_on() each emit 1 simultaneous dual-eye clear (fc += 1),
     # while every rendered stereo frame emits Left (fc += 1) then Right (fc += 1).
@@ -1196,13 +1103,6 @@ def crown_click(pulse_ms=130, settle_ms=600):
     gpio0.Pulse(1, False, pulse_ms, 0)
     run_ms(settle_ms)
 
-def crown_double_click():
-    # Two 90ms pulses 175ms apart (85ms gap, cleanly above 15ms debounce & 55ms frame build, well inside 350ms double-click window)
-    gpio0.Pulse(1, False, 90, 0)
-    run_ms(175)
-    gpio0.Pulse(1, False, 90, 0)
-    run_ms(500)
-
 # Initialize IMU at level resting gravity before CPU starts booting
 imu_level()
 
@@ -1262,27 +1162,14 @@ crown_rotate(400, settle_ms=550)
 settle_and_snap('02_hub_focus_nav.pgm', min_ms=250, wait_static=True, max_extra_ms=700)
 
 # ----------------------------------------------------------------------------
-# Stage 4: Crown Short Click -> Enter 3D Nav Demo, then BLE Live Nav (Lite)
+# Stage 4: Crown Short Click -> Navigation, and one more for its menu
 # ----------------------------------------------------------------------------
 crown_click()
-# Wait for 0.30s SpatialZoom open transition + full 3D HUD & buildings render
-settle_and_snap('03_nav_3d_demo.pgm', min_ms=750, wait_static=False)
+# Wait for 0.30s SpatialZoom open transition + the page
+settle_and_snap('03_navigation.pgm', min_ms=750, wait_static=False)
 
-do_ble('send_nav_live', timeout_ms=8000)
-settle_and_snap('04_nav_lite_ble.pgm', min_ms=550, wait_static=False)
-
-# ----------------------------------------------------------------------------
-# Stage 5: Crown Double-Click -> Quick Control Panel + Hardware IMU Pointer
-# ----------------------------------------------------------------------------
-crown_double_click()
-# Turn head smoothly right/up via real LSM6DSO IMU so ImuPointer glides onto a side tile!
-imu_pointer_pan(yaw_dps=-26.0, pitch_dps=12.0, duration_ms=350)
-settle_and_snap('05_quick_panel_imu.pgm', min_ms=300, wait_static=True, max_extra_ms=500)
-imu_level()
-run_ms(150)
-# Close Quick Panel with another double-click
-crown_double_click()
-run_ms(250)
+crown_click()
+settle_and_snap('04_navigation_menu.pgm', min_ms=550, wait_static=False)
 
 # ----------------------------------------------------------------------------
 # Stage 6: BLE 0x15 Notification Toast Overlay & Dismiss

@@ -19,6 +19,7 @@ struct RelayBackend: GlassesBackend {
 
     func glance() async throws -> GlanceFeed {
         let feed = try await brain.glance()
+        if await !DayKeeper.shared.remindersOn { await TodoBoard.shared.heard(count: feed.todoCount ?? feed.todos?.count) }
         // Asked for from the desktop, so a fault can be looked into without a tap on the phone.
         if feed.wantLog == true { await GlassesLink.shared.sendLogWhenAsked() }
         // The relay is there: what was marked while it was not goes to it.
@@ -31,20 +32,25 @@ struct RelayBackend: GlassesBackend {
     func todoDone(title: String) async throws { try await brain.todoDone(title) }
     func todoDone(_ todo: GlanceFeed.Todo) async throws {
         if let id = todo.reminder { try await DayKeeper.shared.done(id) } else { try await brain.todoDone(todo.title) }
+        await TodoBoard.shared.touched()
     }
     func todoLate(tag: UInt32, known: GlanceFeed.Todo?) async throws {
         if let known { try await todoDone(known) } else if await DayKeeper.shared.remindersOn { try await DayKeeper.shared.done(tag: tag) }
     }
+    func todoAdd(tag: UInt32, at: Int, made: Date) async throws { try await DayKeeper.shared.add(tag: tag, at: at, made: made) }
     func lists() async -> DayLists? { await DayKeeper.shared.today() }
+    func cards() async -> DataCards.Wire? { await DataCards.shared.turn() }
+    func replies() async -> [String] { ReadyReplies.kept }
+    func reply(_ reply: WaitingReply) async -> String { await ReplyCenter.shared.answer(reply) }
     func agentSummary(pane: String) async throws -> AgentSummary { try await relay.agentSummary(pane) }
     func agentAnswer(pane: String, choice: String, mark: String) async throws {
         try await relay.agentAnswer(pane, choice: choice, mark: mark)
     }
     func agentOutput(pane: String) async throws -> String { try await relay.agentOutput(pane) }
     func agentPrompt(pane: String, text: String) async throws { try await relay.agentPrompt(pane, text) }
-    func ask(_ question: String) async throws -> String {
+    func ask(_ question: String, after turns: [AskTurn]) async throws -> String {
         // On the lens there is room for a few words of what went wrong.
-        do { return try await brain.ask(question) } catch let error as AIError { throw RNLink.Failure(error.lens) }
+        do { return try await AskAwake.during { try await brain.ask(question, talk: turns) } } catch { throw LensWords.short(error) }
     }
 }
 
@@ -217,6 +223,18 @@ final class GlassesLink {
         try await ExtraMemory.checkNow(live(), note: { LinkJournal.note($0) })
     }
 
+    /// Which places of the record area are empty (`RecordArea`). Only read; what came of it goes into the journal.
+    func recordArea() async throws -> RecordArea.Seen {
+        do {
+            let seen = try await RecordArea.look(live())
+            LinkJournal.note(seen.line, soon: true)
+            return seen
+        } catch {
+            LinkJournal.note("record area: not seen, \(error.localizedDescription)", soon: true)
+            throw error
+        }
+    }
+
     /// The kept settings of the battery-powered chips (`HeldRecord`): how they compare. Only asked.
     func heldRecord() async throws -> HeldRecord.State {
         try await HeldRecord.ask(live())
@@ -383,7 +401,9 @@ final class GlassesLink {
             let session = GlassesSession(transport: link, phone: phone)
             let bridge = GlassesBridge(
                 session: session, backend: RelayBackend(), voice: PhoneMicrophone.shared,
-                sendAfter: confirmBeforeSending ? nil : .seconds(3)
+                sendAfter: confirmBeforeSending ? nil : .seconds(3), talk: .shared,
+                mapPage: { page, look in Task { @MainActor in Travel.shared.page(page, look: look) } },
+                findPlaces: { await NearbyPlaces.shared.find($0) }
             )
             self.bridge = bridge
             bridge.post(.nav(Navigator.shared.frame))
@@ -401,16 +421,27 @@ final class GlassesLink {
                 }
             }
             // Whether they are open or folded, as they last said it: folded glasses are not missed.
-            let wear = Task { for await open in session.opened { LostGlasses.shared.seen(worn: open) } }
+            let wear = Task { for await open in session.opened {
+                LostGlasses.shared.seen(worn: open)
+                if !open { ProactiveCards.shared.glassesGone() }
+            } }
+            // Brightness and the like, changed on the glasses: io-local starts with its own defaults, so it is
+            // Lens that keeps them. Not before the saved ones have been put back.
+            let changes = Task { [weak self] in for await raw in session.settingsNews { self?.changedOnGlasses(raw, by: session) } }
             defer {
                 wear.cancel()
+                changes.cancel()
+                self.settingsPutBack = false
                 ticker.cancel()
                 self.session = nil
                 self.bridge = nil
                 GlassesEars.shared.disconnected()
+                ProactiveCards.shared.glassesGone()
                 WakeAlarms.shared.disconnected()
                 HostedApps.shared.disconnected()
                 GlassesMirror.shared.disconnected()
+                Travel.shared.page(0)
+                StreetMap.shared.disconnected()
             }
             let level = UIDevice.current.batteryLevel
             let charging = [.charging, .full].contains(UIDevice.current.batteryState)
@@ -443,10 +474,14 @@ final class GlassesLink {
         }
         // io-local starts with its own defaults every time. Put back what was last saved from Lens; another
         // firmware may have more settings or fewer, and then those that both know (`SavedSettings`).
-        if let saved = UserDefaults.standard.data(forKey: Self.settingsKey),
-           let current = try? await session.readSettings(), let restored = SavedSettings.restored(saved, onto: current) {
-            _ = try? await session.writeSettings(restored)
-            if saved.count != current.count { LinkJournal.note("the glasses have \(current.count) bytes of settings and \(saved.count) were saved: those both know were put back") }
+        if let current = try? await session.readSettings() {
+            let saved = UserDefaults.standard.data(forKey: Self.settingsKey)
+            if let saved, let restored = SavedSettings.restored(saved, onto: current) {
+                settingsPutBack = (try? await session.writeSettings(restored)) != nil
+                if saved.count != current.count { LinkJournal.note("the glasses have \(current.count) bytes of settings and \(saved.count) were saved: those both know were put back") }
+            } else {
+                settingsPutBack = true
+            }
         }
         Task { await WakeAlarms.shared.connected(session) }
         Ahead.shared.glassesConnected()
@@ -564,15 +599,47 @@ final class GlassesLink {
     struct Picture: Equatable, Sendable {
         /// 0 near (about 1.5 m), 1 middle (about 2.5 m), 2 far.
         var distance: Int
-        /// 0 to 255.
+        /// 0 to 255; `auto` stands for automatic.
         var brightness: Int
+        /// Automatic brightness is off: the level holds whatever the light. Nil when the firmware has no such setting; a level
+        /// other than `auto` then holds until the display next wakes.
+        var fixed: Bool?
         /// Where the picture sits on the panel, 0 to 60; nil when the firmware has no such setting.
         var row: Int?
+
+        /// `BRIGHTNESS_AUTO` in the firmware: the level as it comes, which follows the light at once.
+        static let auto = 210
+        var follows: Bool { fixed.map { !$0 } ?? (brightness == Self.auto) }
+
+        /// The switch: on begins from the level as it comes, off holds the one there is.
+        mutating func follow(_ on: Bool) {
+            if fixed != nil { fixed = !on }
+            if on { brightness = Self.auto } else if brightness == Self.auto { brightness = Self.auto - 1 }
+        }
+
+        /// "Auto" as the glasses say it, or a percentage.
+        var brightnessWords: String { brightness == Self.auto ? "Auto" : "\(Int((Double(brightness) / 255 * 100).rounded()))%" }
+    }
+
+    /// The saved settings are on these glasses, so what they now say is what the wearer chose.
+    private var settingsPutBack = false
+    /// Counts the changes the wearer made on the glasses.
+    private(set) var changesOnGlasses = 0
+
+    private func changedOnGlasses(_ raw: Data, by session: GlassesSession) {
+        guard session === self.session, settingsPutBack else { return }
+        keep(raw)
+        changesOnGlasses += 1
+    }
+
+    /// io-local forgets its settings when it restarts, so Lens puts them back on the next connection.
+    private func keep(_ settings: Data) {
+        UserDefaults.standard.set(SavedSettings.kept(settings, over: UserDefaults.standard.data(forKey: Self.settingsKey)), forKey: Self.settingsKey)
     }
 
     private static func picture(from raw: Data) -> Picture {
         let bytes = [UInt8](raw)
-        return Picture(distance: min(2, Int(bytes[3])), brightness: Int(bytes[4]), row: bytes.count > 12 ? min(60, Int(bytes[12])) : nil)
+        return Picture(distance: min(2, Int(bytes[3])), brightness: Int(bytes[4]), fixed: bytes.count > 13 ? bytes[13] != 0 : nil, row: bytes.count > 12 ? min(60, Int(bytes[12])) : nil)
     }
 
     func readPicture() async throws -> Picture {
@@ -589,11 +656,11 @@ final class GlassesLink {
         if let picture {
             raw[3] = UInt8(min(2, max(0, picture.distance)))
             raw[4] = UInt8(clamping: picture.brightness)
+            if raw.count > 13, let fixed = picture.fixed { raw[13] = fixed ? 1 : 0 }
             if raw.count > 12, let row = picture.row { raw[12] = UInt8(min(60, max(0, row))) }
         }
         let back = try await session.writeSettings(Data(raw))
-        // io-local forgets its settings when it restarts, so Lens puts them back on the next connection.
-        UserDefaults.standard.set(SavedSettings.kept(back, over: UserDefaults.standard.data(forKey: Self.settingsKey)), forKey: Self.settingsKey)
+        keep(back)
         return (Self.settings(from: back), Self.picture(from: back))
     }
 }

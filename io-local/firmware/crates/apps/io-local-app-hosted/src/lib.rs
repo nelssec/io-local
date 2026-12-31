@@ -7,7 +7,7 @@
 //! The glasses stay in charge:
 //! - an app is given turns of the crown and single presses, and nothing else exists to give
 //!   it: double press, long press and shake never leave the shell;
-//! - banners and the quick panel are drawn over an app by the shell, as over any other;
+//! - banners are drawn over an app by the shell, as over any other;
 //! - an app that says nothing for [`SILENCE_S`] is closed, and the display's own idle time-out
 //!   runs as ever, so a forgotten app cannot hold the display on;
 //! - screens come at most every [`GAP_FULL_MS`], or [`GAP_REDUCED_MS`] while motion is reduced
@@ -373,10 +373,9 @@ impl IoLocalApp for HostedAppHost {
         AppCapabilities::default()
     }
 
-    /// An app is given single presses and no other: the first of two would be one it was never
-    /// meant to have, and what it does on the phone cannot be taken back. Opening one tells
-    /// the phone to start it.
-    fn press_waits(&self, _sys: &SystemSnapshot) -> bool {
+    /// What an app on the phone does with a press cannot be taken back, and opening one tells the
+    /// phone to start it. Of two quick presses it is given the first.
+    fn press_stays(&self, _sys: &SystemSnapshot) -> bool {
         true
     }
 

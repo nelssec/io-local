@@ -75,6 +75,9 @@ pub fn watch(app: &mut PrompterApp) {
         start();
     }
     with(|desk| app.look(desk));
+    if let Some(place) = app.farewell() {
+        post_ble_outbound(BleOutbound::PrompterWhere(place));
+    }
     if with(|desk| desk.waits()) {
         WORK.signal(());
     }

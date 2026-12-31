@@ -84,6 +84,8 @@ pub enum BleOutbound {
     DashboardAction(io_local_app_sdk::DashboardAction),
     /// A moment the wearer marked (`0xF2`, kind 7).
     Mark(io_local_shell::mark::Mark),
+    /// A to-do added on the glasses (`0xF2`, kind 7).
+    TodoAdd(io_local_app_dashboard::Add),
     /// About the hosted app (`0xF1`, app tag `0x04`).
     Hosted(io_local_protocol::HostedReply),
     MusicControl(MusicControl),
@@ -96,6 +98,8 @@ pub enum BleOutbound {
     AlertRules(io_local_protocol::alerts::AlertRules),
     /// A button of one of the phone's notifications, for the phone itself.
     PressNotification { uid: u32, positive: bool },
+    /// A ready reply to one: the phone is asked whom it is from, and Lens then sends it.
+    Reply { uid: u32 },
     /// About dashboards made in Lens (`0xF1`, app tag `0x05`): how things stand, half of the
     /// slots; and what became of a message.
     Dashboards { part: u8 },
@@ -132,7 +136,7 @@ pub static TAP_SENS_ATOMIC: AtomicU8 = AtomicU8::new(1);
 /// How far the crown is turned for one step (`0 = Light`, `1 = Medium`, `2 = Firm`).
 pub static CROWN_LEVEL_ATOMIC: AtomicU8 = AtomicU8::new(io_local_sensors::DEFAULT_CROWN_LEVEL);
 
-/// True while the foreground app or Quick Panel actively consumes `ImuMotion`.
+/// True while the foreground app actively consumes `ImuMotion`.
 pub static IMU_NEED_MOTION_ATOMIC: AtomicBool = AtomicBool::new(true);
 
 /// True while the waveguide display is logically powered (`should_power_display()`).

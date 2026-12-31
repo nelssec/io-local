@@ -7,7 +7,6 @@ use recovery_package::{Checked, Known, MAIN, STOCK_1_0_8_22};
 use recovery_restore::{Flash, Now as State, Restore, Space, Stopped, Why, approval};
 
 static mut SPACE: Space = Space::new();
-static mut SECTOR: [u8; 8192] = [0; 8192];
 /// Stock's image for the second core, with the maker's word. Both ways back count on it, and neither writes it.
 const SECOND_CORE: u32 = 0xDE_0000;
 const MAGIC: u32 = 0xBE57_EC1C;

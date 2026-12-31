@@ -14,6 +14,7 @@ final class DayKeeper {
     private static let listsKey = "dayReminderLists"
     private static let newKey = "dayReminderNew"
     private static let hiddenKey = "dayCalendarsHidden"
+    private static let quickKey = "dayQuickTodos"
     private static let readKey = "dayRemindersRead"
 
     /// What is read is good for this long without word of a change. iOS sends that word only while Lens runs.
@@ -98,6 +99,20 @@ final class DayKeeper {
         withMutation(keyPath: \.newList) { DayPick(items: [list]).save(Self.newKey) }
     }
 
+    /// What can be added on the glasses with no phone near.
+    private(set) var quick: QuickTodos {
+        get {
+            access(keyPath: \.quick)
+            return QuickTodos.read(Self.quickKey)
+        }
+        set { withMutation(keyPath: \.quick) { newValue.save(Self.quickKey) } }
+    }
+
+    func setQuick(_ titles: [String]) {
+        quick.set(titles)
+        changed()
+    }
+
     /// The calendars not to show: a new one is shown until it is switched off.
     private(set) var hidden: DayPick {
         get {
@@ -170,6 +185,7 @@ final class DayKeeper {
         }
         Task {
             while !Task.isCancelled {
+                await nameLater()
                 await settle()
                 try? await Task.sleep(for: .seconds(60))
             }
@@ -187,6 +203,7 @@ final class DayKeeper {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
             GlassesLink.shared.post(.fetch)
+            TodoBoard.shared.touched()
             await settle(force: true)
         }
     }
@@ -255,7 +272,9 @@ final class DayKeeper {
                 let shown = book.shown(in: chosen?.ids, now)
                 made.todos = shown.prefix(GlassesWire.List.todo.capacity + 12).map(row)
                 made.todoCount = shown.count
+                TodoBoard.shared.heard(count: shown.count)
                 made.nextReminder = ReminderBook.line(shown, now)
+                made.quick = quick
                 if !read || old { made.staleTodos = DayAccess.old(.reminders) }
                 if let gone = chosen?.missing, !gone.isEmpty {
                     made.staleTodos = "Reminders: a list is gone"
@@ -305,6 +324,53 @@ final class DayKeeper {
         if let planned, planned.entries != now { Task { await DashboardFeed.shared.send() } }
         planned = (now, Date())
         return DashboardFeed.shared.withKnownTravel(now)
+    }
+
+    // MARK: The page of them in Lens
+
+    /// Where the to-dos of the glasses are, or nil when they cannot be worked on from here.
+    var place: (any TodoPlace)? {
+        if remindersOn { return reminders == .full ? ReminderPlace() : nil }
+        return BrainMode.isPhone ? nil : Relay.current.map { RelayPlace(relay: $0) }
+    }
+
+    /// All that are for the glasses, also those they have no room for.
+    func board() async throws -> [TodoItem] {
+        look()
+        guard reminders == .full else { throw Undone(words: reminders.problem(.reminders) ?? "") }
+        guard await read() else { throw Undone(words: "Reminders did not answer.") }
+        let now = Date()
+        return book.shown(in: pick?.found(in: lists).ids, now).map { one in
+            TodoItem(id: one.id, title: one.title, due: one.due.map { DayWords.due($0, timed: one.timed, now) } ?? "", repeats: one.repeats)
+        }
+    }
+
+    func addHere(_ title: String) async throws {
+        look()
+        // Only with leave given before: nothing is asked from this page.
+        guard reminders == .full else { throw Undone(words: reminders.problem(.reminders) ?? "") }
+        guard await add(ReminderItem(title: title, due: nil)) else { throw Undone(words: "Reminders would not take it.") }
+    }
+
+    /// Open again, after it was marked done here.
+    func putBack(_ id: String) throws {
+        try edit(id) { one in
+            one.isCompleted = false
+            try store.save(one, commit: true)
+        }
+    }
+
+    /// Out of Reminders altogether, and with that off all the wearer's devices.
+    func delete(_ id: String) throws {
+        try edit(id) { try store.remove($0, commit: true) }
+    }
+
+    private func edit(_ id: String, _ work: (EKReminder) throws -> Void) throws {
+        look()
+        guard reminders == .full else { throw Undone(words: reminders.problem(.reminders) ?? "") }
+        guard let one = store.calendarItem(withIdentifier: id) as? EKReminder, one.refresh() else { throw Undone(words: "That is not in Reminders any more.") }
+        try work(one)
+        changed()
     }
 
     // MARK: Ticked off and added
@@ -364,6 +430,49 @@ final class DayKeeper {
         note(item.title, one.calendarItemIdentifier)
         changed()
         return true
+    }
+
+    /// One added on the glasses, perhaps hours ago. "Remind me later" is a marked moment too, and is called by its time
+    /// until the words said after it are text (`nameLater`).
+    func add(tag: UInt32, at: Int, made: Date) async throws {
+        let one = QuickTodos.Added(tag: tag, at: at)
+        guard !quick.has(one) else { return }
+        look()
+        guard remindersOn, reminders == .full else { throw Undone(words: reminders.problem(.reminders) ?? "") }
+        let later = tag == QuickTodos.later
+        let title = later ? LaterWords.title(made) : quick.title(tag) ?? "Added on the glasses, \(DayWords.dayTime(made))"
+        guard await add(ReminderItem(title: title, due: nil)) else { throw Undone(words: "Reminders would not take it.") }
+        var quick = quick
+        quick.note(one)
+        if later {
+            try? MomentsRunner.shared.tapped(id: "later-\(at)", at: made)
+            if BrainMode.isPhone, let id = book.same(as: title, due: nil)?.id { quick.unnamed.append(.init(id: id, title: title, at: made)) }
+        }
+        self.quick = quick
+    }
+
+    /// Calls a "Remind me later" by what was said after it, once that is text on this phone. One that was given
+    /// other words since, or is done, is left as it is.
+    private func nameLater() async {
+        let waiting = quick.unnamed
+        guard !waiting.isEmpty, reminders == .full else { return }
+        var over: [String] = []
+        for one in waiting where Date().timeIntervalSince(one.at) > LaterWords.settled {
+            guard let held = store.calendarItem(withIdentifier: one.id) as? EKReminder, held.refresh(), !held.isCompleted, held.title == one.title,
+                  Date().timeIntervalSince(one.at) < LaterWords.gone else {
+                over.append(one.id)
+                continue
+            }
+            guard let lines = try? KeptRunner.shared.text().lines(from: one.at - 1, to: one.at + LaterWords.after),
+                  let title = LaterWords.title(from: lines.map { ($0.text, $0.own) }) else { continue }
+            held.title = title
+            held.notes = "Added by Lens: \(one.title)"
+            guard (try? store.save(held, commit: true)) != nil else { continue }
+            over.append(one.id)
+        }
+        guard !over.isEmpty else { return }
+        quick.unnamed.removeAll { over.contains($0.id) }
+        changed()
     }
 
     /// With a relay the words "Added" are on the lens already by now. The mode without one says it itself.

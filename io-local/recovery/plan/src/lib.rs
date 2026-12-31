@@ -64,15 +64,19 @@ impl Step {
     }
 }
 
-/// Never without the owner's word for exactly this place.
-pub const PROTECTED: [(&str, Place); 9] = [
+/// Never, in any plan, and no approval opens it: nothing we have could put it right again.
+pub const NEVER: [(&str, Place); 5] = [
     ("the bootloader", Place::Nor(0, 0x4_0000)),
     ("the maker's updater, slot A (BOOT2)", Place::Nor(0x4_0000, 0xE_0000)),
     ("the maker's updater, slot B (BOOT2)", Place::Nor(0xE_0000, 0x18_0000)),
-    // Also where recovery B, the new switcher and the start word go: each needs its own approval.
-    ("the maker's main program", MAKERS_PROGRAM),
     ("the factory calibration", Place::Nor(0xFF_2000, 0xFF_4000)),
     ("the pairing keys and the maker's factory data", Place::Nor(0xFF_8000, NOR_SIZE)),
+];
+
+/// Never without the owner's word for exactly this place.
+pub const PROTECTED: [(&str, Place); 4] = [
+    // Also where recovery B, the new switcher and the start word go: each needs its own approval.
+    ("the maker's main program", MAKERS_PROGRAM),
     ("the NAND's block table", Place::Nand(0, 1)),
     ("stock's own files on the NAND", Place::Nand(1, 465)),
     ("the NAND's spare blocks", Place::Nand(1004, NAND_BLOCKS)),
@@ -80,15 +84,19 @@ pub const PROTECTED: [(&str, Place); 9] = [
 
 const IO_LOCAL: Place = Place::Nor(0xA9_C000, 0xB5_A000);
 const IO_LOCAL_TRIES: Place = Place::Nor(0xBF_A000, 0xBF_C000);
-/// Blocks 996 to 1003 hold io-local's settings and dashboards.
-const STAGED: Place = Place::Nand(465, 996);
+/// Above it io-local keeps sound, and in blocks 996 to 1003 its settings and dashboards.
+pub const STAGED: Place = Place::Nand(465, 657);
 /// What the maker's updater erases and writes for its main program: seen in the emulator.
 pub const MAKERS_PROGRAM: Place = Place::Nor(0x19_0000, 0xA9_A000);
 const MAKERS_FLAG: Place = Place::Nor(0x18_8000, 0x19_0000);
+/// Recovery B, in the maker's area.
+pub const COPY_B: Place = Place::Nor(0x19_2000, 0x1D_2000);
 
 /// The stage in which recovery A writes stock back itself.
 pub const RESTORE: u8 = 7;
-pub const LAST_STAGE: u8 = RESTORE;
+/// The stage in which one recovery copy writes the other. Copy B needs the owner's word: [`COPY_B`].
+pub const REPLACE: u8 = 8;
+pub const LAST_STAGE: u8 = REPLACE;
 
 /// What each stage may change without a word for the single place.
 const fn stage(number: u8) -> &'static [Place] {
@@ -106,6 +114,8 @@ const fn stage(number: u8) -> &'static [Place] {
         ],
         // 6: io-local. The room stock leaves needs an approval too.
         6 => &[IO_LOCAL, IO_LOCAL_TRIES],
+        // 8: recovery A by recovery B, and the records of both.
+        8 => &[Place::Nor(0xD0_0000, 0xD4_8000)],
         // 7: recovery A writes stock back itself. Nothing but what the owner approved.
         // 0: at the desk, nothing.
         _ => &[],
@@ -128,14 +138,14 @@ pub enum Refusal {
     NoSuchStage,
     /// No such address on the chip, or nothing to write.
     NoSuchPlace,
-    /// Protected, and no approval names it.
+    /// Protected, and no approval names it, or none could.
     Protected(&'static str),
     /// Not on the list of this stage.
     NotInThisStage,
     /// The sector with the start word: in stage 5 it is only programmed, whatever the owner approved.
     EraseNotAllowed,
-    /// An approval without words, for nothing, or across the border of a protected place: it has to
-    /// name one place, so that "everything" cannot be approved by accident.
+    /// An approval without words, for nothing, for a place in [`NEVER`], or across the border of a
+    /// protected place: it has to name one place, so that "everything" cannot be approved by accident.
     Approval,
     /// The start word changed before the last step of stage 5.
     StartWordNotLast,
@@ -158,7 +168,8 @@ impl<'a> Checker<'a> {
                 Place::Nand(from, to) => (from, to, NAND_BLOCKS),
             };
             let across = PROTECTED.iter().any(|(_, p)| p.touches(approval.place) && !p.covers(approval.place));
-            if approval.words.trim().is_empty() || from >= to || to > end || across {
+            let never = NEVER.iter().any(|(_, p)| p.touches(approval.place));
+            if approval.words.trim().is_empty() || from >= to || to > end || across || never {
                 return Err(Refusal::Approval);
             }
         }
@@ -168,6 +179,9 @@ impl<'a> Checker<'a> {
     /// Ask before each step, in order. After a refusal nothing more may be written.
     pub fn step(&mut self, step: Step) -> Result<(), Refusal> {
         let place = step.place().ok_or(Refusal::NoSuchPlace)?;
+        if let Some((name, _)) = NEVER.iter().find(|(_, p)| p.touches(place)) {
+            return Err(Refusal::Protected(name));
+        }
         if self.switched {
             return Err(Refusal::StartWordNotLast);
         }
@@ -209,16 +223,25 @@ mod tests {
                 for step in [NorErase { at, size }, NorProgram { at, size }] {
                     let said = one(stage, step);
                     let start_word = stage == 5 && step.place().unwrap().touches(START_WORD) && said == Err(Refusal::EraseNotAllowed);
+                    assert!(said.is_err());
                     assert!(start_word || matches!(said, Err(Refusal::Protected(_))), "{stage} {step:x?}");
                 }
             }
             assert_eq!(one(stage, NorProgram { at: from, size: 4 }), Err(Refusal::Protected(name)));
-            // With the owner's word for exactly this place it passes, and only there.
             let approval = [Approval { place: Place::Nor(from, to), words: WORDS }];
+            if NEVER.iter().any(|p| p.0 == name) {
+                // Not with the owner's word either, for all of it or a piece.
+                for (at, end) in [(from, to), (from, from + 4), (to - 4, to), (from.max(SECTOR) - SECTOR, from + SECTOR)] {
+                    let approval = [Approval { place: Place::Nor(at, end), words: WORDS }];
+                    assert_eq!(check(stage, &approval, []), Err((None, Refusal::Approval)), "{stage} {at:x}");
+                }
+                continue;
+            }
+            // With the owner's word for exactly this place it passes, and only there.
             let all = check(stage, &approval, [NorErase { at: from, size: to - from }]);
             let start_word = stage == 5 && START_WORD.touches(Place::Nor(from, to));
             assert_eq!(all, if start_word { Err((Some(0), Refusal::EraseNotAllowed)) } else { Ok(()) });
-            for other in PROTECTED.iter().filter(|p| p.0 != name) {
+            for other in NEVER.iter().chain(&PROTECTED).filter(|p| p.0 != name) {
                 let step = match other.1 {
                     Place::Nor(at, _) => NorProgram { at, size: 4 },
                     Place::Nand(block, _) => NandErase { block },
@@ -258,7 +281,7 @@ mod tests {
                     if !(465..=1003).contains(&block) {
                         assert!(matches!(said, Err(Refusal::Protected(_))), "{stage} {step:?}");
                     } else {
-                        assert_eq!(said.is_ok(), stage == 2 && block < 996, "{stage} {step:?}");
+                        assert_eq!(said.is_ok(), stage == 2 && block < 657, "{stage} {step:?}");
                     }
                 }
             }
@@ -289,7 +312,7 @@ mod tests {
     fn no_list_reaches_into_a_protected_place() {
         for number in 0..=LAST_STAGE {
             for place in super::stage(number) {
-                assert!(PROTECTED.iter().all(|(_, p)| !p.touches(*place)), "{number} {place:x?}");
+                assert!(NEVER.iter().chain(&PROTECTED).all(|(_, p)| !p.touches(*place)), "{number} {place:x?}");
             }
         }
     }
@@ -300,8 +323,8 @@ mod tests {
         let all = [Approval { place: MAKERS_PROGRAM, words: WORDS }];
         assert_eq!(check(5, &all, [NorErase { at: 0x19_1000, size: 0x1000 }]), Err((Some(0), Refusal::EraseNotAllowed)));
         assert_eq!(NorErase { at: 0x18_1000, size: 1 }.place(), Some(Place::Nor(0x18_0000, 0x18_2000)));
-        let approval = [Approval { place: Place::Nor(0xFF_2000, 0xFF_3000), words: WORDS }];
-        assert!(check(5, &approval, [NorErase { at: 0xFF_2000, size: 0x1000 }]).is_err());
+        let approval = [Approval { place: Place::Nor(0x19_2000, 0x19_3000), words: WORDS }];
+        assert!(check(5, &approval, [NorErase { at: 0x19_2000, size: 0x1000 }]).is_err());
     }
 
     #[test]
@@ -313,7 +336,7 @@ mod tests {
         ] {
             assert_eq!(one(5, step), Err(Refusal::NoSuchPlace), "{step:x?}");
         }
-        assert_eq!(one(8, NandErase { block: 465 }), Err(Refusal::NoSuchStage));
+        assert_eq!(one(9, NandErase { block: 465 }), Err(Refusal::NoSuchStage));
     }
 
     #[test]
@@ -325,12 +348,12 @@ mod tests {
         assert!(bad(Place::Nor(0xFF_4000, NOR_SIZE), WORDS));
         assert!(bad(Place::Nand(0, NAND_BLOCKS), WORDS));
         assert!(bad(Place::Nand(1003, 1005), WORDS));
-        assert!(bad(Place::Nor(0xE_0000, 0xE_0000), WORDS), "nothing");
+        assert!(bad(Place::Nor(0x19_2000, 0x19_2000), WORDS), "nothing");
         assert!(bad(Place::Nor(0xFF_8000, NOR_SIZE + 1), WORDS));
         for words in ["", "  "] {
-            assert!(bad(Place::Nor(0xE_0000, 0x18_0000), words));
+            assert!(bad(COPY_B, words));
         }
-        assert!(!bad(Place::Nor(0xE_0000, 0x18_0000), WORDS));
+        assert!(!bad(COPY_B, WORDS));
     }
 
     #[test]
@@ -361,6 +384,24 @@ mod tests {
         // And with it nothing else: not the flag, today's switcher, io-local, the second core, our own places.
         for at in [0x18_8000, 0xA9_A000, 0xA9_C000, 0xBF_A000, 0xD0_0000, 0xD4_4000, 0xDE_0000] {
             assert_eq!(check(RESTORE, &approval, [NorProgram { at, size: 16 }]), Err((Some(0), Refusal::NotInThisStage)), "{at:x}");
+        }
+    }
+
+    #[test]
+    fn one_recovery_copy_writing_the_other() {
+        let all = |at| [NorErase { at, size: 0x4_0000 }, NorProgram { at, size: 0x4_0000 }];
+        assert_eq!(check(REPLACE, &[], all(0xD0_0000)), Ok(()));
+        for step in all(0x19_2000) {
+            assert_eq!(one(REPLACE, step), Err(Refusal::Protected("the maker's main program")));
+        }
+        let approval = [Approval { place: COPY_B, words: WORDS }];
+        assert_eq!(check(REPLACE, &approval, all(0x19_2000)), Ok(()));
+        // And with it not a sector beside it.
+        for at in [0x19_0000, 0x1D_2000, 0xA9_8000] {
+            assert!(matches!(check(REPLACE, &approval, [NorErase { at, size: SECTOR }]), Err((_, Refusal::Protected(_)))), "{at:x}");
+        }
+        for at in [0x18_8000, 0xA9_A000, 0xA9_C000, 0xB5_A000, 0xBF_A000, 0xD4_8000, 0xDE_0000] {
+            assert_eq!(check(REPLACE, &approval, [NorErase { at, size: SECTOR }]), Err((Some(0), Refusal::NotInThisStage)), "{at:x}");
         }
     }
 

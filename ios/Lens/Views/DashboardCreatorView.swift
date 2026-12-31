@@ -34,6 +34,9 @@ struct DashboardCreatorView: View {
         .sheet(isPresented: Binding(get: { library.sharing != nil }, set: { if !$0 { library.shared() } })) {
             if let file = library.sharing { ShareFile(file: file).presentationDetents([.medium, .large]) }
         }
+        .sheet(isPresented: Binding(get: { library.card != nil }, set: { if !$0 { library.card = nil } }), onDismiss: { Task { try? await page?.show(day: library.today()) } }) {
+            if let card = library.card { DataCardView(number: card) }
+        }
         .alert("Could not open the file", isPresented: Binding(get: { library.problem != nil }, set: { if !$0 { library.problem = nil } })) {
             Button("Close") {}
         } message: { Text(library.problem ?? "") }

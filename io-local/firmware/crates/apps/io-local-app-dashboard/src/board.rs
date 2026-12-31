@@ -1,11 +1,15 @@
 //! Everything the phone has told the glasses. The glasses look nothing up themselves.
 
+use heapless::string::StringView;
 use heapless::{String, Vec as Points};
 
 #[path = "history.rs"]
 mod history;
 pub use history::*;
 use history::History;
+#[path = "kept_list.rs"]
+mod kept_list;
+pub use kept_list::*;
 pub use io_local_bt::dashboard_wire::*;
 
 pub const MAX_TODOS: usize = 12;
@@ -74,7 +78,7 @@ pub const LIVE_KEEP_S: u32 = 300;
 /// What a line on the Live page is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveKind {
-    /// Something just said near the phone.
+    /// Something the glasses just heard.
     Heard,
     /// An answer or a fact that came up by itself.
     Card,
@@ -129,7 +133,7 @@ pub struct Pose {
     pub sin: i8,
 }
 
-fn hex(pair: &[u8]) -> Option<u8> {
+pub(crate) fn hex(pair: &[u8]) -> Option<u8> {
     let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     Some(digit(*pair.first()?)? << 4 | digit(*pair.get(1)?)?)
 }
@@ -222,14 +226,38 @@ impl Agent {
     }
 }
 
-/// What the phone's microphone is doing for the glasses.
+/// A data card set up in Lens, as it stands now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataCard<'a> {
+    /// Empty: it is not set up.
+    pub label: &'a str,
+    /// Empty: none has come yet.
+    pub value: &'a str,
+    pub old: bool,
+}
+
+/// What the phone is doing with what the glasses' microphone hears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Voice {
     #[default]
     Idle,
+    /// Asked to listen; the glasses' microphone is not open yet.
+    Starting,
     Listening,
     Thinking,
     Translating,
+}
+
+/// Where the answer to a question from the Ask page is, from a phone that knows this page is a
+/// conversation. To everything else the phone is idle meanwhile (`Board::voice`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reply {
+    #[default]
+    None,
+    /// It is being worked out.
+    Asked,
+    /// It has come, and what is said next may go on from it.
+    Come,
 }
 
 /// A list the phone sends one row at a time.
@@ -292,6 +320,9 @@ pub struct Board {
     draft: String<240>,
     status: String<96>,
     translation: String<240>,
+    /// How far along `translation` and `heard` are (see `takes_interim`), and whether the phone has
+    /// said so since it began translating: the page then keeps what was heard in one place.
+    interim: (u8, u8, bool),
     mode: String<48>,
     tally: String<64>,
     highlight: String<240>,
@@ -313,6 +344,7 @@ pub struct Board {
     /// What timers that ended with the glasses folded were for, and when the last of them did.
     timers_held: Option<(String<TIMER_WORDS>, u32)>,
     voice: Voice,
+    reply: Reply,
     /// Phone notifications shown lately, newest first. Kept by the glasses, not sent by Lens.
     history: History,
 
@@ -322,6 +354,11 @@ pub struct Board {
     ticks: heapless::Vec<Tick, MAX_TODOS>,
     /// The phone has sent its list since the link came: it can be told the next of `ticks`.
     tell: bool,
+    /// What can be added here, what was, and the list as it is stored.
+    own: OwnList,
+    /// The data cards as the phone sent them, and when, by the glasses' clock.
+    data: String<DATA_BYTES>,
+    data_ms: u32,
     stale: String<64>,
     event_place: String<48>,
     meetings: [MeetingNote; MAX_MEETINGS],
@@ -329,6 +366,13 @@ pub struct Board {
     agents: [Agent; MAX_AGENTS],
     agent_list: ListState,
     nav: String<240>,
+    nav_ahead: String<40>,
+    nav_near: String<240>,
+    nav_marks: String<40>,
+    /// The wearer went back to the dashboard while this route goes on.
+    aside: bool,
+    /// The turn a banner was last put up for (`turn_near`), 0 while none is near.
+    turn_told: u32,
     pose: Option<Pose>,
     route: Points<MapPoint, MAX_ROUTE_POINTS>,
     roads: [Road; MAX_ROADS],
@@ -352,6 +396,7 @@ pub struct Board {
     /// Goes up with every accepted value, so the screen knows to redraw.
     /// When each part was last known to be true.
     ages: crate::fresh::Ages,
+    replies: crate::reply::Replies,
     revision: u32,
 }
 
@@ -377,6 +422,7 @@ impl Board {
             draft: String::new(),
             status: String::new(),
             translation: String::new(),
+            interim: (0, 0, false),
             mode: String::new(),
             tally: String::new(),
             highlight: String::new(),
@@ -391,6 +437,7 @@ impl Board {
             timers_held: None,
             history: History::new(),
             voice: Voice::Idle,
+            reply: Reply::None,
             todos: [const {
                 Todo {
                     title: String::new(),
@@ -401,6 +448,9 @@ impl Board {
             todo_list: ListState::new(),
             ticks: heapless::Vec::new(),
             tell: false,
+            own: OwnList::new(),
+            data: String::new(),
+            data_ms: 0,
             stale: String::new(),
             event_place: String::new(),
             meetings: [const {
@@ -425,6 +475,11 @@ impl Board {
             }; MAX_AGENTS],
             agent_list: ListState::new(),
             nav: String::new(),
+            nav_ahead: String::new(),
+            nav_near: String::new(),
+            nav_marks: String::new(),
+            aside: false,
+            turn_told: 0,
             pose: None,
             route: Points::new(),
             roads: [const {
@@ -446,6 +501,7 @@ impl Board {
             live_count: 0,
             live_cards: 0,
             ages: crate::fresh::Ages::new(),
+            replies: crate::reply::Replies::new(),
             revision: 0,
         }
     }
@@ -462,7 +518,11 @@ impl Board {
             FIELD_WEATHER => set(&mut self.weather, text),
             FIELD_NEXT_REMINDER => set(&mut self.next_reminder, text),
             FIELD_AGENTS => set(&mut self.agents_line, text),
-            FIELD_HEARD => set(&mut self.heard, text),
+            FIELD_HEARD => {
+                set(&mut self.heard, text);
+                self.interim.1 = index;
+                self.interim.2 |= index != 0;
+            }
             FIELD_RECENT_TITLE => set(&mut self.recent_title, text),
             FIELD_RECENT_SUMMARY => set(&mut self.recent_summary, text),
             FIELD_LAST_QUESTION => set(&mut self.last_question, text),
@@ -470,7 +530,11 @@ impl Board {
             FIELD_TODOS => set(&mut self.todos_text, text),
             FIELD_DRAFT => set(&mut self.draft, text),
             FIELD_STATUS => set(&mut self.status, text),
-            FIELD_TRANSLATION => set(&mut self.translation, text),
+            FIELD_TRANSLATION => {
+                set(&mut self.translation, text);
+                self.interim.0 = index;
+                self.interim.2 |= index != 0;
+            }
             FIELD_MODE => set(&mut self.mode, text),
             FIELD_TALLY => set(&mut self.tally, text),
             FIELD_HIGHLIGHT => set(&mut self.highlight, text),
@@ -482,10 +546,19 @@ impl Board {
             FIELD_EVENT_PLACE => set(&mut self.event_place, text),
             FIELD_VOICE => {
                 self.voice = match text {
+                    "starting" => Voice::Starting,
                     "listening" => Voice::Listening,
                     "thinking" => Voice::Thinking,
                     "translating" => Voice::Translating,
                     _ => Voice::Idle,
+                };
+                self.reply = match text {
+                    "asking" => Reply::Asked,
+                    "answered" => Reply::Come,
+                    _ => Reply::None,
+                };
+                if self.voice != Voice::Translating {
+                    self.interim = (0, 0, false);
                 }
             }
             FIELD_QUICK_REPLIES => {
@@ -542,7 +615,15 @@ impl Board {
                     set(&mut agent.title, title);
                 }
             }
-            FIELD_NAV => set_parts(&mut self.nav, text),
+            FIELD_NAV => {
+                let none = self.nav().is_empty();
+                set_parts(&mut self.nav, text);
+                // Another route begins in front.
+                self.aside &= !none;
+            }
+            FIELD_NAV_NEAR => set_parts(&mut self.nav_near, text),
+            FIELD_NAV_MARKS => set(&mut self.nav_marks, text),
+            FIELD_NAV_AHEAD => set_parts(&mut self.nav_ahead, text),
             FIELD_NAV_POSE => {
                 let bytes = text.as_bytes();
                 self.pose = match (hex(bytes), hex(bytes.get(2..).unwrap_or(&[])), hex(bytes.get(4..).unwrap_or(&[])), hex(bytes.get(6..).unwrap_or(&[]))) {
@@ -608,7 +689,24 @@ impl Board {
             FIELD_TIMERS => self.set_timers(text, uptime_ms()),
             // Nothing the phone said is different: only what is by now too old is, and that is
             // drawn when it is.
-            FIELD_FRESH => return self.ages.take(text, uptime_ms()),
+            FIELD_FRESH => {
+                self.keep_later();
+                return self.ages.take(text, uptime_ms());
+            }
+            FIELD_DATA_CARDS => {
+                set_parts(&mut self.data, text);
+                self.data_ms = uptime_ms();
+            }
+            FIELD_TODO_QUICK => self.take_quick(text),
+            FIELD_TODO_ADDED => match marked(value) {
+                Some(at) => self.added(at),
+                None => return,
+            },
+            FIELD_REPLIES => {
+                if !self.replies.take(text) {
+                    return;
+                }
+            }
             FIELD_LIVE => {
                 if text.is_empty() {
                     self.live.clear();
@@ -620,6 +718,11 @@ impl Board {
             _ => return,
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// How far along the translation and what was heard are, and whether this phone says so at all.
+    pub fn interim(&self) -> (u8, u8, bool) {
+        self.interim
     }
 
     /// One of the plain text fields, by its wire number.
@@ -648,6 +751,21 @@ impl Board {
             FIELD_EVENT_PLACE => &self.event_place,
             _ => return None,
         })
+    }
+
+    pub fn reply(&self) -> Reply {
+        self.reply
+    }
+
+    /// Data card `at` (0 to 2), or `None` when the phone has said nothing of them.
+    pub fn data_card(&self, at: usize) -> Option<DataCard<'_>> {
+        if self.data.is_empty() || at >= DATA_CARDS {
+            return None;
+        }
+        let mut row = parts(&self.data).skip(3 * at);
+        let good_min = row.next()?.parse::<u32>().unwrap_or(0);
+        let (label, value) = (row.next()?, row.next()?);
+        Some(DataCard { label, value, old: uptime_ms().wrapping_sub(self.data_ms) / 60_000 >= good_min })
     }
 
     pub fn voice(&self) -> Voice {
@@ -876,7 +994,55 @@ impl Board {
 
     /// Driving directions as the phone sent them, or "" when no route is running.
     pub fn nav(&self) -> &str {
+        if self.nav.ends_with("\u{1f}map") { "" } else { &self.nav }
+    }
+
+    /// The route whose driving screen takes the place of the dashboard: none once the wearer has
+    /// gone back from it, though it goes on.
+    pub fn drive(&self) -> &str {
+        if self.aside { "" } else { self.nav() }
+    }
+
+    /// Back to the dashboard. The route stays on the Navigation page, and its turns come as banners.
+    pub fn put_aside(&mut self) {
+        self.aside = true;
+    }
+
+    /// Whether a turn has just come near that nothing on the display shows: the phone, which knows
+    /// what is in front here, says so in a ninth part.
+    pub(crate) fn turn_near(&mut self) -> bool {
+        let near = if self.nav().split(SEPARATOR as char).nth(8).is_some_and(|near| !near.is_empty()) { crate::turn_mark(self.nav()) } else { 0 };
+        near != core::mem::replace(&mut self.turn_told, near) && near != 0
+    }
+
+    /// The same, or the words of the map of the streets with no route (see `map`).
+    pub(crate) fn nav_text(&self) -> &str {
         &self.nav
+    }
+
+    /// The places marked on the map: see [`crate::FIELD_NAV_MARKS`].
+    pub fn nav_marks(&self) -> &str {
+        &self.nav_marks
+    }
+
+    /// The places found: see [`crate::FIELD_NAV_NEAR`].
+    pub fn nav_near(&self) -> &str {
+        &self.nav_near
+    }
+
+    /// The bends ahead: see [`crate::FIELD_NAV_AHEAD`].
+    pub fn nav_ahead(&self) -> &str {
+        &self.nav_ahead
+    }
+
+    /// The first of a new set of roads have come and the last has not.
+    pub(crate) fn roads_coming(&self) -> bool {
+        self.road_list.partial
+    }
+
+    /// Another number for each set of roads.
+    pub(crate) fn roads_mark(&self) -> u32 {
+        u32::from(self.road_list.rev) << 8 | u32::from(self.road_list.count)
     }
 
     pub fn pose(&self) -> Option<Pose> {
@@ -927,6 +1093,14 @@ impl Board {
         &self.output[..(self.output_list.count as usize).min(MAX_OUTPUT)]
     }
 
+    pub(crate) fn replies(&self) -> &crate::reply::Replies {
+        &self.replies
+    }
+
+    pub(crate) fn replies_mut(&mut self) -> &mut crate::reply::Replies {
+        &mut self.replies
+    }
+
     pub fn quick_replies(&self) -> &[String<24>] {
         &self.quick_replies[..self.quick_reply_count as usize]
     }
@@ -960,14 +1134,24 @@ impl Board {
     pub fn link_lost(&mut self) {
         self.todo_list.partial = true;
         self.tell = false;
+        self.own.tell = false;
         for tick in &mut self.ticks {
             tick.told = false;
         }
+        // Nobody is taking down what is said any more, and no answer will come by itself.
+        if matches!(self.voice, Voice::Starting | Voice::Listening | Voice::Thinking) || self.reply == Reply::Asked || !self.draft.is_empty() {
+            self.voice = Voice::Idle;
+            self.draft.clear();
+            set(&mut self.status, "Lost the phone. Ask again when it is back.");
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.reply = Reply::None;
     }
 
     /// Note that the to-do with this tag was ticked off here, and whether the phone was told. False
     /// when it cannot be kept.
     pub fn ticked(&mut self, tag: u32, told: bool) -> bool {
+        self.keep_soon();
         tag != 0 && (self.ticks.iter().any(|tick| tick.tag == tag) || self.ticks.push(Tick { tag, told }).is_ok())
     }
 
@@ -976,6 +1160,8 @@ impl Board {
     fn todos_whole(&mut self) {
         self.ticks.retain(|tick| !tick.told);
         self.tell = !self.ticks.is_empty();
+        self.own.tell = true;
+        self.keep_later();
         for at in 0..self.ticks.len() {
             let tag = self.ticks[at].tag;
             if let Some(row) = self.todos().iter().position(|todo| todo.tag == tag) {
@@ -1015,7 +1201,7 @@ fn parts(text: &str) -> impl Iterator<Item = &str> {
     text.split(SEPARATOR as char)
 }
 
-fn clip(text: &str, limit: usize) -> &str {
+pub(crate) fn clip(text: &str, limit: usize) -> &str {
     if text.len() <= limit {
         return text;
     }
@@ -1030,18 +1216,20 @@ fn clip(text: &str, limit: usize) -> &str {
 /// control character would show on the lens as an empty square. A line break stays, since
 /// the pages break lines at it and do not draw it.
 fn set<const N: usize>(target: &mut String<N>, text: &str) {
+    keep(target.as_mut_view(), text, '\n');
+}
+
+/// One copy of this in the firmware, not one for each length of text.
+fn keep(target: &mut StringView, text: &str, but: char) {
     target.clear();
-    for c in clip(text, N).chars().filter(|c| !c.is_control() || *c == '\n') {
+    for c in clip(text, target.capacity()).chars().filter(|c| !c.is_control() || *c == but) {
         let _ = target.push(c);
     }
 }
 
 /// `set` for a value kept whole and taken apart at its separators when it is drawn.
 fn set_parts<const N: usize>(target: &mut String<N>, text: &str) {
-    target.clear();
-    for c in clip(text, N).chars().filter(|c| !c.is_control() || *c == SEPARATOR as char) {
-        let _ = target.push(c);
-    }
+    keep(target.as_mut_view(), text, SEPARATOR as char);
 }
 
 /// Where in the words of one Live line the next line begins, if another is stuck to it: at the
@@ -1390,6 +1578,9 @@ mod tests {
         let replies: Vec<&str> = board.quick_replies().iter().map(|r| r.as_str()).collect();
         assert_eq!(replies, ["Yes", "Continue", "No", "Stop", "More"]);
         for (text, voice) in [
+            ("starting", Voice::Starting),
+            ("asking", Voice::Idle),
+            ("answered", Voice::Idle),
             ("listening", Voice::Listening),
             ("thinking", Voice::Thinking),
             ("translating", Voice::Translating),

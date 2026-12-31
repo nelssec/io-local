@@ -22,7 +22,7 @@ struct AlertRulesSection: View {
             VStack(alignment: .leading, spacing: 6) {
                 if let problem { Text(problem).foregroundStyle(Theme.dim) }
                 Text("The glasses keep the last 20 alerts until they are switched off: turn the crown on the dashboard and open Notifications. An alert you clear on the iPhone goes there too.")
-                Text("An opened alert has the buttons the iPhone gives it, such as Clear, or Answer and Decline for a call. You cannot write a reply: the iPhone does not take text from the glasses this way.")
+                Text("An opened alert has the buttons the iPhone gives it, such as Clear, or Answer and Decline for a call. A message can also be answered with a ready reply.")
             }
         }
         Section {

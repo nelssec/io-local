@@ -13,6 +13,8 @@ struct DayLists: Sendable {
     /// All there are, also those the glasses have no room for.
     var todoCount = 0
     var nextReminder: String?
+    /// What can be added on the glasses alone; nil when nothing can, as where Reminders may not be changed.
+    var quick: QuickTodos?
     var agenda: [GlanceFeed.Entry]?
     var nextEvent: String?
     var place: Place?

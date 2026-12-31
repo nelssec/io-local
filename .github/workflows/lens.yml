@@ -17,7 +17,7 @@ jobs:
       - run: ios/OnPhoneHarness/prompts.sh --check && cmp PRIVACY.md ios/Lens/Resources/PRIVACY.md
   app:
     name: Build (${{ matrix.spec }})
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -40,7 +40,7 @@ jobs:
             -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log | grep -E "error:|warning: unre|BUILD (SUCCEEDED|FAILED)" | sort -u | cut -c1-400
   tests:
     name: Tests without the glasses
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 25
     env:
       LENS_MAC_HOST: localmac

@@ -110,34 +110,43 @@ fn main() {
 
     // At rest after steps of the crown (the mock-up's "at rest"): round the right end of the row
     // to Navigation, its left end.
-    rig.steps(5);
+    rig.steps(6);
     rig.save("menu_02_rest_navigation");
 
     // Mid-tilt: 55 % of the way to the next item; the caret is between two stops.
-    rig.head(3.85, 0.0);
+    rig.head(3.52, 0.0);
     rig.save("menu_03_mid_tilt");
 
     // After moving one item with the head.
-    rig.head(3.15, 0.0);
+    rig.head(2.88, 0.0);
     rig.rest(0.8);
     rig.save("menu_04_moved_one_apps");
 
-    // One step back from the Dashboard: Settings, to its left.
+    // The right end of the row, and Translate two before it.
+    let mut rig = Rig::menu(&out);
+    rig.steps(5);
+    rig.save("menu_09_right_end_day");
+    rig.steps(-2);
+    rig.save("menu_10_translate");
+
+    // One step back from the Dashboard: Ask, and Settings beyond it.
     let mut rig = Rig::menu(&out);
     rig.steps(-1);
-    rig.save("menu_05_one_step_back_settings");
+    rig.save("menu_05a_ask");
+    rig.steps(-1);
+    rig.save("menu_05_settings");
     rig.steps(-1);
     rig.save("menu_05b_teleprompter");
 
     // Hold to open, the ring half full.
     let mut rig = Rig::menu(&out);
     rig.shell.system_mut().dwell_open = true;
-    rig.steps(5);
-    rig.head(7.0, 0.0);
+    rig.steps(6);
+    rig.head(6.4, 0.0);
     rig.rest(0.4 + 0.6 - 0.14);
     rig.save("menu_06_dwell_half");
 
-    // Where there are no coding agents to show: eight items, opening on the Dashboard as well.
+    // Where there are no coding agents to show: ten items, opening on the Dashboard as well.
     let mut rig = Rig::new(&out);
     rig.shell.system_mut().agents = false;
     rig.shell.open_menu(&mut rig.apps);
@@ -161,4 +170,36 @@ fn main() {
     rig.shell.handle_input(ShellInput::CrownShortPress, &mut rig.apps);
     rig.rest(0.3);
     rig.save("settings_05_value_open");
+
+    // Lining the two pictures up: the row, and its page.
+    let mut rig = Rig::settings(&out);
+    rig.steps(14);
+    rig.save("eyes_01_row");
+    rig.shell.handle_input(ShellInput::CrownShortPress, &mut rig.apps);
+    rig.steps(2);
+    rig.save("eyes_02_left");
+    rig.shell.handle_input(ShellInput::CrownShortPress, &mut rig.apps);
+    rig.shell.handle_input(ShellInput::CrownShortPress, &mut rig.apps);
+    rig.steps(-1);
+    rig.save("eyes_03_sideways");
+
+    // An answer longer than the band, as it comes and read to its end.
+    let mut rig = Rig::new(&out);
+    let mut toast = io_local_protocol::notify::NotificationToast {
+        id: 9,
+        app: io_local_protocol::notify::NotifyAppKind::Generic,
+        ttl_ms: 16_000,
+        sender: Default::default(),
+        preview: Default::default(),
+        icon_16x16: None,
+    };
+    let _ = toast.sender.push_str("Claude");
+    let _ = toast.preview.push_str(
+        "The museum on the harbour opens at ten and closes at six, on Thursdays at nine. Tickets are 18 dollars, free for children. The tram from the station takes twelve minutes, and the last one back leaves at half past eleven. Bring warm clothes.",
+    );
+    rig.shell.on_notify_message(io_local_protocol::notify::NotifyMessage::Toast(toast));
+    rig.rest(1.0);
+    rig.save("banner_01_long_answer");
+    rig.steps(20);
+    rig.save("banner_02_read_to_its_end");
 }

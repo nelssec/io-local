@@ -416,11 +416,10 @@ version = "0.1.0"
 dependencies = [
  "heapless",
  "io-local-anim",
+ "io-local-app-dashboard",
  "io-local-app-sdk",
  "io-local-icons",
- "io-local-protocol",
  "io-local-ui",
- "libm",
 ]
 
 [[package]]
@@ -467,6 +466,7 @@ dependencies = [
  "cortex-m",
  "io-local-hal",
  "io-local-pac",
+ "recovery-choice",
 ]
 
 [[package]]
@@ -849,6 +849,10 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "recovery-choice"
+version = "0.1.0"
 
 [[package]]
 name = "regex-automata"

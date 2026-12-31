@@ -31,6 +31,7 @@ mod rest;
 mod audio_store;
 mod saved;
 mod store_backup;
+mod todo_list;
 mod wearer;
 
 use core::cell::UnsafeCell;
@@ -44,7 +45,7 @@ use embassy_futures::select::{Either, select};
 use embassy_futures::yield_now;
 use embassy_time::{Duration, Timer};
 use libm::fabsf;
-use io_local_app_sdk::{AppId, AppRegistry};
+use io_local_app_sdk::{AppId, AppRegistry, DARK_LUX};
 use io_local_boot as _; // Links BES v5 header, vector table, SP805 watchdog, MPU, ITCM analog_boot, panic handler
 use io_local_bt::{BleAppEvent, BtController, BtState, DiagProvider, rnlink};
 use io_local_display::start::{After, PanelStart};
@@ -156,7 +157,7 @@ fn init_os_runtime() -> (&'static mut IoLocalAppSet, &'static mut IoLocalShell) 
         let shell_slot = &mut *OS_SHELL_SLOT.0.get();
         let shell = shell_slot.write(IoLocalShell::new_active(apps));
         // The dashboard is what the glasses start on, wake to and come back to; the hub of
-        // tiles is never shown. Settings are in the quick panel.
+        // tiles is never shown. Settings are in the app menu.
         shell.set_home(io_local_app_sdk::AppId::Dashboard, apps);
         (apps, shell)
     }
@@ -747,20 +748,18 @@ async fn handle_ble_app_event(ev: BleAppEvent, diag: &mut IoLocalDiagProvider) {
             // being looked at, and waking the display if it is asleep. A newer one, or more of
             // the same one, takes the place of the one showing and is given its whole time. What
             // is merely heard never does.
-            if let Some(banner) = io_local_app_dashboard::update_for_banner(field, index, count, rev, value.as_slice()) {
-                post_os_event(OsEvent::NotifyMsg(NotifyMessage::Toast(io_local_shell::own_card_toast(
-                    banner.title,
-                    banner.words.as_str(),
-                    banner.ms,
-                ))));
-            }
+            show_card(io_local_app_dashboard::update_for_banner(field, index, count, rev, value.as_slice()));
         }
         BleAppEvent::PhoneNotification(seen) => {
             // Kept as well as shown, so one that was missed can be read later. How old it is by
             // then is counted from now.
             io_local_app_dashboard::uptime(io_local_hal::time::now_ms() as u32);
             clock::tell_dashboard();
-            if let Some(banner) = io_local_app_dashboard::phone_alert(&seen) {
+            if let io_local_bt::ancs::PhoneAlert::From(one) = &seen {
+                if io_local_app_dashboard::reply_from(one) {
+                    post_ble_outbound(BleOutbound::Reply { uid: one.uid });
+                }
+            } else if let Some(banner) = io_local_app_dashboard::phone_alert(&seen) {
                 post_os_event(OsEvent::NotifyMsg(banner));
             }
         }
@@ -797,6 +796,53 @@ fn head_now() -> Option<i16> {
     (read != 0 && now.wrapping_sub(read as u16) <= 10).then_some((read >> 16) as i16)
 }
 
+/// Put up a banner of the glasses' own.
+#[inline(never)]
+fn show_card(banner: Option<io_local_app_dashboard::CardBanner>) {
+    if let Some(banner) = banner {
+        post_os_event(OsEvent::NotifyMsg(NotifyMessage::Toast(io_local_shell::own_card_toast(banner.title, banner.words.as_str(), banner.ms))));
+    }
+}
+
+/// Which way the head points, yaw and pitch in degrees, as last read for the display that is on.
+fn head_way() -> Option<(f32, f32)> {
+    head_now()?;
+    let read = events::snapshot_diag();
+    Some((read.imu_yaw_deg, read.imu_pitch_deg))
+}
+
+/// The shell's own step, for the time since the last, told how the head is held if something
+/// shows that depends on it. The clock goes on by however long the display slept; what moves,
+/// by 0.30 s at most.
+#[inline(never)]
+fn step_shell(shell: &mut IoLocalShell, apps: &mut IoLocalAppSet, last_tick_us: &mut u64, timing: &mut Timing, app_seen: &mut AppId) {
+    let now_us = io_local_hal::time::now_us();
+    let raw_dt_s = (now_us.wrapping_sub(*last_tick_us) as f32) * 1e-6;
+    let dt_s = raw_dt_s.clamp(0.0, 0.30);
+    *last_tick_us = now_us;
+    shell.set_now_ms((now_us / 1_000) as u32);
+    clock::tell(shell);
+    if raw_dt_s > dt_s {
+        shell.advance_clock(raw_dt_s - dt_s);
+    }
+    shell.set_head(if shell.wants_head() { head_way() } else { None });
+    shell.tick(dt_s, apps);
+    note_began(timing, app_seen, shell);
+}
+
+/// The head's angles as they are, for the read-out in the corner while it is on.
+#[inline(never)]
+fn fresh_angles(shell: &mut IoLocalShell) {
+    let d = snapshot_diag();
+    let sys = shell.system_mut();
+    if d.imu_yaw_deg.is_finite() {
+        sys.imu_yaw_x10 = (d.imu_yaw_deg * 10.0).clamp(-3600.0, 3600.0) as i16;
+    }
+    if d.imu_pitch_deg.is_finite() {
+        sys.imu_pitch_x10 = (d.imu_pitch_deg * 10.0).clamp(-1800.0, 1800.0) as i16;
+    }
+}
+
 async fn send_ble_outbound(bt: &mut BtController, msg: BleOutbound) {
     if FAST_OTA_ACTIVE.load(Ordering::Relaxed) {
         return;
@@ -814,17 +860,28 @@ async fn send_ble_outbound(bt: &mut BtController, msg: BleOutbound) {
         bt.command_music(command, times).await;
         return;
     }
-    // So is a button of a notification: the phone's own notification service takes it.
-    if let BleOutbound::PressNotification { uid, positive } = msg {
+    // So is a button of a notification: the phone's own notification service takes it. A reply has it
+    // asked whom the message is from; it comes here again when that is known, and goes to Lens.
+    let pressed = match msg {
+        BleOutbound::PressNotification { uid, positive } => Some((uid, Some(positive))),
+        BleOutbound::Reply { uid } if io_local_app_dashboard::reply_asks() => Some((uid, None)),
+        _ => None,
+    };
+    if let Some((uid, positive)) = pressed {
         if !bt.press_notification(uid, positive).await {
-            io_local_app_dashboard::from_phone(io_local_app_dashboard::FromPhone::Acted { uid, taken: false });
+            if positive.is_some() {
+                io_local_app_dashboard::from_phone(io_local_app_dashboard::FromPhone::Acted { uid, taken: false });
+            } else {
+                show_card(io_local_app_dashboard::reply_failed());
+            }
         }
         return;
     }
     if !bt.is_notifications_enabled() {
         return;
     }
-    let mut buf = [0u8; 128];
+    // A reply is the longest: see `encode_reply`.
+    let mut buf = [0u8; 224];
     let (biz, encoded) = match msg {
         BleOutbound::DashboardAction(action) => (
             rnlink::Business::AppUpdate,
@@ -840,6 +897,10 @@ async fn send_ble_outbound(bt: &mut BtController, msg: BleOutbound) {
         BleOutbound::Mark(mark) => (
             rnlink::Business::AppUpdate,
             io_local_bt::dashboard_wire::encode_mark(mark.at, mark.age_s, &mut buf).map_err(|_| io_local_protocol::ProtoError::BufferTooSmall),
+        ),
+        BleOutbound::TodoAdd(add) => (
+            rnlink::Business::AppUpdate,
+            io_local_bt::dashboard_wire::encode_add(add.tag, add.at, &mut buf).map_err(|_| io_local_protocol::ProtoError::BufferTooSmall),
         ),
         BleOutbound::GlassesStatus(st) => (
             rnlink::Business::System,
@@ -863,6 +924,10 @@ async fn send_ble_outbound(bt: &mut BtController, msg: BleOutbound) {
         ),
         // Sent above, another way.
         BleOutbound::PressNotification { .. } => return,
+        BleOutbound::Reply { .. } => match io_local_app_dashboard::reply_frame(&mut buf) {
+            0 => return,
+            len => (rnlink::Business::AppUpdate, Ok(len)),
+        },
         BleOutbound::Hosted(reply) => (rnlink::Business::NativeAppData, reply.encode(&mut buf)),
         BleOutbound::MusicControl(ctrl) => (
             rnlink::Business::NativeAppData,
@@ -1370,7 +1435,7 @@ async fn imu_task() {
                 }
             }
 
-            // Emit ImuMotion ONLY when active app / Quick Panel needs it, using a hysteretic
+            // Emit ImuMotion ONLY when the active app needs it, using a hysteretic
             // angular threshold (0.25 deg to wake from idle stillness, 0.08 deg while moving) so
             // stationary MEMS micro-noise never defeats zero-redraw power saving.
             if IMU_NEED_MOTION_ATOMIC.load(Ordering::Relaxed)
@@ -1768,6 +1833,7 @@ async fn sensors_task() {
     let mut last_bat_l = telem.batteries.left.soc_pct;
     let mut last_bat_r = telem.batteries.right.soc_pct;
     let mut last_temple_open = !telem.temple_folded;
+    let mut dark = false;
     charge_feed::poke();
     // Battery care and the light sensor: what the chips hold is read and logged, nothing written.
     let mut care = battery_care::Care::start(&mut hub);
@@ -1914,6 +1980,9 @@ async fn sensors_task() {
         if let Some(action) = io_local_app_dashboard::late_tick() {
             post_ble_outbound(BleOutbound::DashboardAction(action));
         }
+        // A reply nothing was heard of: the wearer is told.
+        show_card(io_local_app_dashboard::reply_overdue());
+        todo_list::step();
         let timer_s = io_local_app_dashboard::board().timer(io_local_hal::time::now_ms() as u32).map(|timer| timer.0);
         if screen_on && timer_s != last_timer_s {
             post_os_event(OsEvent::TimerTick);
@@ -2160,26 +2229,33 @@ async fn sensors_task() {
                 s.light_lux = t.ambient_lux;
             });
 
+            // Told as under or over the line, so that the two readings either side of it that
+            // make the change are what the display hears whatever else is told in between.
+            let is_dark = t.ambient_present && t.ambient_lux < if dark { 3 * DARK_LUX } else { DARK_LUX };
+            let lux = if is_dark { t.ambient_lux.min(DARK_LUX - 1) } else { t.ambient_lux.max(DARK_LUX) };
+
             // Smooth zero-redraw ambient auto-brightness when a real W1160 lux sensor is online
             // and the waveguide display is active (never fires in Renode where ambient_present=false).
             let screen_on = SCREEN_ACTIVE_ATOMIC.load(Ordering::Relaxed);
-            if let Some(level) = light.step(&hub, &t, screen_on, cur_ms) {
+            if let Some(level) = light.step(&hub, &t, screen_on, is_dark, cur_ms) {
                 post_os_event(OsEvent::AmbientBrightness(level));
             }
 
             // Avoid waking display_ui_task while asleep unless temple state changed.
-            let changed = bat_l != last_bat_l
+            let changed = is_dark != dark
+                || bat_l != last_bat_l
                 || bat_r != last_bat_r
                 || temple_open != last_temple_open;
             if temple_open != last_temple_open || (screen_on && changed) {
                 last_bat_l = bat_l;
                 last_bat_r = bat_r;
                 last_temple_open = temple_open;
+                dark = is_dark;
                 post_os_event(OsEvent::TelemetryUpdate {
                     bat_l,
                     bat_r,
                     bat_mv,
-                    lux: t.ambient_lux,
+                    lux,
                     temple_open,
                 });
             }
@@ -2277,11 +2353,7 @@ fn apply_os_event_shell(
         OsEvent::SystemMsg(msg) => shell.on_system_message(msg, apps),
         OsEvent::NotifyMsg(msg) => {
             // For the rules about alerts. (The shell adds the teleprompter and the mirror itself.)
-            let mut doing = io_local_app_dashboard::doing(shell.system());
-            if matches!(apps.nav.source(), io_local_app_nav::NavSource::Live) {
-                doing |= io_local_protocol::alerts::HOLD_NAVIGATION;
-            }
-            shell.system_mut().doing = doing;
+            shell.system_mut().doing = io_local_app_dashboard::doing(shell.system());
             shell.on_notify_message(msg);
         }
         OsEvent::AppMsg(payload) => shell.on_app_payload(&payload, apps),
@@ -2330,12 +2402,11 @@ fn apply_os_event(
     shell: &mut IoLocalShell,
     apps: &mut IoLocalAppSet,
     display: &mut DisplayController,
-    manual_brightness_override: &mut bool,
 ) {
     if let Some(hw_pwm) = apply_os_event_shell(ev, shell, apps) {
         // Apply directly to IV654DSF reg 0x3E without mutating `shell.system().brightness`
         // so `DirtyTracker` never triggers GPU/framebuffer redraws on static scenes!
-        if !*manual_brightness_override && display.is_powered() {
+        if display_care::follows() && display.is_powered() {
             display.set_brightness(hw_pwm);
         }
     }
@@ -2344,11 +2415,9 @@ fn apply_os_event(
 fn apply_hardware_setting(
     setting: HardwareSetting,
     display: &mut DisplayController,
-    manual_brightness_override: &mut bool,
 ) {
     match setting {
         HardwareSetting::Brightness(b) => {
-            *manual_brightness_override = true;
             display_care::chosen(b);
             display.set_brightness(b);
         }
@@ -2378,11 +2447,16 @@ fn apply_hardware_setting(
                 if measured { "" } else { " (this pair has no factory measure)" }
             );
         }
+        // Up and down is done as the picture is packed (`render_left_eye_into_gray4`).
+        HardwareSetting::Eyes(eyes) => {
+            let (left, right) = eyes.sideways();
+            display.set_eye_trim(left, right);
+        }
         HardwareSetting::ParallaxPct(_) | HardwareSetting::LightHome(_) => {}
         HardwareSetting::All(all) => {
-            *manual_brightness_override = true;
-            display_care::chosen(all.brightness);
-            display.set_brightness(all.brightness);
+            if display_care::chosen_with(all.brightness, all.brightness_fixed) {
+                display.set_brightness(all.brightness);
+            }
             let preset = distance_preset_from_u8(all.distance_preset);
             display.set_distance(preset);
             update_diag(|s| s.distance_mode = preset);
@@ -2403,7 +2477,6 @@ fn apply_hardware_setting(
 async fn dispatch_shell_outbound(
     shell: &mut IoLocalShell,
     display: &mut DisplayController,
-    manual_brightness_override: &mut bool,
 ) {
     for ev in shell.drain_outbound() {
         match ev {
@@ -2429,9 +2502,12 @@ async fn dispatch_shell_outbound(
             ShellOutbound::AnswerAlarm { stop } => clock::answer(stop),
             ShellOutbound::TellAlertRules(rules) => post_ble_outbound(BleOutbound::AlertRules(rules)),
             ShellOutbound::PressNotification { uid, positive } => post_ble_outbound(BleOutbound::PressNotification { uid, positive }),
+            // Which one it is, the dashboard keeps until the phone has answered.
+            ShellOutbound::Reply { uid, .. } => post_ble_outbound(BleOutbound::Reply { uid }),
+            ShellOutbound::KeepEyes(eyes) => saved::keep_eyes(eyes),
             ShellOutbound::TellOwnSettings(own) => post_ble_outbound(BleOutbound::OwnSettings(own)),
             ShellOutbound::ApplyHardwareSetting(setting) => {
-                apply_hardware_setting(setting, display, manual_brightness_override);
+                apply_hardware_setting(setting, display);
             }
             ShellOutbound::RequestStockRollback => {
                 log_println!("[SHELL] Stock OS rollback confirmed -> resetting in 150ms");
@@ -2531,6 +2607,7 @@ async fn render_left_eye_into_gray4(
     apps: &mut IoLocalAppSet,
     timing: &mut Timing,
 ) -> Result<PrebuiltLeftEye, GpuError> {
+    gpu.set_eye_rows(shell.system().eyes.left, shell.system().eyes.right);
     // Advance atlas frame generation ONCE before Left eye so both eyes share frame-pinned cells.
     gfx.atlas.begin_frame();
     if font_data.is_some_and(|data| !data.in_ram()) {
@@ -2554,6 +2631,14 @@ async fn render_left_eye_into_gray4(
     let (new_glyphs, glyphs_us) = gfx.atlas.frame_new_glyphs();
     let whole = !gfx.atlas.has_deferred_misses() && !shell.transitions().is_active();
     Ok(PrebuiltLeftEye { stats, overflow_l, new_glyphs, glyphs_us, first: timing.drawn(whole) })
+}
+
+/// The eye's picture that was moved up or down least, for the mirror, which shows it as it is
+/// drawn: the left's, unless the wearer had that one moved. And by how much it was moved.
+#[inline(never)]
+fn straightest<'a>(gpu: Option<&Gpu25DCanvas>, left: &'a io_local_display::Gray4Canvas, right: &'a io_local_display::Gray4Canvas) -> (&'a io_local_display::Gray4Canvas, i8) {
+    let (left_down, right_down) = gpu.map_or((0, 0), Gpu25DCanvas::eye_rows);
+    if right_down.unsigned_abs() < left_down.unsigned_abs() { (right, right_down) } else { (left, left_down) }
 }
 
 /// Phase A: Overlap Left-eye LCDC QSPI scanout with Right-eye (`-1.0`) GC265 render + Gray4 pack.
@@ -2678,31 +2763,14 @@ async fn prepare_next_left_eye(
         }
     }
 
-    let now_us = io_local_hal::time::now_us();
-    let raw_dt_s = (now_us.wrapping_sub(*last_tick_us) as f32) * 1e-6;
-    let dt_s = raw_dt_s.clamp(0.0, 0.30);
-    *last_tick_us = now_us;
-    shell.set_now_ms((now_us / 1_000) as u32);
-    clock::tell(shell);
-    if raw_dt_s > dt_s {
-        shell.advance_clock(raw_dt_s - dt_s);
-    }
-    shell.tick(dt_s, apps);
-    note_began(timing, app_seen, shell);
+    step_shell(shell, apps, last_tick_us, timing, app_seen);
 
     if !shell.should_power_display() {
         return Ok((None, deferred_ambient));
     }
 
     if shell.system().debug_hud && !got_imu_motion {
-        let d = snapshot_diag();
-        let sys = shell.system_mut();
-        if d.imu_yaw_deg.is_finite() {
-            sys.imu_yaw_x10 = (d.imu_yaw_deg * 10.0).clamp(-3600.0, 3600.0) as i16;
-        }
-        if d.imu_pitch_deg.is_finite() {
-            sys.imu_pitch_x10 = (d.imu_pitch_deg * 10.0).clamp(-1800.0, 1800.0) as i16;
-        }
+        fresh_angles(shell);
     }
 
     let need_render = shell.needs_render(apps) || force_render;
@@ -2875,20 +2943,19 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
 
     // Sync initial hardware display & IMU atomics from Shell defaults.
     let mut panel_heat = display_care::Heat::start();
-    let mut manual_brightness_override = false;
     let init_settings = shell.settings_sync();
     let factory_depth = shell.system().factory_depth;
     CROWN_LEVEL_ATOMIC.store(shell.system().crown_level.min(2), Ordering::Relaxed);
     if factory_depth {
-        apply_hardware_setting(HardwareSetting::FactoryDepth(true), &mut display, &mut manual_brightness_override);
+        apply_hardware_setting(HardwareSetting::FactoryDepth(true), &mut display);
     }
+    apply_hardware_setting(HardwareSetting::Eyes(shell.system().eyes), &mut display);
     apply_hardware_setting(
         HardwareSetting::All(init_settings),
         &mut display,
-        &mut manual_brightness_override,
     );
-    // Allow smooth W1160 ambient adaptation after boot defaults unless the user overrides it.
-    manual_brightness_override = false;
+    // Also when it is the level that `display_care` begins with.
+    display.set_brightness(init_settings.brightness);
     if let Some(ref mf) = mounted_font {
         log_println!(
             "[OS] io-local Shell active | app={:?} font='{}' ({}KiB {}) br={} dist={}",
@@ -2959,7 +3026,6 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                     shell,
                     apps,
                     &mut display,
-                    &mut manual_brightness_override,
                 );
             }
             while let Ok(ev) = OS_EVENT_CH.try_receive() {
@@ -2971,16 +3037,12 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                     shell,
                     apps,
                     &mut display,
-                    &mut manual_brightness_override,
                 );
             }
 
             // 2. Advance shell timers, springs, transitions, and active app.
             //    Keep wall-clock accurate across arbitrarily long static idle sleeps (>0.30s) while
             //    keeping spring/animation physics clamped to <=0.30s per step.
-            let now_us = io_local_hal::time::now_us();
-            let raw_dt_s = (now_us.wrapping_sub(last_tick_us) as f32) * 1e-6;
-            let dt_s = raw_dt_s.clamp(0.0, 0.30);
             // Speech the microphone hears now, for the dashboard's listening mark.
             shell.system_mut().speech_level = heard::level(io_local_hal::time::now_ms() as u32);
             // The way the head faces, for the walking arrow and the About line: `None` unless
@@ -2992,24 +3054,18 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                 sys.compass_true = heading.is_some_and(|(_, true_north)| true_north);
                 sys.compass_set_up = compass::set_up();
             }
-            last_tick_us = now_us;
-            tick_now_us = now_us;
-            shell.set_now_ms((now_us / 1_000) as u32);
-            clock::tell(shell);
-            if raw_dt_s > dt_s {
-                shell.advance_clock(raw_dt_s - dt_s);
-            }
-            shell.tick(dt_s, apps);
-            note_began(&mut timing, &mut app_seen, shell);
+            step_shell(shell, apps, &mut last_tick_us, &mut timing, &mut app_seen);
+            tick_now_us = last_tick_us;
         }
         if let Some(minute) = timing.minute(io_local_hal::time::now_us()) {
             log_println!("[UI] {}", minute);
         }
 
         // 3. Dispatch outbound hardware settings, BLE pushes, and stock rollback requests.
-        dispatch_shell_outbound(shell, &mut display, &mut manual_brightness_override).await;
+        dispatch_shell_outbound(shell, &mut display).await;
         kept::keep(shell.system().look_around);
         marks::step(shell);
+        display_care::map_in_front(shell.shows_map());
         // The panels' own heat, looked at between frames once a minute while they are on.
         let heat_now_ms = io_local_hal::time::now_ms();
         panel_heat.step(&mut display, heat_now_ms);
@@ -3034,10 +3090,10 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
         let pwr_state = shell.power_state();
         let need_motion = should_power
             && pwr_state == PowerState::Active
-            && (shell.quick_panel().is_open() || {
+            && {
                 let caps = apps.capabilities(active_app);
                 caps.imu_pointer || caps.uses_imu_spatial
-            });
+            };
 
         SCREEN_ACTIVE_ATOMIC.store(should_power, Ordering::Relaxed);
         if should_power {
@@ -3119,8 +3175,8 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
             charge_feed::poke();
             match display.power_on() {
                 Ok(()) => {
-                    // Re-enable smooth W1160 ambient auto-brightness on fresh wake.
-                    manual_brightness_override = false;
+                    // From the chosen level the light moves it again.
+                    display_care::woke();
                     display.set_brightness(shell.system().brightness);
                     display.set_distance(distance_preset_from_u8(shell.system().distance_preset));
                     if let Some(ref mut gpu) = gpu_opt {
@@ -3157,14 +3213,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
             // Keep live IMU angles fresh in the optional top-left Debug HUD even in apps that do
             // not request continuous `ImuMotion` delivery (e.g. Music or Glance).
             if shell.system().debug_hud && !got_imu_motion {
-                let d = snapshot_diag();
-                let sys = shell.system_mut();
-                if d.imu_yaw_deg.is_finite() {
-                    sys.imu_yaw_x10 = (d.imu_yaw_deg * 10.0).clamp(-3600.0, 3600.0) as i16;
-                }
-                if d.imu_pitch_deg.is_finite() {
-                    sys.imu_pitch_x10 = (d.imu_pitch_deg * 10.0).clamp(-1800.0, 1800.0) as i16;
-                }
+                fresh_angles(shell);
             }
 
             // 7. True Dirty-Driven Zero-Redraw Gate: sleep GPU & QSPI clocks whenever scene is
@@ -3196,7 +3245,8 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                     sleep_ms = sleep_ms.min(ms.max(16) as u64);
                 }
                 // The display is at rest and its picture whole: what the mirror still owes of it.
-                mirror::offer(fb_left, false);
+                let (eye, down) = straightest(gpu_opt.as_ref(), fb_left, fb_right);
+                mirror::offer(eye, down, false);
                 if let Some(ms) = mirror::look_in_ms() {
                     sleep_ms = sleep_ms.min(ms.max(16) as u64);
                 }
@@ -3309,7 +3359,6 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                             || pending_event.is_some()
                             || !OS_EVENT_CH.is_empty()
                             || (shell.power_state() == PowerState::Active
-                                && !shell.quick_panel().is_open()
                                 && apps.capabilities(shell.active_app()).continuous_render));
 
                     let mut next_gpu_err: Option<GpuError> = None;
@@ -3344,7 +3393,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                             Ok((next_prebuilt, deferred_ambient)) => {
                                 prebuilt_left = next_prebuilt;
                                 if let Some(hw_pwm) = deferred_ambient
-                                    && !manual_brightness_override
+                                    && display_care::follows()
                                     && display.is_powered()
                                 {
                                     display.set_brightness(hw_pwm);
@@ -3372,7 +3421,12 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                         send: scan_total_us,
                         // Both eyes have their picture; the left's buffer holds this one or,
                         // whole, the next.
-                        mirror: if next_gpu_err.is_none() { mirror::offer(fb_left, true) } else { 0 },
+                        mirror: if next_gpu_err.is_none() {
+                            let (eye, down) = straightest(Some(&*gpu), fb_left, fb_right);
+                            mirror::offer(eye, down, true)
+                        } else {
+                            0
+                        },
                     };
                     let one_eye_us = if pr.replayed { parts.layout } else { parts.layout / 2 };
                     if dash::frame(one_eye_us) {

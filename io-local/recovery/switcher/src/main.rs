@@ -8,7 +8,7 @@
 
 use core::arch::{asm, global_asm};
 use recovery_chip::*;
-use recovery_choice::{Choice, Program, choose};
+use recovery_choice::{Choice, Program, choose, place};
 
 global_asm!(
     r#"
@@ -57,9 +57,10 @@ extern "C" fn main(guard: u32) -> ! {
         watchdog(65_535);
         match choose(&mut now) {
             Choice::Start { program, mark } => {
-                let noted = mark.is_none_or(|at| use_up(at, [r32(0x4019_0004), r32(0x4019_0204), 0x4F4D_5558]));
-                if !noted && program == Program::IoLocal {
-                    // It may never start without its record: the choice without writing is a recovery.
+                let given = mark == Some(place::TURN);
+                let noted = mark.is_none_or(|at| if given { turn_is_over() } else { use_up(at, [r32(0x4019_0004), r32(0x4019_0204), 0x4F4D_5558]) });
+                if !noted && (given || program == Program::IoLocal) {
+                    // They may never start without their record: the choice without writing is a recovery.
                     now.writing_fails = true;
                     continue;
                 }

@@ -13,7 +13,7 @@
 //!   (`0x202E_2000`) survive warm chip reset and rollback so post-boot diagnostics can
 //!   be streamed over BLE service `0xF3`.
 
-use core::cell::Cell;
+use core::cell::Cell; #[cfg(feature = "new-switcher")] pub use crate::records::{is_beside_stock, is_mux_trial};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use cortex_m::interrupt::Mutex;
@@ -150,7 +150,7 @@ fn read_otav_stable() -> (u32, u32, u32) {
 /// Returns `true` when running inside a dual-payload `1.0.8.22` `io-local boot mux` image whose
 /// one-shot NOR trial latch (`0x30BF_A000`) has already been burned to `0x0000_0000`.
 #[inline]
-pub fn is_mux_trial() -> bool {
+#[cfg(not(feature = "new-switcher"))] pub fn is_mux_trial() -> bool {
     let payload_magic = unsafe { read32(MUX_PAYLOAD_MAGIC_ADDR) };
     let latch = unsafe { read32(MUX_TRIAL_LATCH_ADDR) };
     payload_magic == MUX_PAYLOAD_MAGIC && latch == MUX_TRIAL_LATCH_CONSUMED
@@ -161,7 +161,7 @@ pub fn is_mux_trial() -> bool {
 /// both before and after io-local has re-armed the switcher to start it again next time, which
 /// it does a minute after every boot. An update is safe in either state: the switcher checks
 /// the whole of io-local against its checksum on every boot and starts stock if it does not match.
-pub fn is_beside_stock() -> bool {
+#[cfg(not(feature = "new-switcher"))] pub fn is_beside_stock() -> bool {
     let payload_magic = unsafe { read32(MUX_PAYLOAD_MAGIC_ADDR) };
     let latch = unsafe { read32(MUX_TRIAL_LATCH_ADDR) };
     payload_magic == MUX_PAYLOAD_MAGIC && (latch == MUX_TRIAL_LATCH_CONSUMED || latch == 0xFFFF_FFFF)

@@ -10,7 +10,7 @@ struct DashboardFiles: Sendable {
     struct Saved: Equatable, Sendable { var id: String, name: String, text: String }
 
     /// The same limits as `LIMITS` in creator/layout.mjs.
-    static let maxFileBytes = 32_768, maxLayoutBytes = 1984, maxName = 20, version = 2
+    static let maxFileBytes = 32_768, maxLayoutBytes = 1984, maxName = 20, version = 3
     static let maxFiles = 200
 
     let folder: URL

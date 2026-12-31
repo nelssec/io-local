@@ -428,11 +428,9 @@ impl GlanceState {
         });
 
         // ------------------------------------------------------------------
-        // Optional ultra-faint live navigation / music footer line
+        // Optional ultra-faint live music footer line
         // ------------------------------------------------------------------
-        let footer = if !sys.live_nav_hint.is_empty() {
-            Some((Icon::NavCompass, sys.live_nav_hint.as_str()))
-        } else if !sys.live_music_hint.is_empty() {
+        let footer = if !sys.live_music_hint.is_empty() {
             Some((Icon::MusicNote, sys.live_music_hint.as_str()))
         } else {
             None

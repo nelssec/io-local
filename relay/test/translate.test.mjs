@@ -31,6 +31,8 @@ const toWeigh = [];
 // What the speech server and Claude were sent.
 const heardWith = [];
 const asked = [];
+// How long Claude takes over an answer, in milliseconds.
+let thinks = 0;
 // What Claude will answer when it is asked how to say something, in the order asked.
 const toSay = [];
 
@@ -83,8 +85,9 @@ before(async () => {
     if (next.wait) await new Promise((resolve) => setTimeout(resolve, next.wait));
     return { text: next.text };
   });
-  claude = await listen((body) => {
+  claude = await listen(async (body) => {
     const sent = JSON.parse(body.toString("utf8"));
+    if (thinks) await new Promise((resolve) => setTimeout(resolve, thinks));
     asked.push(sent);
     const line = sent.messages.at(-1).content.split("New line:\n")[1] || "";
     const text = /Reply with one JSON object/.test(sent.system) && toSay.length ? toSay.shift() : /rauschen/i.test(line) ? "NONE" : /^[A-Z][a-z]+ you/.test(line) ? "Auf Deutsch: " + line : "In English: " + line;
@@ -776,4 +779,42 @@ test("left to itself, Marathi heard is not taken for Hindi, and Marathi asked fo
   assert.match(output, /translate auto: the conversation is in mr/);
   assert.match(output, /translate auto: language named aloud \(de\)/);
   for (const word of ["Bahnhof", "vahk-ZAHL", "पाणी", "bathroom"]) assert.ok(!output.includes(word), word);
+});
+
+// --- the words first, and how long each stage took -------------------------------------------------------------
+
+test("asked for early, the words come before the translation, which is fetched by its number", async () => {
+  thinks = 400;
+  const began = Date.now();
+  const first = await translate("from=de&early=1&waited=640&shown=95", { text: " Wir fahren zum Leuchtturm." });
+  const took = Date.now() - began;
+  assert.match(first.body.pending, /^[0-9a-f]{12}$/);
+  assert.deepEqual(first.body, { heard: "Wir fahren zum Leuchtturm.", english: "", pending: first.body.pending });
+  assert.ok(took < 350, `the words took ${took} ms`);
+  const rest = async () => fetch(`${base}/api/translate/rest/${first.body.pending}`);
+  const whole = await (await rest()).json();
+  thinks = 0;
+  assert.equal(whole.heard, "Wir fahren zum Leuchtturm.");
+  assert.equal(whole.english, "In English: Wir fahren zum Leuchtturm.");
+  assert.ok(whole.ms.translated >= 395 && whole.ms.heard < 300 && whole.ms.queued <= whole.ms.heard, JSON.stringify(whole.ms));
+  assert.equal((await rest()).status, 404);
+  // One line for it, in numbers.
+  assert.match(output, /translate final from=de .* \| waited=640ms heard=\d+ms translated=\d+ms shown\(one before\)=95ms\n/);
+  assert.doesNotMatch(output, /Leuchtturm/);
+});
+
+test("a translation that is there at once, or a sentence nobody made words of, is one answer", async () => {
+  const quick = await translate("from=de&early=1", { text: "Guten Abend." });
+  // (A stand-in that answers within the grace; a slower machine gives the number, and the rest under it.)
+  const whole = quick.body.pending ? await (await fetch(`${base}/api/translate/rest/${quick.body.pending}`)).json() : quick.body;
+  assert.equal(whole.english, "In English: Guten Abend.");
+  assert.deepEqual((await translate("from=de&early=1", { text: "" })).body.pending, undefined);
+});
+
+test("the last translations' timing is in the relay's state, and is numbers only", async () => {
+  const { translation } = await (await fetch(`${base}/api/health`)).json();
+  assert.deepEqual(Object.keys(translation), ["waited", "heard", "translated", "shown"]);
+  assert.deepEqual([translation.waited, translation.shown], [{ count: 1, median: 640, p90: 640 }, { count: 1, median: 95, p90: 95 }]);
+  assert.ok(translation.translated.p90 >= translation.translated.median && translation.heard.count === translation.translated.count);
+  for (const stage of Object.values(translation)) for (const value of Object.values(stage)) assert.equal(typeof value, "number");
 });

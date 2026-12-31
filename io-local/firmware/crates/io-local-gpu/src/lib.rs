@@ -34,7 +34,7 @@ pub const GPU_L8_BYTES: usize = GPU_L8_STRIDE * GPU_VIEWPORT_H;
 /// Hardware tessellation scratch buffer size in bytes for `540 × 220` (`28,672 + 1,024 = 29,696` B).
 pub const GPU_TESS_BYTES: usize = 29_696;
 /// Primary GPU command buffer capacity in 32-bit words (`12288` words = 48 KiB = 6144 QWORDs).
-/// Comfortably accommodates worst-case triple-overlay transitions (3D Nav + Quick Panel + Charge
+/// Comfortably accommodates worst-case triple-overlay transitions (3D Nav + a banner + Charge
 /// Ring + cross-fade) with >3,000 words of headroom.
 pub const GPU_CMD_WORDS: usize = 12288;
 /// Number of `256 × 1` `L8` linear gradient ramp slots available per command submission.
@@ -55,7 +55,7 @@ pub use driver::{
 #[cfg(feature = "legacy-bitmap-font")]
 pub use font::{FONT_ATLAS_BYTES, FONT_ATLAS_HEIGHT, FONT_ATLAS_WIDTH, FontAtlas, GpuFont, TextAlign};
 pub use matrix::{ImageDeltas, Matrix3, compute_image_deltas};
-pub use pack::{DitherMode, has_helium_mve, mvfr1_raw, pack_l8_to_gray4, pack_l8_to_gray4_tiled};
+pub use pack::{DitherMode, EyeRows, has_helium_mve, mvfr1_raw, pack_l8_to_gray4, pack_l8_to_gray4_tiled};
 pub use path::{KAPPA, PathBounds, PathBuf};
 pub use regs::{
     BlendMode, FillRule, FilterMode, GpuError, ImageMode, PathFormat, PatternPad, Quality, Rect,

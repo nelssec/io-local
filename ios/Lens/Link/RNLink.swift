@@ -8,6 +8,8 @@ enum RNLink {
         case ota = 0x09
         case system = 0x0F
         case pairing = 0x10
+        /// Orders to the recovery program (`RecoveryWire`). io-local does not answer them.
+        case recovery = 0xF0
         /// Apps' own messages; here only those about hosted apps (`HostedWire`).
         case nativeApp = 0xF1
         case appUpdate = 0xF2

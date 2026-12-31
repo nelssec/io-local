@@ -3,7 +3,7 @@
 //!
 //! Default mode dumps 15 deterministic PNG artifacts:
 //! - `01`..`11`: Single screens (`540×220` / 2× `1080×440`)
-//! - `12_nav_3d_stereo_lr.png`: Binocular Left/Right stereo pair (`1080×220`)
+//! - `12_stereo_lr.png`: Binocular Left/Right stereo pair (`1080×220`)
 //! - `13`..`15`: Vertical 4-panel animation progression filmstrips (`540×880`)
 //!
 //! Live Interactive mode (`--serve [PORT]`):

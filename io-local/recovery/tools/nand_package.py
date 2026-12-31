@@ -24,7 +24,7 @@ from pathlib import Path
 
 PAGE, PAGES, BLOCK = 2048, 64, 2048 * 64
 FIRST, LAST, BLOCKS = 465, 1003, 539          # physical limits of the data partition; one entry per logical block
-KEEP = frozenset(range(996, 1004))            # io-local's saved settings and dashboards (saved_log.rs, dash_log.rs)
+END = 657                                     # PACKAGE_END_BLOCK in choice/src/lib.rs: io-local keeps its sound and settings above
 MAP_MAGIC, MAP_VERSION, MAP_SLOTS, MAP_SLOT, MAP_DATA = 0x4E41_4E44, 2, 32, 4096, 0x4C8
 NAME_MAX, FILE_MAX, ATTR_MAX, INLINE_MAX = 128, 0x7FFF_FFFF, 1022, 1022   # the updater takes 128, stock 256
 MARK = 0xFFFF_FFFF
@@ -118,11 +118,11 @@ class Image:
         return digest.hexdigest()
 
 
-def build(files, block_map, keep=KEEP):
+def build(files, block_map):
     block_map = tuple(block_map)
     if len(block_map) != BLOCKS or len(set(block_map)) != BLOCKS:
         raise Unusable("the block table is not 539 different blocks")
-    allowed = lambda n: FIRST <= block_map[n] <= LAST and block_map[n] not in keep
+    allowed = lambda n: FIRST <= block_map[n] < END
     if not (allowed(0) and allowed(1)):
         raise Unusable("a root block of the volume was replaced; it lies where we never write")
     free = iter([n for n in range(2, BLOCKS) if allowed(n)])
@@ -131,7 +131,7 @@ def build(files, block_map, keep=KEEP):
         try:
             return next(free)
         except StopIteration:
-            raise Unusable("the files do not fit in the partition") from None
+            raise Unusable("the files do not fit in the blocks set aside for them") from None
 
     folders = {"": {}}
     for path, data in files.items():

@@ -10,7 +10,7 @@ enum GlassesWire {
     enum Field: String, Sendable, CaseIterable {
         case nextEvent, weather, nextReminder, agents, heard, lastQuestion, lastAnswer
         case draft, status, voice, translation, quickReplies, mode, tally, highlight
-        case nav, navPose, navRoute, agenda, rain, sun, place
+        case nav, navPose, navRoute, navAhead, navNear, navMarks, agenda, rain, sun, place
         /// One new line for the Live page (see `live(seq:kind:seconds:words:)`). The glasses add it
         /// to the lines they keep; they are never sent the whole page.
         case live
@@ -29,6 +29,14 @@ enum GlassesWire {
         case marked
         /// How many minutes old what they were last sent is (see `fresh(weather:calendar:todos:agents:battery:)`).
         case fresh
+        /// What can be added to the to-dos on the glasses alone (see `QuickTodos`), or empty: nothing can.
+        case todoQuick
+        /// One added there is a to-do on the phone now: its `at`, as with `marked`. The glasses then forget it.
+        case todoAdded
+        /// The data cards set up in Lens (see `DataCards.wire`).
+        case dataCards
+        /// The ready replies for the reply menu that is open (`replies(tag:_:)`), and what became of one.
+        case replies, replied
 
         /// How many bytes the glasses keep.
         var capacity: Int {
@@ -45,6 +53,8 @@ enum GlassesWire {
             case .navPose, .sun, .pause: 8
             case .agenda: 256
             case .rain: 24
+            case .navAhead, .navMarks: 40
+            case .navNear: 240
             case .place: 32
             case .navRoute: 256
             case .live: liveBytes + 16
@@ -54,6 +64,11 @@ enum GlassesWire {
             case .eventPlace: 48
             case .marked: 10
             case .fresh: 32
+            case .todoQuick: 127
+            case .todoAdded: 10
+            case .dataCards: 128
+            case .replies: 4 + ReadyReplies.most * (ReadyReplies.bytes + 1)
+            case .replied: 184
             }
         }
     }
@@ -63,6 +78,10 @@ enum GlassesWire {
     static func fresh(weather: Int?, calendar: Int?, todos: Int?, agents: Int?, battery: Int?) -> String {
         [weather, calendar, todos, agents, battery].map { $0.map(String.init) ?? "-" }.joined(separator: " ")
     }
+
+    /// `tag` is the number the glasses gave their menu: they take no other.
+    static func replies(tag: Int, _ replies: [String]) -> String { (["\(tag)"] + replies.map(ReadyReplies.label)).joined(separator: separator) }
+    static func replied(tag: Int, _ words: String) -> String { "\(tag)" + separator + text(words, bytes: 180) }
 
     enum List: String, Sendable {
         case todo, meeting, agent, agentOutput, navRoad, notifyApp
@@ -82,8 +101,14 @@ enum GlassesWire {
     /// itself, a task someone took on, or something to remember.
     /// `more` is the rest of the card, task or reminder in the line before, which was too long for
     /// one line. Glasses that do not know it show it as one more card under the first.
-    enum LiveKind: String, Sendable { case heard = "h", card = "c", task = "t", reminder = "r", more = "+" }
-    enum Voice: String, Sendable { case idle, listening, thinking, translating }
+    enum LiveKind: String, Sendable { case heard = "h", card = "c", task = "t", reminder = "r", more = "+"
+        /// "Hey Claude" was heard, and what was asked then: a box over any page, and no line of the Live
+        /// page. Glasses with an older build show them as cards.
+        case called = "w", asked = "q"
+    }
+    /// `starting`, `asking` and `answered` only to glasses whose Ask page is a conversation: the
+    /// microphone is being opened, an answer is being worked out, and it has come.
+    enum Voice: String, Sendable { case idle, listening, thinking, translating, starting, asking, answered }
 
     /// The end of a pause as the glasses take it: the minute after midnight on this phone's
     /// clock, which theirs follows, so they count it down without being told again. Empty when
@@ -201,14 +226,25 @@ enum GlassesWire {
             case mark
             /// A to-do ticked off while the phone was away: `index`, `rev` and `arg` are the bytes of its tag.
             case todoLate
+            /// The Navigation page is in front (`arg` 1), or the driving screen (3), said again every 20 seconds, or neither (0);
+            /// or a press there for the other way to travel (2) or to end the route (4), or a pick of place `index`
+            /// of those found (5): see `Travel.page`. `index`: what a
+            /// page shows, 1 (or 0) the map, 2 the speed and the bends, 3 the road ahead, for which the phone does as for the map.
+            case map
+            /// One added while the phone was away or not: the tag as with `todoLate`, and `at` as with `mark` (see `QuickTodos`).
+            case todoAdd
+            /// The reply menu was opened: `arg` is its number. Reply `index` of it was chosen, for `sender`.
+            case replyOpen, reply
         }
         let kind: Kind
         let index: Int
         let rev: Int
         let arg: Int
-        /// Only with `mark`.
+        /// Only with `mark`, and the first with `todoAdd`.
         var at: Int?
         var age: Int?
+        /// Only with `reply`.
+        var sender: ReplySender?
 
         var tag: UInt32 { UInt32(index & 0xFF) << 16 | UInt32(rev & 0xFF) << 8 | UInt32(arg & 0xFF) }
     }
@@ -217,7 +253,8 @@ enum GlassesWire {
         guard envelope.kind == 7, let name = envelope.json["action"]?.string, let kind = Action.Kind(rawValue: name),
               let index = envelope.json["index"]?.int, let rev = envelope.json["rev"]?.int, let arg = envelope.json["arg"]?.int
         else { return nil }
-        return Action(kind: kind, index: index, rev: rev, arg: arg, at: envelope.json["at"]?.int, age: envelope.json["age"]?.int)
+        return Action(kind: kind, index: index, rev: rev, arg: arg, at: envelope.json["at"]?.int, age: envelope.json["age"]?.int,
+                      sender: kind == .reply ? ReplySender(envelope) : nil)
     }
 
     /// Text the way the glasses can show it: one line of spaces, plain punctuation, and no longer than

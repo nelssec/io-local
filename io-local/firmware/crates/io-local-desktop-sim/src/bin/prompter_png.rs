@@ -11,6 +11,7 @@ use io_local_desktop_sim::png_out::{WAVEGUIDE_H, WAVEGUIDE_W, write_waveguide_pn
 use io_local_desktop_sim::scenes::render_mono;
 use io_local_desktop_sim::soft_backend::SoftBackend;
 use io_local_layout::link::{Info, Keep, NotKept};
+use io_local_protocol::{AppPayload, Follow, PrompterMessage};
 use io_local_protocol::notify::{NotificationToast, NotifyAppKind, NotifyMessage};
 use io_local_shell::{IoLocalShell, ShellInput};
 
@@ -73,7 +74,7 @@ impl Rig {
         shell.open_menu(&mut apps);
         let mut rig = Self { shell, apps, desk, table, backend, out: out.to_path_buf() };
         rig.rest(1.0);
-        rig.input(ShellInput::CrownRotate(-2));
+        rig.input(ShellInput::CrownRotate(-3));
         rig.input(ShellInput::CrownShortPress);
         rig.rest(1.0);
         rig
@@ -90,6 +91,12 @@ impl Rig {
     fn input(&mut self, input: ShellInput) {
         self.shell.handle_input(input, &mut self.apps);
         self.rest(0.02);
+    }
+
+    fn voice(&mut self, how: Follow, lines: bool, word: u16) {
+        let message = PrompterMessage::Follow { slot: 1, how, lines, word, pace: 130 };
+        self.shell.on_app_payload(&AppPayload::Prompter(message), &mut self.apps);
+        self.rest(0.46);
     }
 
     fn save(&mut self, name: &str) {
@@ -143,4 +150,45 @@ fn main() {
     rig.input(Turn(200));
     rig.rest(1.0);
     rig.save("prompter_10_the_end");
+
+    // With a phone that can follow the voice.
+    use Follow::{Hears, Paused, Waits};
+    let mut rig = Rig::new(&out, &scripts);
+    rig.shell.system_mut().ble_connected = true;
+    rig.input(Press);
+    rig.rest(0.5);
+    rig.voice(Waits, false, 0);
+    rig.save("prompter_11_follow_on_offer");
+    rig.input(Press);
+    rig.rest(0.5);
+    rig.save("prompter_12_waiting_for_the_voice");
+    for word in 1..=24 {
+        rig.voice(Hears, false, word);
+    }
+    rig.save("prompter_13_following");
+    rig.input(Turn(1));
+    rig.rest(1.0);
+    rig.save("prompter_14_the_crown_took_over");
+    rig.voice(Paused, false, 0);
+    rig.save("prompter_15_listening_paused");
+
+    // One line at a time.
+    let mut rig = Rig::new(&out, &scripts);
+    rig.shell.system_mut().ble_connected = true;
+    rig.input(Press);
+    rig.rest(0.5);
+    rig.voice(Waits, true, 0);
+    rig.input(Press);
+    rig.rest(0.5);
+    rig.save("prompter_16_one_line");
+    rig.voice(Hears, true, 6);
+    rig.rest(1.0);
+    rig.save("prompter_17_the_next_line");
+    rig.voice(Hears, true, 14);
+    rig.rest(1.0);
+    rig.save("prompter_18_a_short_line");
+    rig.input(Press);
+    rig.input(Turn(1));
+    rig.rest(1.0);
+    rig.save("prompter_19_one_line_paused");
 }

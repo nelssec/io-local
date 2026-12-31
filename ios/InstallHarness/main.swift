@@ -406,6 +406,7 @@ if let small = environment["INSTALL_SMALL_DISK"], !small.isEmpty {
 if !onlyReleases { try await tests("made-up", MadeUp.make(in: fresh())) }
 await releaseTests()
 await bundledTests()
+await recoveryTests()
 if let real {
     if !onlyReleases { try await tests("real", real) }
     await realReleaseTests(real)

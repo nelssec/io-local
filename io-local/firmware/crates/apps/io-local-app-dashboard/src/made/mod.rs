@@ -206,7 +206,7 @@ pub(crate) fn home_page() -> u8 {
 /// Whether a made dashboard is home now. While a route runs the driving screen is, unless the
 /// dashboard's own home shows the route, or it is being made.
 pub(crate) fn is_home() -> bool {
-    layout().is_some_and(|layout| previewing() || board().nav().is_empty() || layout.page(0).is_some_and(|page| layout.follows_route(page)))
+    layout().is_some_and(|layout| previewing() || board().drive().is_empty() || layout.page(0).is_some_and(|page| layout.follows_route(page)))
 }
 
 /// Whether the dashboard in use has a page of its own to the left (1) or right (2).
@@ -241,6 +241,9 @@ fn source(sys: &SystemSnapshot, struck: Option<&str>) -> u64 {
     let mut hasher = StateHasher::new();
     hasher.write_u32(board.revision());
     hasher.write_u32(crate::music::count());
+    for at in 0..DATA_CARDS {
+        hasher.write_bool(board.data_card(at).is_some_and(|card| card.old));
+    }
     hasher.write_u16(sys.year);
     for byte in [sys.month, sys.day, sys.weekday, sys.hour, sys.minute, sys.battery_left_pct, sys.battery_right_pct, sys.phone_battery_pct, sys.ble_connected as u8, sys.clock_known as u8] {
         hasher.write_u8(byte);

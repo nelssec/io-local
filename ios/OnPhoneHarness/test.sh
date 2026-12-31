@@ -13,17 +13,21 @@ MAC="${LENS_MAC_HOST:-mac}"
 # The folder on the Mac. Name another, or only an end for it, for a second copy of this tree at the same time.
 THERE="${LENS_ONPHONE_FOLDER:-${LENS_ONPHONE_DIR:-Developer/lens-onphone${LENS_MAC_SUFFIX:-}}}"
 ios/OnPhoneHarness/prompts.sh --check
-ssh -o BatchMode=yes "$MAC" "mkdir -p $THERE/Lens $THERE/shared"
-rsync -a --delete ios/Lens/OnPhone "$MAC":$THERE/Lens/
-rsync -a --delete ios/OnPhoneHarness "$MAC":$THERE/
-rsync -a --delete ios/Lens/Resources/prompts shared/prompts/vectors.json shared/prompts/media-cases.json ios/Lens/Resources/ai-prices.json "$MAC":$THERE/shared/
-ssh -o BatchMode=yes "$MAC" 'cd '$THERE' && cat > Package.swift <<"P"
+timeout 900 ssh -o BatchMode=yes "$MAC" "mkdir -p $THERE/Lens/Link $THERE/shared"
+timeout 300 rsync -a --delete ios/Lens/OnPhone "$MAC":$THERE/Lens/
+# What Lens/OnPhone/Install says to the glasses, it says with this.
+timeout 300 rsync -a ios/Lens/Link/RNLink.swift "$MAC":$THERE/Lens/Link/
+timeout 300 rsync -a --delete ios/OnPhoneHarness "$MAC":$THERE/
+# The recovery code among the install files speaks to the glasses in the link's own envelopes.
+timeout 300 rsync -a ios/Lens/Link/RNLink.swift "$MAC":$THERE/Lens/Link/
+timeout 300 rsync -a --delete ios/Lens/Resources/prompts shared/prompts/vectors.json shared/prompts/media-cases.json ios/Lens/Resources/ai-prices.json "$MAC":$THERE/shared/
+timeout 900 ssh -o BatchMode=yes "$MAC" 'cd '$THERE' && cat > Package.swift <<"P"
 // swift-tools-version:6.0
 import PackageDescription
 let package = Package(name: "LensOnPhone", platforms: [.macOS(.v14)], targets: [
     .executableTarget(name: "OnPhoneHarness", path: ".", exclude: ["OnPhoneHarness/test.sh", "OnPhoneHarness/prompts.sh", "OnPhoneHarness/passage.txt", "shared", "spoken",
                                                                      "Lens/OnPhone/App"],
-                      sources: ["Lens/OnPhone", "OnPhoneHarness"]),
+                      sources: ["Lens/OnPhone", "Lens/Link/RNLink.swift", "OnPhoneHarness"]),
 ])
 P
 mkdir -p spoken

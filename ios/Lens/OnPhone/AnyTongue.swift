@@ -57,8 +57,8 @@ actor AnyTongue {
 
     private struct Said { var text: String; var code: String; var score: Double }
 
-    private func hear(_ sentence: HeardSentence, _ code: String, _ id: String) async throws -> Said {
-        let line = try await PhoneMind.hear(sentence, in: id, parts)
+    private func hear(_ sentence: HeardSentence, _ code: String, _ id: String, _ hearing: LiveHearing?) async throws -> Said {
+        let line = try await PhoneMind.hear(sentence, in: id, parts, hearing)
         let text = line.text
         guard !text.isEmpty else { return Said(text: "", code: code, score: -1) }
         // What a recogniser makes of another language is seldom good text in its own, which tells a little more.
@@ -68,7 +68,16 @@ actor AnyTongue {
         return Said(text: text, code: code, score: line.sureness * (0.8 + 0.2 * fits))
     }
 
-    func translate(_ sentence: HeardSentence, say: Bool, session: String, own: String?) async throws -> JSONValue {
+    /// What to listen in while a sentence is still being said, by whose voice it is so far: nil while that, or
+    /// their language, is not known.
+    func ear(session: String, whose: String) async -> String? {
+        if whose == "wearer" { return parts.settings().language }
+        guard whose == "other", session == self.session, let code = pair["tongue"]?["code"]?.string else { return nil }
+        return Self.heard(await parts.languages()).first { $0.code == code }?.id
+    }
+
+    func translate(_ sentence: HeardSentence, say: Bool, session: String, own: String?, hearing: LiveHearing? = nil,
+                   heard: (@Sendable (String) -> Void)? = nil) async throws -> JSONValue {
         let known = Self.heard(await parts.languages())
         guard !known.isEmpty else { throw AIError(kind: .settings, message: PhoneMind.pickLanguage) }
         let now = parts.now(), settings = parts.settings()
@@ -77,8 +86,9 @@ actor AnyTongue {
         self.session = session
         let whose = own.flatMap(PhoneMind.share).map { rules.text("ownVerdict", ["frames": .int($0.frames), "own": .int($0.own)]) } ?? ""
 
-        let said = try await hear(sentence, whose, known, settings)
+        let said = try await hear(sentence, whose, known, settings, hearing)
         guard !said.text.isEmpty else { return ["heard": "", "english": ""] }
+        heard?(said.text)
         var line = said.text
         var reply: [String: JSONValue] = [:]
         if said.code == "en" {
@@ -113,8 +123,8 @@ actor AnyTongue {
     }
 
     /// The sentence in the language it was said in, as far as can be told.
-    private func hear(_ sentence: HeardSentence, _ whose: String, _ known: [(code: String, id: String)], _ settings: PhoneMind.Settings) async throws -> Said {
-        let english = try await hear(sentence, "en", settings.language)
+    private func hear(_ sentence: HeardSentence, _ whose: String, _ known: [(code: String, id: String)], _ settings: PhoneMind.Settings, _ hearing: LiveHearing?) async throws -> Said {
+        let english = try await hear(sentence, "en", settings.language, hearing)
         // The wearer speaks English here: plainly their voice settles it.
         if whose == "wearer", !english.text.isEmpty { return english }
         var best = english
@@ -123,7 +133,7 @@ actor AnyTongue {
         for one in known.sorted(by: { $0.code == expected && $1.code != expected }) {
             if one.code != expected, expected != nil, best.score >= Self.sure { break }
             // One that cannot listen just now does not spoil the others.
-            guard let said = try? await hear(sentence, one.code, one.id) else { continue }
+            guard let said = try? await hear(sentence, one.code, one.id, hearing) else { continue }
             if said.score > best.score { best = said }
         }
         try Task.checkCancellation()

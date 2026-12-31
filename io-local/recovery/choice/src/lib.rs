@@ -29,6 +29,8 @@ pub mod place {
     /// Says that recovery A is writing stock back and has to go on with it after a restart. In the
     /// sector of the record above: a package that is not right any more takes this one with it.
     pub const RESTORING: u32 = PACKAGE + 0x10;
+    /// Says which recovery copy gets the next start, once. In a sector of its own.
+    pub const TURN: u32 = 0xD4_6000;
     /// Smallest piece the flash erases.
     pub const SECTOR: u32 = 0x2000;
 }
@@ -44,6 +46,9 @@ pub const MARKS: u32 = place::SECTOR / 16;
 pub const PACKAGE_READY: [u32; 2] = [0x4B4F_5453, !0x4B4F_5453]; // "STOK"
 /// The same for "stock is being written back".
 pub const RESTORING: [u32; 2] = [0x5453_4552, !0x5453_4552]; // "REST"
+/// The stock package lies in the NAND's blocks from 465 up to here, and nowhere else: the plan
+/// checker refuses the rest, and io-local keeps its sound above it while the package is there.
+pub const PACKAGE_END_BLOCK: u32 = 657;
 
 /// Shown by whoever writes the "package checked" record: only the finished check has one.
 pub trait PackageIsRight {}
@@ -91,6 +96,13 @@ impl Copy {
         match self {
             Self::A => place::STARTS_A,
             Self::B => place::STARTS_B,
+        }
+    }
+    /// What `place::TURN` holds when this copy has the next start.
+    pub const fn turn(self) -> [u32; 2] {
+        match self {
+            Self::A => [0x414E_5254, !0x414E_5254], // "TRNA"
+            Self::B => [0x424E_5254, !0x424E_5254], // "TRNB"
         }
     }
 }
@@ -152,6 +164,11 @@ pub fn io_local_try(facts: &impl Facts) -> Option<u32> {
     (0..IO_LOCAL_LIMIT).map(|n| place::IO_LOCAL_TRIES + n * 0x200).find(|&at| blank(facts, at))
 }
 
+/// Tries used since io-local last ran well for a minute. A half-written record counts.
+pub fn io_local_tries_used(facts: &impl Facts) -> u32 {
+    (0..IO_LOCAL_LIMIT).filter(|n| !blank(facts, place::IO_LOCAL_TRIES + n * 0x200)).count() as u32
+}
+
 /// Starts of this copy since it last reported itself well, and the next unused record.
 pub fn starts(facts: &impl Facts, copy: Copy) -> (u32, Option<u32>) {
     let used = (0..MARKS).find(|n| blank(facts, copy.starts_at() + n * 16)).unwrap_or(MARKS);
@@ -166,7 +183,20 @@ pub fn restoring(facts: &impl Facts) -> bool {
     facts.word(place::RESTORING) == RESTORING[0] && facts.word(place::RESTORING + 4) == RESTORING[1]
 }
 
+/// The copy that was given the next start.
+pub fn turn(facts: &impl Facts) -> Option<Copy> {
+    [Copy::A, Copy::B].into_iter().find(|copy| [facts.word(place::TURN), facts.word(place::TURN + 4)] == copy.turn())
+}
+
 pub fn choose(facts: &mut impl Facts) -> Choice {
+    // 0. The recovery gave the next start away: one start, whatever comes of it. The record is used
+    //    up before, so a copy that does not work costs this one start and the rules below go on.
+    if !facts.writing_fails()
+        && let Some(copy) = turn(facts)
+        && facts.whole(Program::Recovery(copy))
+    {
+        return Choice::Start { program: Program::Recovery(copy), mark: Some(place::TURN) };
+    }
     // 1. io-local, while it has a try left. Without a working record it could fail for ever.
     if !facts.writing_fails()
         && let Some(mark) = io_local_try(facts)
@@ -214,6 +244,8 @@ pub enum Request {
     WriteStock,
     /// Write a new copy of the recovery program.
     Replace(Copy),
+    /// Give the other copy the next start: the way to prove a new one, and to have this one replaced.
+    StartOther,
 }
 
 /// `running` is the copy that asks; `proven` says it has reached the phone during this start.
@@ -223,8 +255,13 @@ pub fn allowed(facts: &mut impl Facts, running: Copy, proven: bool, request: Req
         Request::BackToStock => package_ready(facts),
         // Copy B lies where stock goes.
         Request::WriteStock => running == Copy::A && package_ready(facts),
-        // Never the copy that runs, and never the other one before this one is known to work.
-        Request::Replace(copy) => copy != running && proven,
+        // Never the copy that runs, and never the other one before this one is known to work, whole on
+        // the flash, and has all its starts: from the first erase on it is the only one there is.
+        // Not while stock is being written back: that goes over copy B, and is copy A's to finish.
+        Request::Replace(copy) => {
+            copy != running && proven && !restoring(facts) && starts(facts, running).0 == 0 && facts.whole(Program::Recovery(running))
+        }
+        Request::StartOther => proven && !restoring(facts) && facts.whole(Program::Recovery(running.other())),
     }
 }
 
@@ -369,6 +406,7 @@ mod tests {
         let mut areas = vec![
             (place::SWITCHER, place::SWITCHER_SIZE), (place::IO_LOCAL_TRIES, place::SECTOR), (place::STARTS_A, place::SECTOR),
             (place::STARTS_B, place::SECTOR), (place::PACKAGE, place::SECTOR), (place::FIRST_SECTOR, place::SECTOR),
+            (place::TURN, place::SECTOR),
             (0xA9_A000, 0x2000),  // the switcher of today
             (0xB5_A000, 0x96000), // the radio firmware
             (0xBF_C000, 0x4000),  // the end of the maker's program area
@@ -398,5 +436,80 @@ mod tests {
         assert!(allowed(&mut flash, Copy::A, false, Request::WriteStock));
         assert!(!allowed(&mut flash, Copy::B, true, Request::WriteStock), "it would write over itself");
         assert!(!allowed(&mut Flash::with(&[A, B]), Copy::A, true, Request::WriteStock));
+    }
+
+    #[test]
+    fn a_copy_is_not_replaced_by_one_that_could_not_take_over() {
+        for running in [Copy::A, Copy::B] {
+            let replace = Request::Replace(running.other());
+            let me = Program::Recovery(running);
+            assert!(allowed(&mut Flash::with(&[me]), running, true, replace), "the other one may be missing");
+            assert!(!allowed(&mut Flash::with(&[Program::Recovery(running.other())]), running, true, replace), "not whole on the flash");
+            let mut flash = Flash::with(&[me]);
+            flash.words.insert(running.starts_at() + 12, 0);
+            assert!(!allowed(&mut flash, running, true, replace), "a start of its own is used up");
+            for request in [replace, Request::StartOther] {
+                let mut flash = Flash::with(&[A, B]);
+                assert!(allowed(&mut flash, running, true, request));
+                assert!(!allowed(&mut flash, running, false, request));
+                flash.words.extend([(place::RESTORING, RESTORING[0]), (place::RESTORING + 4, RESTORING[1])]);
+                assert!(!allowed(&mut flash, running, true, request), "stock is being written back");
+            }
+            assert!(!allowed(&mut Flash::with(&[me, IO]), running, true, Request::StartOther));
+        }
+    }
+
+    #[test]
+    fn a_start_given_away_is_for_one_start_only() {
+        for copy in [Copy::A, Copy::B] {
+            for io_local in [false, true] {
+                let mut flash = Flash::with(if io_local { &[IO, A, B] } else { &[A, B] });
+                let usual = flash.clone().run(4);
+                flash.words.extend([(place::TURN, copy.turn()[0]), (place::TURN + 4, copy.turn()[1])]);
+                // `run` wants a blank record: this one is not, so the first start is made by hand.
+                let given = Choice::Start { program: Program::Recovery(copy), mark: Some(place::TURN) };
+                assert_eq!(choose(&mut flash), given);
+                let mut failing = Flash { failing: true, ..flash.clone() };
+                assert_eq!(choose(&mut failing), Choice::Start { program: A, mark: None }, "it cannot be used up");
+                let mut damaged = flash.clone();
+                damaged.whole.retain(|p| *p != Program::Recovery(copy));
+                assert_ne!(choose(&mut damaged), given);
+                flash.words.insert(place::TURN, 0);
+                assert_eq!(flash.run(4), usual, "and then as if it had not been");
+            }
+        }
+        for words in [[Copy::B.turn()[0], BLANK], [BLANK, Copy::B.turn()[1]], [0, Copy::B.turn()[1]], [Copy::A.turn()[0], Copy::B.turn()[1]]] {
+            let mut flash = Flash::with(&[A, B]);
+            flash.words.extend([(place::TURN, words[0]), (place::TURN + 4, words[1])]);
+            assert_eq!(turn(&flash), None);
+        }
+    }
+
+    #[test]
+    fn a_new_copy_that_never_works_hands_back_to_the_old_one() {
+        // A wrote a new B and gave it the next start. B is whole and does nothing right.
+        for package in [false, true] {
+            let mut flash = Flash::with(&[A, B]);
+            if package {
+                flash = flash.package();
+            }
+            flash.words.extend([(place::TURN, 0), (place::TURN + 4, Copy::B.turn()[1])]);
+            assert_eq!(flash.run(8), [Some(A); 8]);
+        }
+    }
+
+    #[test]
+    fn io_locals_tries_are_counted_as_the_switcher_takes_them() {
+        let mut flash = Flash::with(&[IO, A]);
+        for used in 0..3 {
+            assert_eq!(io_local_tries_used(&flash), used);
+            assert_eq!(io_local_try(&flash).is_none(), used == IO_LOCAL_LIMIT);
+            flash.run(1);
+        }
+        let mut flash = Flash::with(&[IO]);
+        flash.words.insert(place::IO_LOCAL_TRIES + 8, 0x7FFF_FFFF);
+        assert_eq!(io_local_tries_used(&flash), 1, "a half-written one counts");
+        flash.words.insert(place::IO_LOCAL_TRIES + 0x100, 0);
+        assert_eq!(io_local_tries_used(&flash), 1, "io-local's notes in the same sector do not");
     }
 }

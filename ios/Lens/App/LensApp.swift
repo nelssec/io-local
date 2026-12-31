@@ -184,6 +184,11 @@ struct RootView: View {
         .sheet(isPresented: $consent.showing, onDismiss: { UserDefaults.standard.set(true, forKey: ListeningConsent.askedKey) }) {
             ListeningConsentView().environment(\.foldSide, .whole)
         }
+        // A reply from the glasses that waited on this iPhone, tapped.
+        .sheet(item: Binding(get: { ReplyCenter.shared.finishing }, set: { ReplyCenter.shared.finishing = $0 })) {
+            FinishReplyView(reply: $0.reply)
+                .environment(\.foldSide, .whole)
+        }
         .onAppear { if !askRelay { consent.atOpening() } }
         .firstQuestions(waiting: askRelay || consent.showing)
         .onChange(of: WakeAlarms.shared.showPage, initial: true) { _, show in if show { tab = .glasses } }
@@ -232,7 +237,7 @@ struct RootView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "location.north.line.fill").foregroundStyle(Theme.signal)
                     VStack(alignment: .leading, spacing: 0) {
-                        Text("Driving to \(navigator.destination)").font(.subheadline.weight(.semibold)).lineLimit(1)
+                        Text("\(Travel.shared.mode.label) to \(navigator.destination)").font(.subheadline.weight(.semibold)).lineLimit(1)
                         if !navigator.toTurn.isEmpty {
                             Text("\(navigator.toTurn), \(navigator.instruction)").font(Theme.readout(.caption)).lineLimit(1)
                         }

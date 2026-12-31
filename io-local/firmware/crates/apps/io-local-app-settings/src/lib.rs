@@ -19,9 +19,9 @@ use io_local_anim::DefaultAnimBank;
 use io_local_app_sdk::tilt::{TiltConfig, TiltSelect, part};
 use io_local_app_sdk::{
     AppCapabilities, AppId, AppInput, IoLocalApp, SettingDelta, ShellCmd, ShellCmdQueue,
-    SystemSnapshot,
+    SystemSnapshot, step_brightness, write_brightness,
 };
-use io_local_protocol::system::WakeMode;
+use io_local_protocol::system::{EyeFit, WakeMode};
 use io_local_ui::motion::{Glide, MotionPolicy, Ms};
 use io_local_ui::{
     HitTable, MenuIcon, RectF, RenderBackend, StateHasher, StereoPainter, TextAlign, VIEWPORT_W,
@@ -29,7 +29,7 @@ use io_local_ui::{
 };
 
 /// How many rows the list has.
-pub const SETTINGS_COUNT: usize = 16;
+pub const SETTINGS_COUNT: usize = 17;
 /// How many of them are in view at once.
 pub const ROWS_IN_VIEW: usize = 4;
 
@@ -37,8 +37,6 @@ pub const ROWS_IN_VIEW: usize = 4;
 /// rows the head reaches from where it last rested (eleven rows are 40 degrees: too far).
 pub const LIST: TiltConfig = TiltConfig { deg_per_item: 4.0, dead_deg: 1.0, reach: 2 };
 
-/// Brightness for each step of the crown while its value is open (`15..=255`).
-pub const BRIGHTNESS_CROWN_STEP: i16 = 15;
 /// Parallax for each step of the crown while its value is open (`0..=160 %`).
 pub const PARALLAX_CROWN_STEP: i16 = 10;
 
@@ -90,10 +88,12 @@ pub enum SettingRow {
     ExtraMemory = 12,
     /// Which dashboard is home: the built-in one, or one of those made in Lens.
     Dashboard = 13,
+    /// "Eye fit": a page with a test pattern, to line this wearer's two pictures up.
+    EyeFit = 14,
     /// Batteries and link.
-    AboutSystem = 14,
+    AboutSystem = 15,
     /// Back to the stock firmware, after a second press.
-    StockRollback = 15,
+    StockRollback = 16,
 }
 
 /// Alias for [`SettingRow`].
@@ -126,6 +126,7 @@ impl SettingRow {
         Self::CrownFeel,
         Self::ExtraMemory,
         Self::Dashboard,
+        Self::EyeFit,
         Self::AboutSystem,
         Self::StockRollback,
     ];
@@ -157,6 +158,7 @@ impl SettingRow {
             Self::CrownFeel => "Crown",
             Self::ExtraMemory => "Extra memory",
             Self::Dashboard => "Dashboard",
+            Self::EyeFit => "Eye fit",
             Self::AboutSystem => "About",
             Self::StockRollback => "Roll Back",
         }
@@ -179,6 +181,7 @@ impl SettingRow {
             Self::CrownFeel => MenuIcon::RollBack,
             Self::ExtraMemory => MenuIcon::Apps,
             Self::Dashboard => MenuIcon::Quiet,
+            Self::EyeFit => MenuIcon::Parallax,
             Self::AboutSystem => MenuIcon::About,
             Self::StockRollback => MenuIcon::RollBack,
         }
@@ -201,7 +204,7 @@ impl SettingRow {
             | Self::Parallax
             | Self::CrownFeel
             | Self::Dashboard => RowKind::Value,
-            Self::AboutSystem | Self::StockRollback => RowKind::Other,
+            Self::EyeFit | Self::AboutSystem | Self::StockRollback => RowKind::Other,
         }
     }
 
@@ -242,6 +245,7 @@ struct Shown {
     battery_right_pct: u8,
     compass_deg: Option<u16>,
     compass_set_up: bool,
+    eyes: EyeFit,
 }
 
 impl Shown {
@@ -270,6 +274,7 @@ impl Shown {
             battery_right_pct: sys.battery_right_pct,
             compass_deg: sys.compass_deg,
             compass_set_up: sys.compass_set_up,
+            eyes: sys.eyes,
         }
     }
 }
@@ -291,10 +296,12 @@ pub struct SettingsApp {
     /// Seconds the two choices have been left alone.
     rollback_idle_s: f32,
     about_show_ble: bool,
+    /// The page of "Eye fit" is open, at the first, second or third of its values.
+    fitting: Option<u8>,
     shown: Option<Shown>,
-    /// Before the last press: the value open, Roll Back's choices open, its choice, and what
-    /// About showed. See `undo_press`.
-    before: (bool, bool, bool, bool),
+    /// Before the last press: the value open, Roll Back's choices open, its choice, what About
+    /// showed, and the page of "Eye fit". See `undo_press`.
+    before: (bool, bool, bool, bool, Option<u8>),
     /// Where the brackets are, in rows: they glide to the row chosen.
     mark: Glide,
     /// The time, in milliseconds since the app was made, for the glide.
@@ -325,8 +332,9 @@ impl SettingsApp {
             rollback_chosen: false,
             rollback_idle_s: 0.0,
             about_show_ble: false,
+            fitting: None,
             shown: None,
-            before: (false, false, false, false),
+            before: (false, false, false, false, None),
             mark: Glide::at(0.0),
             now: 0,
             part_ms: 0.0,
@@ -358,6 +366,11 @@ impl SettingsApp {
     /// Roll Back's choices are open and "Roll back" is the one chosen: a press now does it.
     pub const fn is_rollback_chosen(&self) -> bool {
         self.rollback_armed && self.rollback_chosen
+    }
+
+    /// Which value of "Eye fit" the crown turns, if its page is open.
+    pub const fn fitting(&self) -> Option<u8> {
+        self.fitting
     }
 
     /// Put Roll Back's choices away with nothing done.
@@ -411,11 +424,6 @@ impl SettingsApp {
     }
 
     #[inline]
-    pub const fn brightness_to_pct(brightness: u8) -> u8 {
-        (((brightness as u16) * 100 + 127) / 255) as u8
-    }
-
-    #[inline]
     pub fn sync_snapshot(&mut self, sys: &SystemSnapshot) {
         self.shown = Some(Shown::of(sys));
     }
@@ -437,7 +445,7 @@ impl SettingsApp {
     fn adjust(&mut self, row: SettingRow, delta: i16, sys: &SystemSnapshot, cmds: &mut ShellCmdQueue) {
         let setting = match row {
             SettingRow::Brightness => {
-                let next = (sys.brightness as i16 + delta.saturating_mul(BRIGHTNESS_CROWN_STEP)).clamp(15, 255) as u8;
+                let next = step_brightness(sys.brightness, delta);
                 (next != sys.brightness).then_some(SettingDelta::SetBrightness(next))
             }
             SettingRow::Parallax => {
@@ -494,7 +502,7 @@ impl SettingsApp {
 
     /// A press or a tap on the chosen row.
     fn press(&mut self, cmds: &mut ShellCmdQueue) {
-        self.before = (self.editing, self.rollback_armed, self.rollback_chosen, self.about_show_ble);
+        self.before = (self.editing, self.rollback_armed, self.rollback_chosen, self.about_show_ble, self.fitting);
         let setting = match self.selected_row() {
             SettingRow::LookAround => Some(SettingDelta::ToggleLookAround),
             SettingRow::HoldToOpen => Some(SettingDelta::ToggleDwellOpen),
@@ -503,6 +511,15 @@ impl SettingsApp {
             SettingRow::ExtraMemory => Some(SettingDelta::ToggleExtraMemory),
             SettingRow::LightHome => Some(SettingDelta::ToggleLightHome),
             SettingRow::DebugHud => Some(SettingDelta::ToggleDebugHud),
+            SettingRow::EyeFit => {
+                self.tilt.let_go();
+                self.fitting = match self.fitting {
+                    None => Some(0),
+                    Some(at) if at < FIT_LAST => Some(at + 1),
+                    Some(_) => None,
+                };
+                self.fitting.is_none().then_some(SettingDelta::KeepEyes)
+            }
             SettingRow::AboutSystem => {
                 self.about_show_ble = !self.about_show_ble;
                 None
@@ -545,7 +562,7 @@ impl SettingsApp {
         let on_off = |on: bool| if on { "On" } else { "Off" };
         let word = match row {
             SettingRow::Brightness => {
-                let _ = write!(out, "{}%", Self::brightness_to_pct(sys.brightness));
+                write_brightness(sys.brightness, out);
                 return;
             }
             SettingRow::Parallax => {
@@ -556,6 +573,7 @@ impl SettingsApp {
                 let _ = write!(out, "L{} R{}", sys.battery_left_pct.min(100), sys.battery_right_pct.min(100));
                 return;
             }
+            SettingRow::EyeFit => if sys.eyes == EyeFit::default() { "As it comes" } else { "Set" },
             SettingRow::Dashboard if sys.dashboard == 0 => "Built in",
             SettingRow::Dashboard => sys.dashboard_name.as_str(),
             SettingRow::AboutSystem => {
@@ -603,6 +621,33 @@ impl SettingsApp {
     }
 }
 
+/// The last of the three values of "Eye fit": its press saves them.
+const FIT_LAST: u8 = 2;
+
+/// The page of "Eye fit": the edge of what both eyes can always see, a cross in the middle, and
+/// the value the crown turns. All of it lies at one depth, so that two crosses are never meant.
+#[inline(never)]
+fn render_fit<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, at: u8, eyes: EyeFit) {
+    // Clear of the rows that an eye's picture may be moved off the display by.
+    let (left, right, top, bottom) = (3.0, VIEWPORT_W - 3.0, EyeFit::MOST as f32 + 1.0, 219.0 - EyeFit::MOST as f32);
+    painter.stroke_polyline(&[(left, top), (right, top), (right, bottom), (left, bottom)], 2.0, true, PEAK, 255);
+    let (cx, cy) = (VIEWPORT_W / 2.0, 110.0);
+    painter.stroke_line(cx - 44.0, cy, cx + 44.0, cy, 2.0, true, PEAK, 255);
+    painter.stroke_line(cx, cy - 30.0, cx, cy + 30.0, 2.0, true, PEAK, 255);
+
+    let (name, value, less, more) = match at {
+        0 => ("Left eye", eyes.left, "up", "down"),
+        1 => ("Right eye", eyes.right, "up", "down"),
+        _ => ("Side to side", eyes.closer, "apart", "closer"),
+    };
+    let mut words = String::<24>::new();
+    let way = if value == 0 { "" } else if value < 0 { less } else { more };
+    let _ = write!(words, "{name}: {} {way}", value.unsigned_abs());
+    painter.draw_text(words.trim_end(), cx, 44.0, 22, PEAK, 255, TextAlign::Center);
+    // Each press goes on to the next value, and the last one saves.
+    painter.draw_text(if at == FIT_LAST { "Press to save" } else { "Turn until you see one cross, then press" }, cx, 182.0, 16, TEXT, 255, TextAlign::Center);
+}
+
 impl IoLocalApp for SettingsApp {
     #[inline]
     fn id(&self) -> AppId {
@@ -622,14 +667,15 @@ impl IoLocalApp for SettingsApp {
         }
     }
 
-    /// Roll Back's answer cannot be taken back, and the extra memory is started by its switch.
+    /// Roll Back's answer cannot be taken back, the extra memory is started by its switch, and the
+    /// last press of "Eye fit" saves.
     /// Of the rest the shell keeps what a setting was.
-    fn press_waits(&self, _sys: &SystemSnapshot) -> bool {
-        self.rollback_armed || self.selected_row() == SettingRow::ExtraMemory
+    fn press_stays(&self, _sys: &SystemSnapshot) -> bool {
+        self.rollback_armed || self.fitting == Some(FIT_LAST) || self.selected_row() == SettingRow::ExtraMemory
     }
 
     fn undo_press(&mut self) {
-        (self.editing, self.rollback_armed, self.rollback_chosen, self.about_show_ble) = self.before;
+        (self.editing, self.rollback_armed, self.rollback_chosen, self.about_show_ble, self.fitting) = self.before;
         self.rollback_idle_s = 0.0;
     }
 
@@ -641,11 +687,13 @@ impl IoLocalApp for SettingsApp {
         self.caret = at as f32;
         self.scroll = self.first_in_view() as f32;
         self.mark.snap(at as f32);
+        self.fitting = None;
         self.editing = false;
         self.cancel_rollback();
     }
 
     fn on_exit(&mut self) {
+        self.fitting = None;
         self.editing = false;
         self.cancel_rollback();
     }
@@ -660,7 +708,19 @@ impl IoLocalApp for SettingsApp {
         self.sync_snapshot(sys);
         match input {
             AppInput::CrownRotate(steps) if steps != 0 => {
-                if self.rollback_armed {
+                if let Some(at) = self.fitting {
+                    let mut eyes = sys.eyes;
+                    let value = match at {
+                        0 => &mut eyes.left,
+                        1 => &mut eyes.right,
+                        _ => &mut eyes.closer,
+                    };
+                    let most = EyeFit::MOST as i16;
+                    *value = (*value as i16 + steps.clamp(-2 * most, 2 * most)).clamp(-most, most) as i8;
+                    if eyes != sys.eyes {
+                        let _ = cmds.push(ShellCmd::UpdateSetting(SettingDelta::SetEyes(eyes)));
+                    }
+                } else if self.rollback_armed {
                     // Down or right is "Roll back", up or left is Cancel; neither does anything yet.
                     self.rollback_chosen = steps > 0;
                     self.rollback_idle_s = 0.0;
@@ -673,7 +733,7 @@ impl IoLocalApp for SettingsApp {
             }
             AppInput::CrownPress | AppInput::TempleTap => self.press(cmds),
             AppInput::ImuMotion { pitch_deg, pitch_rate_dps, .. } => {
-                if self.editing || self.rollback_armed || sys.hold_still {
+                if self.editing || self.rollback_armed || self.fitting.is_some() || sys.hold_still {
                     self.tilt.let_go();
                     return;
                 }
@@ -734,11 +794,13 @@ impl IoLocalApp for SettingsApp {
         hasher.write_f32_quantized(self.scroll, 0.01);
         hasher.write_f32_quantized(self.mark.value(self.now), 0.01);
         hasher.write_bool(self.editing);
+        hasher.write_u8(self.fitting.map_or(u8::MAX, |at| at));
         hasher.write_bool(self.rollback_armed);
         hasher.write_bool(self.rollback_chosen);
         hasher.write_bool(self.about_show_ble);
         hasher.write_bool(self.tilt.walking());
         if let Some(shown) = self.shown {
+            hasher.write_u32(u32::from_le_bytes(shown.eyes.to_bytes()));
             hasher.write_u8(shown.wake_mode.to_u8());
             hasher.write_u8(shown.distance_preset);
             hasher.write_u8(shown.brightness);
@@ -776,6 +838,9 @@ impl IoLocalApp for SettingsApp {
         _hits: &mut HitTable<32>,
     ) {
         self.sync_snapshot(sys);
+        if let Some(at) = self.fitting {
+            return render_fit(painter, at, sys.eyes);
+        }
         let sel = self.selected_index();
         let first = self.first_in_view();
         let last_y = ROW_Y + (ROWS_IN_VIEW as f32 - 1.0) * ROW_PITCH;
@@ -860,6 +925,8 @@ impl IoLocalApp for SettingsApp {
             "On: distances as measured for this pair"
         } else if row == SettingRow::ExtraMemory {
             "64 MB for apps, about 2 mA"
+        } else if row == SettingRow::EyeFit {
+            "If you see two pictures, or one is cut off"
         } else if row == SettingRow::CrownFeel {
             "How far to turn for one step"
         } else if row.kind() == RowKind::Value {

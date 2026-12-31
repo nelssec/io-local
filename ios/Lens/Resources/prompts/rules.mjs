@@ -53,7 +53,9 @@ function bytes(text) {
 const DEFAULT_PHRASE = "Hey Claude";
 
 const CALL = /\b(?:hey|hay|hi|ok|okay)[\s,.!]+(?:claude|claud|clawd|clawed|cloud|clod|klaud|klod)\b[\s,.!?:;-]*/gi;
-const WAIT_MS = 45000;
+// The box on the glasses is up for eight seconds: time to begin, say it and have it written down, and no more, so
+// that a call nobody made does not take later talk for a question.
+const WAIT_MS = 20000;
 const MAX = 400;
 
 const wordCount = (text) => text.split(/\s+/).filter(Boolean).length;
@@ -217,7 +219,8 @@ const onlyCalled = (text, phrase) => {
 // Returns the question to answer ("" if none) and what is left waiting for the next piece.
 function wake(text, waiting, now, phrase = DEFAULT_PHRASE) {
   const heard = tidyLine(String(text || ""));
-  const said = after(heard, phrase);
+  // Where the assistant goes by no name of its own, "Hey Claude" calls it too: that is what people try.
+  const said = after(heard, phrase) ?? (phrase === "Hey Assistant" ? after(heard, DEFAULT_PHRASE) : null);
   if (said !== null) {
     const rest = tidyLine(said);
     // "Mark that" is all there is to it, and a note that has come to its end is one: neither waits for more.
@@ -280,14 +283,15 @@ const isNone = (text) => /^\s*(none\.?)?\s*$/i.test(String(text ?? ""));
 const lookupIn = (text) => (/^LOOKUP:\s*(.+)/is.exec(String(text ?? ""))?.[1] ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
 
 // What goes with the card rules: the words of the cards shown so far, the queries being looked up now, and the
-// lines heard, the new one last, each with who said it in front where that is known.
-function cardMaterial({ shown = [], looking = [], lines }) {
+// lines heard, the new ones last, each with who said it in front where that is known. `fresh` is how many are new.
+function cardMaterial({ shown = [], looking = [], lines, fresh = 1 }) {
   const list = (items) => items.map((item) => "- " + item).join("\n");
   return prompt("cards.user", {
     shown: list(shown.slice(-8)) || "(none yet)",
     looking: looking.length ? prompt("cards.looking", { queries: list(looking) }) : "",
-    earlier: lines.slice(0, -1).join("\n") || "(nothing earlier)",
-    line: lines[lines.length - 1],
+    earlier: lines.slice(0, -fresh).join("\n") || "(nothing earlier)",
+    new: fresh > 1 ? "New lines (oldest first)" : "New line",
+    line: lines.slice(-fresh).join("\n"),
   });
 }
 
@@ -472,6 +476,25 @@ function nowWords(now) {
   const days = (offsets) => offsets.map(day).join(", ");
   return `It is ${time(new Date(now))} on ${day(0)}, local time. The days before: ${days([-1, -2, -3, -4, -5, -6, -7])}. ` +
     `The days ahead: ${days([1, 2, 3, 4, 5, 6, 7])}.`;
+}
+
+// What was said before a question on the glasses' Ask page, as [{ question, answer }], oldest first, to go in front
+// of it: the last eight turns at most and 6,000 characters, or "" when it begins the conversation. The phone holds
+// the turns and sends them each time (`AskTalk` in Lens).
+const TALK_TURNS = 8;
+const TALK_MAX = 6000;
+function talkSaid(turns) {
+  let room = TALK_MAX;
+  const kept = [];
+  for (const turn of (Array.isArray(turns) ? turns : []).slice(-TALK_TURNS).reverse()) {
+    const question = clean(turn && turn.question, TALK_MAX);
+    const answer = clean(turn && turn.answer, TALK_MAX);
+    if (!question || !answer) continue;
+    room -= question.length + answer.length;
+    if (room < 0) break;
+    kept.unshift(`The wearer: ${question}\nYou: ${answer}`);
+  }
+  return kept.length ? prompt("talk.before", { turns: kept.join("\n") }) : "";
 }
 
 // Whether the words mark this moment, and with what: { note: "" } for "mark that", { note } for "note: the blue
@@ -1325,7 +1348,7 @@ const rules = {
   CARD_MAX, cardKind, fitCard, isNone, lookupIn, cardMaterial,
   TIMER_MAX, lengthSaid, timerSaid, alarmSaid,
   ANSWER_MAX, shortWhen, dueSaid, nowWords, isCapture, markSaid, withoutMark, markedAt, withoutAsides, fitAnswer, stamp,
-  sortedAs, todoOf, todoSaid, reminderIn, localStamp, reminderMaterial, whereSaid,
+  talkSaid, sortedAs, todoOf, todoSaid, reminderIn, localStamp, reminderMaterial, whereSaid,
   OWN, ownVerdict,
   SAID, TONGUES, TONGUE_KEPT, LENS, pairOf, toldTongue, seenTongue, enoughSaid, learnTongue, wrongTongue,
   sayRules, autoRules, translateRules, translateRest, translateMaterial, drawable, plainSay, sayParsed, sayCards,

@@ -16,6 +16,8 @@ final class DashboardLibrary {
     var problem: String?
     /// A file ready for the share sheet.
     var sharing: URL?
+    /// The data card being set up, counted from 0.
+    var card: Int?
     /// The page asked for a file to be chosen.
     var choosing = false
 
@@ -65,6 +67,9 @@ final class DashboardLibrary {
         case "rename": try files.rename(text("id"), to: text("name"))
         case "draft": try files.keep(draft: text("text"))
         case "getDraft": return files.draft
+        case "data":
+            guard let number = ask["card"] as? Int, (1...DataCards.count).contains(number) else { throw DashboardFiles.Problem(words: "The page asked for something Lens does not know.") }
+            card = number - 1
         case "import":
             choose(nil)
             let picked: String? = try await withCheckedThrowingContinuation { chosen = $0; choosing = true }
@@ -104,6 +109,8 @@ final class DashboardLibrary {
         day["now"] = minute(now)
         day["date"] = now.formatted(Date.FormatStyle(locale: Locale(identifier: "en_GB")).weekday(.abbreviated).day().month(.abbreviated)).replacingOccurrences(of: ",", with: "")
         if let battery = GlassesLink.shared.battery { day["bat"] = battery }
+
+        day["data"] = DataCards.shared.shown.map { $0 ?? NSNull() as Any }
 
         let feed = DashboardFeed.shared.shown
         if let battery = feed?.phoneBattery { day["phoneBat"] = battery }

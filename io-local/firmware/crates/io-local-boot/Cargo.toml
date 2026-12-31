@@ -4,7 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The starts are counted as the new boot switcher does it (`io-local/recovery`), and nothing is done to them by a
+# program that does not run from io-local's own place. Off until the owner says so. In the emulator an io-local built
+# with it also passes the tests with today's switcher (test_latch_10822.py). The recovery program always has it on.
+new-switcher = ["dep:recovery-choice"]
+
 [dependencies]
+recovery-choice = { path = "../../../recovery/choice", optional = true }
 io-local-pac.workspace = true
 io-local-hal.workspace = true
 cortex-m.workspace = true

@@ -97,6 +97,105 @@ import Foundation
         try await shows("the start") { $0[1].hasPrefix("Good evening") }
     }
 
+    await test("teleprompter: it follows the voice from a press, and the crown takes over") {
+        let places = Places()
+        let news = Task { for await place in session.prompterNews { await places.add(place) } }
+        defer { news.cancel() }
+        func told(_ what: String, _ fits: @Sendable (PrompterWire.Place?) -> Bool) async throws {
+            await responder.command("T 100")
+            for _ in 0..<40 { if fits(await places.last) { return }; try await Task.sleep(for: .milliseconds(25)) }
+            throw Failed(message: "\(what): \(String(describing: await places.last))")
+        }
+        var pace = FollowPace(slot: 1, count: 28)
+        try await desk.tell(PrompterWire.follow(1, .waits))
+        try await desk.tell(PrompterWire.follow(0, .waits))
+        try await told("asked where it is") { $0?.slot == 1 && $0?.following == false }
+        try await shows("an offer changes nothing") { $0[0].contains(" by hand ") }
+        await wearer("press")
+        try await told("a press") { $0?.following == true && $0?.word == 0 }
+        try await shows("waiting") { $0[0].contains(" waiting ") }
+        try await desk.tell(try unwrap(pace.next(hears: true, place: 23, pace: 120, at: 1)))
+        await responder.command("T 3000")
+        try await shows("the third paragraph") { $0[0].contains(" following ") && $0[1].hasPrefix("Tonight there are") }
+        await wearer("up")
+        try await told("the crown") { $0?.following == false }
+        try await desk.tell(try unwrap(pace.next(hears: true, place: 4, pace: 120, at: 2)))
+        await responder.command("T 2000")
+        try await shows("by hand") { $0[0].contains(" by hand ") && !$0[1].hasPrefix("Good evening") }
+        // Picked in Lens; and the pause of listening is said there.
+        try await desk.tell(PrompterWire.follow(1, .begin))
+        try await told("from Lens") { $0?.following == true }
+        try await desk.tell(PrompterWire.follow(1, .paused))
+        try await told("paused") { $0?.following == false }
+        // Left, the phone hears of it, so that it need not go on listening for the script.
+        try await desk.tell(PrompterWire.follow(1, .begin))
+        try await told("again") { $0?.following == true }
+        await wearer("long")
+        try await told("left") { $0?.slot == 0 }
+    }
+
+    await test("teleprompter: line by line, the next line comes when this one has been said and never before") {
+        try await desk.show(1, run: false)
+        await responder.command("T 500")
+        try await shows("open") { $0[0].hasPrefix("Prompter open=1 by hand") }
+        // It opens where it was left.
+        try await session.postHosted([PrompterWire.place(1, word: 0)])
+        await responder.command("T 2000")
+        try await shows("the start") { $0[1].hasPrefix("Good evening") }
+        var pace = FollowPace(slot: 1, count: 28, lines: true)
+        try await desk.tell(PrompterWire.follow(1, .begin, lines: true))
+        try await shows("the first line") { $0[0].contains(" waiting ") && $0[1].hasPrefix("Good evening") }
+        try await desk.tell(try unwrap(pace.next(hears: true, place: 2, pace: 200, at: 1)))
+        await responder.command("T 20000")
+        try await shows("two words of it") { $0[1].hasPrefix("Good evening") }
+        try await desk.run(true)
+        await responder.command("T 9000")
+        try await shows("told to scroll") { !$0[0].contains("scrolling") && $0[1].hasPrefix("Good evening") }
+        try await desk.tell(PrompterWire.follow(1, .begin, lines: true))
+        try await desk.tell(try unwrap(pace.next(hears: true, place: 23, pace: 200, at: 2)))
+        await responder.command("T 2000")
+        try await shows("further on") { $0[1].hasPrefix("Tonight there are") }
+        await wearer("press")
+        try await desk.tell(try unwrap(pace.next(hears: true, place: 2, pace: 200, at: 3)))
+        await responder.command("T 2000")
+        try await shows("paused") { $0[0].contains(" by hand ") && $0[1].hasPrefix("Tonight there are") }
+        await wearer("long")
+    }
+
+    await test("teleprompter: line by line, nothing is sent ahead of the voice, and a rest once the word before it is there") {
+        var pace = FollowPace(slot: 1, count: 50, lines: true)
+        func bytes(_ data: Data?) -> [UInt8]? { data.map { [UInt8]($0) } }
+        try expect(pace.rests(at: 0) == nil, "nothing was heard")
+        try expect(bytes(pace.next(hears: true, place: 5, pace: 240, at: 1)) == [1, 7, 8, 1, 0x82, 5, 0, 240], "no word ahead")
+        try expect(pace.rests(at: 1.1) == nil, "too soon")
+        try expect(bytes(pace.rests(at: 2)) == [1, 7, 8, 1, 0x86, 5, 0, 0], "a rest")
+        try expect(pace.next(hears: true, place: 5, pace: 240, at: 3) == nil, "nothing new")
+        try expect(bytes(pace.next(hears: false, place: 5, pace: 240, at: 4)) == [1, 7, 8, 1, 0x81, 5, 0, 240], "waiting")
+        var scrolling = FollowPace(slot: 1, count: 50)
+        _ = scrolling.next(hears: true, place: 5, pace: nil, at: 1)
+        try expect(scrolling.rests(at: 5) == nil, "the scrolling page has no use for it")
+    }
+
+    await test("teleprompter: the voice's place is sent three times a second at most, only when it changed, and back only for a line read again") {
+        var pace = FollowPace(slot: 2, count: 50)
+        func bytes(_ data: Data?) -> [UInt8]? { data.map { [UInt8]($0) } }
+        try expect(bytes(pace.next(hears: false, place: 0, pace: nil, at: 0)) == [1, 7, 8, 2, 1, 0, 0, 0], "waiting")
+        try expect(pace.next(hears: false, place: 0, pace: nil, at: 5) == nil, "said again")
+        try expect(bytes(pace.next(hears: true, place: 3, pace: nil, at: 6)) == [1, 7, 8, 2, 2, 3, 0, 0], "the first word")
+        try expect(pace.next(hears: true, place: 4, pace: nil, at: 6.2) == nil, "too soon")
+        // At 120 a minute that is two words.
+        try expect(bytes(pace.next(hears: true, place: 5, pace: 120, at: 6.4)) == [1, 7, 8, 2, 2, 7, 0, 120], "two words ahead")
+        try expect(pace.next(hears: true, place: 5, pace: 60, at: 7) == nil, "slower, and never back for it")
+        try expect(bytes(pace.next(hears: true, place: 1, pace: 120, at: 8)) == [1, 7, 8, 2, 2, 1, 0, 120], "read again")
+        try expect(bytes(pace.next(hears: true, place: 50, pace: 240, at: 9)) == [1, 7, 8, 2, 2, 50, 0, 240], "no further than the end")
+        pace.moved(to: 10)
+        try expect(bytes(pace.next(hears: true, place: 10, pace: nil, at: 10)) == [1, 7, 8, 2, 2, 10, 0, 0], "moved by hand")
+        var sent = 0
+        var busy = FollowPace(slot: 1, count: 1_000)
+        for tick in 0..<200 where busy.next(hears: true, place: tick, pace: 200, at: Double(tick) * 0.05) != nil { sent += 1 }
+        try expect(sent <= 30, "\(sent) in ten seconds")
+    }
+
     await test("teleprompter: the scripts are there after a restart, and are picked and read without the phone") {
         _ = try await desk.send(try ready("Second", long(3_000, 5)), in: 0)
         await responder.command("D start")
@@ -159,4 +258,14 @@ import Foundation
         try await refused("too long") { try files.save(ScriptFiles.Script(name: "x", text: String(repeating: "a", count: ScriptFiles.maxLetters + 1))) }
     }
     await wearer("home")
+}
+
+private actor Places {
+    private(set) var last: PrompterWire.Place?
+    func add(_ place: PrompterWire.Place) { last = place }
+}
+
+private func unwrap(_ data: Data?) throws -> Data {
+    guard let data else { throw Failed(message: "nothing to send") }
+    return data
 }

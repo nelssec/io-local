@@ -492,14 +492,13 @@
     <div class="stage-meta">
       <span id="view-label">SINGLE-EYE 2× CRISP (540×220 L8 → 1080×440)</span>
       <div class="overlays">
-        <span class="tag hidden" id="tag-qp">QUICK PANEL</span>
         <span class="tag hidden" id="tag-ptr">IMU POINTER</span>
         <span class="tag hidden" id="tag-toast">TOAST</span>
         <span class="tag hidden" id="tag-handoff">PHONE HANDOFF</span>
       </div>
     </div>
 
-    <div class="viewport-wrap" id="viewport-wrap" title="Scroll=Crown, Click=Press, Double-Click=Quick Panel, Move=IMU">
+    <div class="viewport-wrap" id="viewport-wrap" title="Scroll=Crown, Click=Press, Double-Click=two presses, Move=IMU">
       <canvas id="waveguide" width="540" height="220" class="bloom"></canvas>
       <div class="eye-labels" id="eye-labels">
         <span>LEFT EYE (+1.0)</span>
@@ -512,7 +511,7 @@
       <div>
         <span class="kbd">Wheel</span> Crown ±1 ·
         <span class="kbd">Click</span> Press ·
-        <span class="kbd">DblClick</span>/<span class="kbd">Q</span> Quick Panel ·
+        <span class="kbd">DblClick</span>/<span class="kbd">Q</span> Two presses ·
         <span class="kbd">Hold Space</span> 0.85s Exit Ring ·
         <span class="kbd">T</span> Temple ·
         <span class="kbd">W</span> Wake ·
@@ -538,7 +537,7 @@
         <button class="grow" onclick="sendInput('crown_rotate', 1)">↻ Crown +1</button>
       </div>
       <div class="btn-row">
-        <button class="grow" onclick="sendInput('crown_double_click')">⊞ Quick Panel (DblClick)</button>
+        <button class="grow" onclick="sendInput('crown_double_click')">●● Two presses (DblClick)</button>
         <button class="grow primary" id="btn-hold">◎ Hold 0.85s Exit Ring</button>
       </div>
       <div class="btn-row">
@@ -640,7 +639,6 @@
   const sleepChip = document.getElementById('sleep-chip');
   const imuReadout = document.getElementById('imu-readout');
 
-  const tagQp = document.getElementById('tag-qp');
   const tagPtr = document.getElementById('tag-ptr');
   const tagToast = document.getElementById('tag-toast');
   const tagHandoff = document.getElementById('tag-handoff');
@@ -691,7 +689,6 @@
   let forceFullNext = true;
 
   let curApp = 'Hub';
-  let curQuickPanel = false;
   let curPointerActive = false;
   let imuYaw = 0.0;
   let imuPitch = 0.0;
@@ -764,7 +761,6 @@
     const sleepMs = headers.get('X-Sleep-Ms') || '--';
     const bright = headers.get('X-Brightness');
     const hasTtf = headers.get('X-Has-Ttf') === '1';
-    const qp = headers.get('X-Quick-Panel') === '1';
     const ptr = headers.get('X-Pointer-Active') === '1';
     const toast = headers.get('X-Toast-Visible') === '1';
     const handoff = headers.get('X-Handoff') === '1';
@@ -775,7 +771,6 @@
     const lastOut = headers.get('X-Last-Outbound') || 'None';
 
     curApp = app;
-    curQuickPanel = qp;
     curPointerActive = ptr;
 
     tickStamps.push(now);
@@ -816,7 +811,6 @@
     }
     sleepChip.innerHTML = `Sched Sleep: <strong>${sleepMs} ms</strong>`;
 
-    tagQp.classList.toggle('hidden', !qp);
     tagPtr.classList.toggle('hidden', !ptr);
     tagToast.classList.toggle('hidden', !toast);
     tagHandoff.classList.toggle('hidden', !handoff);
@@ -935,7 +929,7 @@
     };
 
     if (settleTimer) clearTimeout(settleTimer);
-    if (curApp === 'Hub' && !curQuickPanel) {
+    if (curApp === 'Hub') {
       settleTimer = setTimeout(() => {
         sendInput('imu', imuYaw.toFixed(2), imuPitch.toFixed(2), imuRoll.toFixed(2));
       }, 75);
@@ -949,7 +943,7 @@
     if (delta !== 0) sendInput('crown_rotate', delta);
   }, { passive: false });
 
-  // Left click = Crown Short Press, Double-Click = Quick Panel (cleanly disambiguated)
+  // Left click = Crown Short Press, Double-Click = two presses (cleanly disambiguated)
   let clickTimer = null;
   viewportWrap.addEventListener('click', (e) => {
     if (e.button !== 0) return;

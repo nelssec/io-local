@@ -8,6 +8,14 @@
 //! - **Scrolling**: the text goes by itself at so many words a minute. A step of the crown is ten more
 //!   or fewer. **By hand** (paused, and how a script opens): a step of the crown is one line. A press
 //!   goes from one to the other, a tap goes back a paragraph in either.
+//! - **Following the voice**, while the phone offers it ([`Follow`]): the text keeps the word being said
+//!   on the line to read, moves on at the wearer's own pace between two words from the phone, and
+//!   stands still when none come. A turn or a press of the crown is by hand again, and stays so until
+//!   the next press, which then follows instead of scrolling.
+//! - **One line at a time**, if the phone asks for that when it offers to follow: the line to say is
+//!   large and alone, with the one after it small below. It gives way to the next only once it has been
+//!   said, never by the clock. A turn is a line either way and following goes on from there; a press
+//!   pauses. Without the phone, a press is the next line.
 //! - Nothing jumps. The page has a place it is to be at ([`PrompterApp::to`]), which scrolling moves
 //!   evenly and a step, a tap or a word from the phone moves at once; what is drawn follows that
 //!   through a filter, so starts, stops, changes of speed and moves of any length all glide. This is
@@ -27,7 +35,7 @@ use io_local_anim::{DefaultAnimBank, clamp};
 use io_local_app_sdk::tilt::part;
 use io_local_app_sdk::{AppCapabilities, AppId, AppInput, IoLocalApp, ShellCmd, ShellCmdQueue, SystemSnapshot};
 use io_local_layout::link::Keep;
-use io_local_protocol::{AppPayload, PrompterMessage, PrompterWhere};
+use io_local_protocol::{AppPayload, Follow, PrompterMessage, PrompterWhere};
 use io_local_ui::{
     HitTable, MenuIcon, RenderBackend, StateHasher, StereoPainter, TextAlign, VIEWPORT_CX, draw_menu_icon, draw_round_brackets, luma,
 };
@@ -62,6 +70,18 @@ const SPEED_SHOWN_MS: u32 = 2_000;
 const LEAD_MS: u32 = 3_000;
 /// By hand, the display stays on this long after the last thing done.
 const HAND_AWAKE_MS: u32 = 180_000;
+/// How gently the text goes after the voice: a skipped sentence takes a little over a second.
+const VOICE_TAU_S: f32 = 0.3;
+/// One line at a time: its size, where its one or two rows are, and the line after it.
+const BIG: u8 = 40;
+const BIG_Y: f32 = 84.0;
+const BIG_ROW: f32 = 48.0;
+const AFTER_Y: f32 = 164.0;
+const AFTER: u8 = 20;
+/// The text goes on at the wearer's pace for this long after a word from the phone.
+const VOICE_ON_MS: u32 = 1_000;
+/// After a tap, words the phone sent before it knew of that are passed over.
+const TAP_MS: u32 = 1_000;
 /// The display was off, or the glasses busy, for longer than this: scrolling does not go on by itself.
 const AWAY_MS: u32 = 2_000;
 
@@ -109,7 +129,7 @@ pub struct PrompterApp {
     /// Opened where it was left, and nothing done since.
     resumed: bool,
     /// How things were before the last input, if that was a press.
-    before: (Phase, bool, f32),
+    before: (Phase, bool, f32, bool),
     pressed: bool,
     front: bool,
     /// The phone wants this script open (1 to 8; 0 none), and running or not.
@@ -118,6 +138,37 @@ pub struct PrompterApp {
     tell: bool,
     /// The speed is not the one that is kept.
     keep_speed: bool,
+    voice: Voice,
+}
+
+/// Following the wearer's voice, as things stand for the open script.
+#[derive(Debug, Clone, Copy)]
+struct Voice {
+    /// The phone can follow, or cannot because listening is paused.
+    can: bool,
+    paused: bool,
+    /// One line at a time.
+    lines: bool,
+    /// The phone is out of reach.
+    away: bool,
+    /// The page follows, and the phone hears the script being read.
+    on: bool,
+    hears: bool,
+    /// Where the voice is, as [`PrompterApp::to`], when the phone said so, and at how many words a minute.
+    aim: f32,
+    /// The last word from the phone. The page may be a little past it by then, and waits there: it goes
+    /// back only when the phone does, which is when something is read again.
+    word: u16,
+    back: bool,
+    at: u32,
+    pace: u8,
+    tap_until: Option<u32>,
+    /// The phone still has to be told that the script was closed.
+    left: bool,
+}
+
+impl Voice {
+    const NONE: Self = Self { can: false, paused: false, lines: false, away: false, on: false, hears: false, aim: 0.0, word: 0, back: false, at: 0, pace: 0, tap_until: None, left: false };
 }
 
 impl Default for PrompterApp {
@@ -151,13 +202,14 @@ impl PrompterApp {
             speed_until: None,
             lead_until: None,
             resumed: false,
-            before: (Phase::List, false, 0.0),
+            before: (Phase::List, false, 0.0, false),
             pressed: false,
             front: false,
             wanted: 0,
             wanted_run: false,
             tell: false,
             keep_speed: false,
+            voice: Voice::NONE,
         }
     }
 
@@ -169,6 +221,11 @@ impl PrompterApp {
 
     pub fn running(&self) -> bool {
         self.running
+    }
+
+    /// It follows the wearer's voice, and hears it now.
+    pub fn following(&self) -> Option<bool> {
+        self.voice.on.then_some(self.voice.hears)
     }
 
     pub fn wpm(&self) -> u16 {
@@ -194,6 +251,12 @@ impl PrompterApp {
     /// The names in the list and which one is chosen.
     pub fn listed(&self) -> impl Iterator<Item = (&str, bool)> {
         self.list.scripts.iter().zip(0u8..).filter(|(script, _)| script.len > 0).map(|(script, slot)| (script.name.as_str(), slot == self.selected))
+    }
+
+    /// Once after a script the phone followed, or could have, was closed: what to tell it. The page
+    /// itself has no way to by then.
+    pub fn farewell(&mut self) -> Option<PrompterWhere> {
+        core::mem::take(&mut self.voice.left).then_some(PrompterWhere { slot: 0, running: false, ended: false, following: false, wpm: self.wpm, word: 0 })
     }
 
     // --- The scripts --------------------------------------------------------------------------
@@ -289,6 +352,7 @@ impl PrompterApp {
 
     fn open(&mut self, slot: u8) {
         self.stop();
+        self.mute();
         self.lead_until = None;
         self.speed_until = None;
         self.touched = self.now;
@@ -302,6 +366,7 @@ impl PrompterApp {
 
     fn to_list(&mut self) {
         self.phase = Phase::List;
+        self.mute();
         self.running = false;
         self.lead_until = None;
         self.len = 0;
@@ -333,11 +398,13 @@ impl PrompterApp {
     // --- The page -----------------------------------------------------------------------------
 
     /// The line the page is going to.
+    #[inline(never)]
     fn goal(&self) -> usize {
         (self.to as usize).min(self.lines.len().saturating_sub(1))
     }
 
     /// The line drawn as the one to read: in the gap between two paragraphs, the one after it.
+    #[inline(never)]
     fn reading(&self) -> usize {
         self.spoken((self.at.max(0.0) as usize).min(self.lines.len().saturating_sub(1)))
     }
@@ -359,6 +426,7 @@ impl PrompterApp {
         line
     }
 
+    #[inline(never)]
     fn end(&self) -> f32 {
         self.lines.len() as f32 - 0.5
     }
@@ -369,7 +437,8 @@ impl PrompterApp {
 
     /// Letters a second: a word is five and a space.
     fn pace(&self) -> f32 {
-        self.wpm as f32 * 0.1
+        let wpm = if self.voice.on && self.voice.pace != 0 { self.voice.pace as u16 } else { self.wpm };
+        wpm as f32 * 0.1
     }
 
     fn weight(&self, line: usize) -> u32 {
@@ -390,6 +459,7 @@ impl PrompterApp {
     }
 
     /// Goes to the middle of a line.
+    #[inline(never)]
     fn go(&mut self, line: usize) {
         self.to = (line as f32 + 0.5).min(self.end()).max(0.5);
     }
@@ -398,7 +468,9 @@ impl PrompterApp {
     fn run(&mut self, on: bool) {
         self.lead_until = None;
         self.speed_until = None;
-        if on && !self.ended() {
+        self.voice.on = false;
+        // One line at a time, nothing goes by the clock.
+        if on && !self.ended() && !self.voice.lines {
             self.running = true;
         } else {
             self.stop();
@@ -411,14 +483,138 @@ impl PrompterApp {
         self.text().get(..self.lines.start(line)).unwrap_or("").split_ascii_whitespace().count() as u16
     }
 
-    /// The page glides to the word: to its line, as far into it as the word is.
-    fn place(&mut self, word: u16) {
+    /// Where a word is: in its line, as far into it as the word is.
+    fn place(&self, word: u16) -> Option<f32> {
         let text = self.text();
-        let Some(word) = text.split_ascii_whitespace().nth(word as usize) else { return };
+        let word = text.split_ascii_whitespace().nth(word as usize)?;
         let at = word.as_ptr() as usize - text.as_ptr() as usize;
         let line = self.lines.of(at);
         let part = (at - self.lines.start(line)) as f32 / self.weight(line) as f32;
-        self.to = clamp(line as f32 + part.min(0.99), 0.5, self.end().max(0.5));
+        Some(clamp(line as f32 + part.min(0.99), 0.5, self.end().max(0.5)))
+    }
+
+    // --- The voice ----------------------------------------------------------------------------
+
+    /// The script is closed: nothing is followed, and nothing on offer until the phone says so again.
+    #[inline(never)]
+    fn mute(&mut self) {
+        self.voice = Voice { left: self.voice.left || self.voice.can, ..Voice::NONE };
+    }
+
+    /// The page follows from where it is.
+    fn follow(&mut self) {
+        self.running = false;
+        (self.lead_until, self.speed_until) = (None, None);
+        self.voice = Voice { can: true, on: true, lines: self.voice.lines, aim: self.to, ..Voice::NONE };
+        self.tell = true;
+    }
+
+    #[inline(never)]
+    fn step(&mut self, lines: i16) {
+        self.go(self.along(self.spoken(self.goal()), lines));
+    }
+
+    /// The wearer went elsewhere by hand: the phone is told, and following goes on from there.
+    #[inline(never)]
+    fn went(&mut self) {
+        self.tell = true;
+        if self.voice.on {
+            self.voice = Voice { aim: self.to, word: 0, back: false, hears: false, tap_until: Some(self.now.wrapping_add(TAP_MS)), ..self.voice };
+        }
+    }
+
+    /// What the phone says of the open script.
+    fn heard(&mut self, how: Follow, lines: bool, word: u16, pace: u8) {
+        let was = self.voice.on;
+        self.voice.lines = lines;
+        if lines && (self.running || self.lead_until.is_some()) {
+            self.run(false);
+        }
+        self.voice.can = !matches!(how, Follow::Off | Follow::Paused);
+        self.voice.paused = how == Follow::Paused;
+        self.voice.hears = matches!(how, Follow::Hears | Follow::Rests);
+        match how {
+            Follow::Waits => {}
+            Follow::Begin if was => {}
+            Follow::Begin => self.follow(),
+            Follow::Hears | Follow::Rests if was && lines => {
+                self.touched = self.now;
+                // The same word again moves nothing: the wearer may be on the next line by a rest or by hand.
+                if self.voice.tap_until.is_none() && (word != self.voice.word || how == Follow::Rests) {
+                    self.voice.word = word;
+                    self.say_line(word, how == Follow::Rests);
+                }
+            }
+            Follow::Hears if was => {
+                self.touched = self.now;
+                if self.voice.tap_until.is_none() {
+                    self.voice.aim = self.place(word).unwrap_or(self.end());
+                    self.voice.back = word < self.voice.word;
+                    self.voice.word = word;
+                    self.voice.pace = pace.min(FASTEST.min(255) as u8);
+                    self.voice.at = self.now;
+                }
+            }
+            Follow::Hears | Follow::Rests => {}
+            Follow::Off | Follow::Paused | Follow::Done => {
+                self.voice.on = false;
+                self.tell |= was;
+            }
+        }
+    }
+
+    /// One line at a time: the line of the word that is said next. That is the next line only when the
+    /// last word of this one has been said, or all but that one of three or more and the wearer rests.
+    fn say_line(&mut self, word: u16, rests: bool) {
+        let Some(at) = self.place(word) else { return self.go(self.lines.len()) };
+        let mut line = at as usize;
+        if rests {
+            if line != self.goal() {
+                return;
+            }
+            let next = self.along(line, 1);
+            if word + 1 == self.word_at(next) && word >= self.word_at(line) + 2 {
+                line = next;
+            }
+        }
+        self.go(line);
+        self.voice.aim = self.to;
+    }
+
+    /// The voice is ahead of the page, or still on its way.
+    fn gliding(&self) -> bool {
+        self.voice.on && (self.on_its_way() || libm::fabsf(self.to_go()) > 0.01)
+    }
+
+    /// Lines from where the page is to be to where the voice is.
+    #[inline(never)]
+    fn to_go(&self) -> f32 {
+        let lines = self.voice.aim - self.to;
+        if self.voice.back { lines } else { lines.max(0.0) }
+    }
+
+    fn on_its_way(&self) -> bool {
+        self.voice.hears && self.voice.pace != 0 && self.voice.aim < self.end() && self.now.wrapping_sub(self.voice.at) < VOICE_ON_MS
+    }
+
+    /// What the bottom line says of it, if anything.
+    #[inline(never)]
+    fn sign(&self) -> Option<&'static str> {
+        Some(match self.voice {
+            Voice { on: true, away: true, lines: true, .. } => "Phone away",
+            Voice { on: true, away: true, .. } => "Phone away  \u{b7}  turn: by hand",
+            Voice { on: true, hears: true, .. } => "Following your voice",
+            Voice { on: true, .. } => "Waiting for your voice",
+            _ if self.running || self.ended() || self.lead_until.is_some() => return None,
+            Voice { paused: true, lines: true, .. } => "Listening is paused  \u{b7}  press: next line",
+            Voice { lines: true, can: true, away: false, .. } => "Paused  \u{b7}  press: go on",
+            Voice { lines: true, .. } => "By hand  \u{b7}  press: next line",
+            Voice { paused: true, .. } => "Listening is paused  \u{b7}  press: scroll",
+            Voice { can: true, away: true, .. } => return None,
+            Voice { can: true, .. } if self.resumed => "Press: follow  \u{b7}  tap: from the start",
+            Voice { can: true, .. } => "By hand  \u{b7}  press: follow my voice",
+            _ => return None,
+        })
     }
 
     /// Pixels a second that the page is moving at now.
@@ -441,11 +637,11 @@ impl PrompterApp {
         }
         let until = |at: Option<u32>| at.map(|at| at.wrapping_sub(self.now).clamp(16, 1_000));
         let speed = self.px_per_s();
-        let moving = (speed > 0.5 || self.running).then(|| {
+        let moving = (speed > 0.5 || self.running || self.gliding()).then(|| {
             let step = if self.running && speed > TWO_PX_FROM { 2.0 } else { 1.0 };
             clamp(step * 1_000.0 / speed.max(1.0), FRAME_MS, 100.0) as u32
         });
-        [moving, until(self.speed_until), until(self.lead_until)].into_iter().flatten().min()
+        [moving, until(self.speed_until), until(self.lead_until), until(self.voice.tap_until)].into_iter().flatten().min()
     }
 
     fn seconds(&self, script_len: u16) -> u32 {
@@ -489,6 +685,34 @@ impl PrompterApp {
         p.draw_text("Press: open  \u{b7}  hold: dashboard", VIEWPORT_CX, HINT_Y, 16, luma::TEXT, 255, TextAlign::Center);
     }
 
+    /// The line to say, in one row or two, and the one after it. While the page goes from one line to
+    /// another the first fades out upwards and the next comes from below.
+    fn render_line<B: RenderBackend>(&self, p: &mut StereoPainter<'_, B>, shift: f32) {
+        let line = self.reading();
+        let off = if self.lines.is_blank(self.at as usize) { -0.5 } else { self.at - line as f32 - 0.5 };
+        let light = clamp(1.0 - 1.8 * libm::fabsf(off), 0.0, 1.0);
+        let y = BIG_Y + shift - off * 24.0;
+        let words = self.words_of(line);
+        // Broken at the last space that lets the first row fit; one long word is set as on the page.
+        let (mut first, mut rest, mut size) = (words, "", BIG);
+        while p.measure_text(first, size).0 > RIGHT - LEFT {
+            let Some(at) = first.bytes().rposition(|letter| letter == b' ') else {
+                (first, rest, size) = (words, "", SIZE);
+                break;
+            };
+            (first, rest) = (words.get(..at).unwrap_or(words), words.get(at + 1..).unwrap_or(""));
+        }
+        let up = if rest.is_empty() { 0.0 } else { BIG_ROW * 0.5 };
+        let after = self.along(line, 1);
+        let after = if after == line || shift >= 24.0 { "" } else { self.words_of(after) };
+        for (row, y, size, full) in [(first, y - up, size, luma::BRIGHT), (rest, y + up, size, luma::BRIGHT), (after, y + AFTER_Y - BIG_Y, AFTER, luma::DIM)] {
+            let tone = (full as f32 * light) as u8;
+            if tone >= luma::FAINT / 2 {
+                p.draw_text(row, LEFT, y, size, tone, 255, TextAlign::Left);
+            }
+        }
+    }
+
     fn render_page<B: RenderBackend>(&self, p: &mut StereoPainter<'_, B>, covered: f32) {
         // Under a banner the page moves down by as much as the banner would hide of the line to read.
         let shift = (covered + 24.0 - READ_Y).max(0.0);
@@ -497,8 +721,12 @@ impl PrompterApp {
         let reading = self.reading();
         // The last fifth of a line hands the brightness on to the next.
         let on = clamp((self.at - reading as f32 - 0.8) * 5.0, 0.0, 1.0);
+        if self.voice.lines {
+            self.render_line(p, shift);
+        }
         let mut ahead = 0;
-        for line in reading.saturating_sub(3)..(reading + 6).min(self.lines.len()) {
+        let shown = if self.voice.lines { 0 } else { self.lines.len() };
+        for line in reading.saturating_sub(3)..(reading + 6).min(shown) {
             if self.lines.is_blank(line) {
                 continue;
             }
@@ -527,6 +755,8 @@ impl PrompterApp {
         } else if self.speed_until.is_some() {
             let _ = write!(said, "Scrolling  \u{b7}  {} words a minute", self.wpm);
             said.as_str()
+        } else if let Some(sign) = self.sign() {
+            sign
         } else if self.running {
             "Scrolling"
         } else if self.ended() {
@@ -562,18 +792,23 @@ impl IoLocalApp for PrompterApp {
     }
 
     /// Everything a press does here can be taken back.
-    fn press_waits(&self, _sys: &SystemSnapshot) -> bool {
+    fn press_stays(&self, _sys: &SystemSnapshot) -> bool {
         false
     }
 
     fn undo_press(&mut self) {
-        let (phase, running, to) = self.before;
+        let (phase, running, to, followed) = self.before;
         if !core::mem::take(&mut self.pressed) {
             return;
         }
         if phase == Phase::Page && self.phase == Phase::Page {
             self.to = to;
             self.running = running;
+            if followed {
+                self.follow();
+            } else {
+                self.voice.on = false;
+            }
             self.tell = true;
         } else {
             self.to_list();
@@ -605,7 +840,7 @@ impl IoLocalApp for PrompterApp {
     fn on_input(&mut self, input: AppInput, sys: &SystemSnapshot, _anim: &mut DefaultAnimBank, _cmds: &mut ShellCmdQueue) {
         self.now = sys.now_ms;
         self.touched = self.now;
-        self.before = (self.phase, self.running, self.to);
+        self.before = (self.phase, self.running, self.to, self.voice.on);
         self.pressed = input == AppInput::CrownPress;
         match (self.phase, input) {
             (Phase::List, AppInput::CrownRotate(steps)) => self.choose(steps),
@@ -618,11 +853,23 @@ impl IoLocalApp for PrompterApp {
             }
             (Phase::Page, AppInput::CrownRotate(steps)) => {
                 self.lead_until = None;
-                self.go(self.along(self.spoken(self.goal()), steps));
+                self.step(steps);
+                // One line at a time, following goes on from the line turned to.
+                if self.voice.on && self.voice.lines {
+                    self.went();
+                } else {
+                    self.tell |= core::mem::take(&mut self.voice.on);
+                }
             }
+            // By hand from here, where it is.
+            (Phase::Page, AppInput::CrownPress) if self.voice.on => self.run(false),
             (Phase::Page, AppInput::CrownPress) => {
                 if self.ended() && !self.running {
                     self.go(0);
+                } else if self.voice.can && sys.ble_connected && !self.running && self.lead_until.is_none() {
+                    self.follow();
+                } else if self.voice.lines {
+                    self.step(1);
                 } else {
                     self.run(!self.running && self.lead_until.is_none());
                 }
@@ -630,7 +877,7 @@ impl IoLocalApp for PrompterApp {
             (Phase::Page, AppInput::TempleTap) => {
                 let line = if self.resumed { 0 } else { self.lines.back(self.goal()) };
                 self.go(line);
-                self.tell = true;
+                self.went();
             }
             _ => return,
         }
@@ -659,8 +906,15 @@ impl IoLocalApp for PrompterApp {
             PrompterMessage::Place { slot, word } if self.open_slot() == Some(slot) => {
                 self.touched = sys.now_ms;
                 self.resumed = false;
-                self.place(word);
+                if let Some(to) = self.place(word) {
+                    (self.to, self.voice.aim) = (to, to);
+                }
                 self.count();
+            }
+            PrompterMessage::Follow { slot: 0, .. } if self.open_slot().is_some() => self.tell = true,
+            PrompterMessage::Follow { slot, how, lines, word, pace } if self.open_slot() == Some(slot) => {
+                self.now = sys.now_ms;
+                self.heard(how, lines, word, pace);
             }
             _ => {}
         }
@@ -670,6 +924,7 @@ impl IoLocalApp for PrompterApp {
         self.now = sys.now_ms;
         let away = self.now.wrapping_sub(self.ticked) > AWAY_MS;
         self.ticked = self.now;
+        self.voice.away = !sys.ble_connected;
         if self.phase != Phase::Page {
             return;
         }
@@ -677,6 +932,9 @@ impl IoLocalApp for PrompterApp {
         if past(&self.speed_until) {
             self.speed_until = None;
             self.tell = true;
+        }
+        if past(&self.voice.tap_until) {
+            self.voice.tap_until = None;
         }
         if past(&self.lead_until) {
             self.run(true);
@@ -688,8 +946,7 @@ impl IoLocalApp for PrompterApp {
         while left > 0.0 {
             let dt = left.min(0.02);
             left -= dt;
-            // The quick panel lies over the page: the text waits under it.
-            if self.running && !sys.panel_open {
+            if self.running {
                 let line = self.goal();
                 self.to += dt * self.pace() / self.weight(line) as f32;
                 if self.to >= self.end() {
@@ -698,10 +955,18 @@ impl IoLocalApp for PrompterApp {
                     self.run(false);
                 }
             }
+            if self.voice.on {
+                if self.on_its_way() {
+                    let line = (self.voice.aim as usize).min(self.lines.len().saturating_sub(1));
+                    self.voice.aim = (self.voice.aim + dt * self.pace() / self.weight(line) as f32).min(self.end());
+                }
+                let lines = self.to_go();
+                self.to += if libm::fabsf(lines) < 0.01 { lines } else { lines * part(dt, VOICE_TAU_S) };
+            }
             self.mid += (self.to - self.mid) * part(dt, TAU_S);
             self.at += (self.mid - self.at) * part(dt, TAU_S);
         }
-        if !self.running && libm::fabsf(self.to - self.mid) + libm::fabsf(self.mid - self.at) < 0.01 {
+        if !self.running && !self.gliding() && libm::fabsf(self.to - self.mid) + libm::fabsf(self.mid - self.at) < 0.01 {
             (self.mid, self.at) = (self.to, self.to);
         }
         self.count();
@@ -710,6 +975,7 @@ impl IoLocalApp for PrompterApp {
                 slot: self.slot + 1,
                 running: self.running,
                 ended: self.ended(),
+                following: self.voice.on,
                 wpm: self.wpm,
                 word: self.word_at(self.goal()),
             }));
@@ -731,6 +997,8 @@ impl IoLocalApp for PrompterApp {
                 hasher.write_u8(103 + self.running as u8 + 2 * self.ended() as u8 + 4 * self.resumed as u8);
                 hasher.write_u8(self.lead_until.map_or(0, |at| at.wrapping_sub(self.now).div_ceil(1_000) as u8));
                 hasher.write_u16(self.speed_until.map_or(0, |_| self.wpm));
+                let Voice { can, paused, lines, on, hears, away, .. } = self.voice;
+                hasher.write_u8(can as u8 | (paused as u8) << 1 | (on as u8) << 2 | (hears as u8) << 3 | (away as u8) << 4 | (lines as u8) << 5);
                 hasher.write_str(left_words(self.seconds_left()).as_str());
             }
         }

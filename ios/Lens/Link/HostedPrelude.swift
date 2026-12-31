@@ -222,7 +222,7 @@ enum HostedPrelude {
   const iolocal = {
     version: 1, width: 540, height: 220, app: { id: meta.id, name: meta.name, version: meta.version },
     on(name, work) {
-      if (!['turn', 'press', 'pause', 'resume', 'stop', 'settings'].includes(name)) throw new Error('There is no event "' + name + '".');
+      if (!['turn', 'press', 'pause', 'resume', 'stop', 'settings', 'offer', 'action'].includes(name)) throw new Error('There is no event "' + name + '".');
       handlers[name] = work;
     },
     draw, measure, wrap, storage,
@@ -231,12 +231,36 @@ enum HostedPrelude {
       get: (key) => (Object.hasOwn(filled.values, key) ? filled.values[key] : null),
       all: () => ({ ...filled.values }),
       get missing() { return [...filled.missing]; },
+      // Entries for a field of the manifest with "from": "app", and a line for one of its cards.
+      offer(key, items) {
+        if (!Array.isArray(items)) throw new TypeError('offer() needs a list.');
+        call('offer', stringify({ key: String(key), items: items.map((item) => {
+          if (typeof item === 'string') return { value: item };
+          const { value, label, detail, group, icon } = item || {};
+          return { value, label, detail, group, icon };
+        }) }));
+      },
+      status(key, line) {
+        const { text, tone } = line || {};
+        call('status', stringify({ key: String(key), text: text === undefined ? '' : String(text), tone }));
+      },
     }),
     close() { call('close'); },
   };
   if (reach) iolocal.fetch = reach;
   if (meta.calendar) {
     iolocal.calendar = { next: (count) => parse(call('calendar', '', count === undefined ? 3 : count)).map((e) => ({ title: e.title, start: new Date(e.start), end: new Date(e.end) })) };
+  }
+  if (meta.notice) {
+    iolocal.notice = Object.freeze({
+      at(when, text) {
+        const at = Number(when);
+        if (!(at > 0 && at < 1e14)) throw new TypeError('That is not a time.');
+        call('notice', stringify({ at, text: String(text) }));
+      },
+      onConnect(text) { call('notice', stringify({ text: String(text) })); },
+      cancel() { call('notice', ''); },
+    });
   }
   G.iolocal = Object.freeze(iolocal);
 
@@ -361,6 +385,13 @@ enum HostedPrelude {
     pause() { tell('pause'); },
     resume() { tell('resume'); },
     stop() { tell('stop'); },
+    // Something the form on the phone asks for; the app may take its time over it.
+    errand(_, text) {
+      const { what, key } = parse(text);
+      const done = (went, value) => { call('done', value === undefined || value === null ? '' : words(value).slice(0, 500), went ? 1 : 0); };
+      if (!handlers[what]) return done(false, 'The app has nothing that does this.');
+      Promise.resolve().then(() => handlers[what](key)).then((value) => done(true, value), (error) => done(false, error));
+    },
     settings(_, text) { filled = parse(text); tell('settings', iolocal.settings.all()); },
     fire(id) {
       const timer = running.get(id);

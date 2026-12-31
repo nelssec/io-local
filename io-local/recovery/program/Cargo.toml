@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "The recovery program: radio, charger, NAND, the package check, a new io-local, stock written back"
+description = "The recovery program: radio, charger, NAND, the package check, a new io-local, the other recovery copy, stock written back"
 
 [lib]
 test = false
@@ -24,12 +24,13 @@ test = false
 
 # Parts, so that tools/sizes.py can count them one by one. The program is all of them.
 [features]
-default = ["restore", "radio", "update"]
+default = ["restore", "radio", "update", "replace"]
 nand = ["dep:recovery-package", "dep:recovery-plan", "dep:io-local-storage"]
 restore = ["nand", "charger", "dep:recovery-restore"]
 charger = ["dep:io-local-sensors"]
 radio = ["dep:io-local-bt", "dep:embassy-futures"]
 update = ["radio"]
+replace = ["update", "charger", "dep:recovery-plan", "dep:recovery-restore"]
 log-codes = ["io-local-hal/log-codes"]
 
 [dependencies]
@@ -38,7 +39,7 @@ recovery-chip = { path = "../chip" }
 recovery-package = { path = "../package", optional = true }
 recovery-plan = { path = "../plan", optional = true }
 recovery-restore = { path = "../restore", optional = true }
-io-local-boot = { path = "../../firmware/crates/io-local-boot" }
+io-local-boot = { path = "../../firmware/crates/io-local-boot", features = ["new-switcher"] }
 io-local-hal = { path = "../../firmware/crates/io-local-hal" }
 io-local-pac = { path = "../../firmware/crates/io-local-pac" }
 io-local-storage = { path = "../../firmware/crates/io-local-storage", optional = true }

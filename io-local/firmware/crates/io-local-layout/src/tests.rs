@@ -69,7 +69,7 @@ fn read_all(bytes: &[u8]) {
 #[test]
 fn the_golden_layouts_are_taken_and_read() {
     let all = golden();
-    assert_eq!(all.len(), 10);
+    assert_eq!(all.len(), 11);
     for (name, crc, bytes) in &all {
         assert_eq!(crc32(bytes), *crc, "{name}");
         let layout = check(bytes).unwrap_or_else(|refused| panic!("{name}: {refused:?}"));
@@ -102,15 +102,18 @@ fn a_layout_can_be_renamed_and_nothing_else_changes() {
 }
 
 #[test]
-fn music_is_for_version_2_and_only_a_layout_about_it_asks_for_it() {
+fn music_is_for_version_2_and_data_cards_for_3_and_only_a_layout_with_them_asks_for_it() {
     for (name, _, mut bytes) in golden() {
-        let music = name == "music-parts";
-        assert_eq!((bytes[2], check(&bytes).unwrap().follows_music()), (1 + music as u8, music), "{name}");
-        // The other version: more than is needed is fine, less is not.
-        bytes[2] = 3 - bytes[2];
-        assert_eq!(check(&bytes).map(|_| ()).map_err(|refused| refused.why), if music { Err(Why::Version) } else { Ok(()) }, "{name}");
-        bytes[2] = 3;
-        assert!(check(&bytes).is_err());
+        let (music, data) = (name == "music-parts", name == "data-parts");
+        let needs = if data { 3 } else { 1 + music as u8 };
+        let layout = check(&bytes).unwrap();
+        assert_eq!((bytes[2], layout.follows_music(), layout.has_data()), (needs, music, data), "{name}");
+        // Another version: more than is needed is fine, less is not.
+        for version in 0..=4 {
+            bytes[2] = version;
+            let good = version >= needs && version <= VERSION;
+            assert_eq!(check(&bytes).map(|_| ()).map_err(|refused| refused.why), if good { Ok(()) } else { Err(Why::Version) }, "{name} as {version}");
+        }
     }
 }
 
@@ -157,7 +160,7 @@ fn damaged(dice: &mut Dice, all: &[Vec<u8>]) -> Vec<u8> {
         }
         5 if conditions > 0 => {
             let at = conditions_at + dice.next(8 * conditions);
-            bytes[at] = dice.pick(&[0, 1, 2, 3, 4, 5, 6, 7, 10, 12, 15, 23, 32, 50, 52, 96, 100, 110, 120, 124, 255]);
+            bytes[at] = dice.pick(&[0, 1, 2, 3, 4, 5, 6, 7, 10, 12, 15, 23, 32, 50, 52, 96, 100, 110, 120, 124, 130, 255]);
         }
         // One byte of a widget, to a likely value.
         6 | 7 => {
@@ -166,11 +169,11 @@ fn damaged(dice: &mut Dice, all: &[Vec<u8>]) -> Vec<u8> {
         }
         // A widget made up afresh, mostly of what its kind can have.
         _ => {
-            let kind = 1 + dice.next(18);
-            let known = [1, 2, 10, 11, 12, 15, 20, 23, 30, 32, 40, 50, 52, 60, 90, 96, 100, 101, 102, 103, 110, 111, 120, 124, 125];
+            let kind = 1 + dice.next(19);
+            let known = [1, 2, 10, 11, 12, 15, 20, 23, 30, 32, 40, 50, 52, 60, 90, 96, 100, 101, 102, 103, 110, 111, 120, 124, 125, 130, 132];
             let size = dice.next(3);
             let rows = dice.next(6);
-            let sized = matches!(kind, 1 | 9 | 16 | 18);
+            let sized = matches!(kind, 1 | 9 | 16 | 18 | 19);
             let shows = dice.next(2);
             let high = match kind {
                 1 | 9 | 18 => LINE[size] as usize * rows,
@@ -185,6 +188,7 @@ fn damaged(dice: &mut Dice, all: &[Vec<u8>]) -> Vec<u8> {
                 12 => 23 + dice.next(43),
                 13 => 88,
                 15 => 24,
+                19 => 20 + LINE[size] as usize,
                 _ => 52,
             };
             let wide = if matches!(kind, 5 | 8) && dice.next(8) > 0 { high } else { 10 + dice.next(420) };
@@ -216,15 +220,15 @@ fn damaged(dice: &mut Dice, all: &[Vec<u8>]) -> Vec<u8> {
                 _ => 1 + dice.next(2) as u8,
             };
             let icon = dice.pick(&[0, 1, 2, 9, 17, 18, 63, 64]);
-            // Music is for version 2 alone.
+            // Music is from version 2 on, data cards from 3.
             if dice.next(4) > 0 {
-                bytes[2] = 1 + (kind == 18 || field >= 120) as u8;
+                bytes[2] = if kind == 19 { 3 } else { 1 + (kind == 18 || field >= 120) as u8 };
             }
             let extra = dice.pick(&[0, 1, 2, 11, 12, 34, 100, 255]);
             let when = if dice.next(4) == 0 { dice.next(conditions + 1) as u8 } else { 0xFF };
             let new = [
                 kind as u8, style, x as u8, (x >> 8) as u8, y as u8, high as u8, wide as u8, (wide >> 8) as u8, text,
-                odd(dice, matches!(kind, 3 | 4 | 7..=10), field), when,
+                odd(dice, matches!(kind, 3 | 4 | 7..=10 | 19), field), when,
                 odd(dice, matches!(kind, 1 | 9 | 10 | 16..=18), press),
                 odd(dice, matches!(kind, 1 | 5), icon), flags,
                 odd(dice, matches!(kind, 1 | 9 | 10 | 16 | 18), rows as u8),

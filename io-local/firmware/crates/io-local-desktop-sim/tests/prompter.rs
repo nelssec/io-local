@@ -49,7 +49,7 @@ fn the_menu_opens_it_and_a_long_press_leaves() {
         shell.handle_input(input, apps);
         (0..30).for_each(|_| shell.tick(0.02, apps));
     };
-    for one in [ShellInput::CrownShortPress, ShellInput::CrownRotate(-2), ShellInput::CrownShortPress] {
+    for one in [ShellInput::CrownShortPress, ShellInput::CrownRotate(-3), ShellInput::CrownShortPress] {
         input(&mut shell, &mut apps, one);
     }
     assert_eq!(shell.active_app(), AppId::Prompter);
@@ -64,7 +64,9 @@ fn the_menu_opens_it_and_a_long_press_leaves() {
 fn the_phone_opens_it_from_the_dashboard_and_it_begins_by_itself() {
     use io_local_app_prompter::desk::{self, Desk, PAGE};
     use io_local_layout::link::{Info, Keep, NotKept};
-    use io_local_protocol::{AppPayload, PrompterMessage};
+    use io_local_protocol::alerts::{AlertKind, banner_id};
+    use io_local_protocol::notify::{NotificationToast, NotifyAppKind, NotifyMessage};
+    use io_local_protocol::{AppPayload, Follow, PrompterMessage};
     #[derive(Default)]
     struct Table(std::collections::BTreeMap<u8, Vec<u8>>);
     impl Keep for Table {
@@ -118,4 +120,32 @@ fn the_phone_opens_it_from_the_dashboard_and_it_begins_by_itself() {
     assert_eq!((apps.prompter.open_slot(), apps.prompter.running()), (Some(1), false));
     go(&mut shell, &mut apps, 3_000);
     assert!(apps.prompter.running() && shell.should_power_display());
+
+    // It follows the voice line by line, and a message of the phone comes: a turn is still a line of the
+    // script and does not open the message. A press puts the banner away, and the next one pauses at once.
+    let turn = |shell: &mut IoLocalShell, apps: &mut IoLocalAppSet, steps| {
+        shell.handle_input(ShellInput::CrownTurnBegins, apps);
+        shell.handle_input(ShellInput::CrownRotate(steps), apps);
+    };
+    shell.system_mut().ble_connected = true;
+    let follow = |how, word| AppPayload::Prompter(PrompterMessage::Follow { slot: 1, how, lines: true, word, pace: 0 });
+    shell.on_app_payload(&AppPayload::Prompter(PrompterMessage::Place { slot: 1, word: 0 }), &mut apps);
+    shell.on_app_payload(&follow(Follow::Begin, 0), &mut apps);
+    go(&mut shell, &mut apps, 1_000);
+    assert_eq!((apps.prompter.following(), apps.prompter.line().0), (Some(false), 0));
+    let toast = NotificationToast { id: banner_id(7, AlertKind::Other), app: NotifyAppKind::Generic, ttl_ms: 5_000, sender: "Priya".try_into().unwrap(), preview: "Ten minutes".try_into().unwrap(), icon_16x16: None };
+    shell.on_notify_message(NotifyMessage::Toast(toast));
+    go(&mut shell, &mut apps, 300);
+    assert!(shell.toast().is_presenting());
+    turn(&mut shell, &mut apps, 1);
+    go(&mut shell, &mut apps, 1_200);
+    assert_eq!((shell.active_app(), apps.prompter.line().0, apps.prompter.following()), (AppId::Prompter, 1, Some(false)));
+    shell.on_app_payload(&follow(Follow::Hears, 14), &mut apps);
+    go(&mut shell, &mut apps, 1_200);
+    assert!(apps.prompter.line().0 > 1 && shell.toast().is_presenting(), "the voice goes on under it");
+    shell.handle_input(ShellInput::CrownShortPress, &mut apps);
+    assert!(!shell.toast().is_presenting() && apps.prompter.following() == Some(true));
+    go(&mut shell, &mut apps, 1_000);
+    shell.handle_input(ShellInput::CrownShortPress, &mut apps);
+    assert_eq!(apps.prompter.following(), None);
 }

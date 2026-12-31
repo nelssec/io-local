@@ -141,9 +141,9 @@ fn end(why: Why) {
     tell(Some(why));
 }
 
-/// From the display's loop with nothing being drawn: `fb` holds the picture the left eye is
-/// shown, or is about to be; `drew`: it is a new one. The time this took, in microseconds.
-pub fn offer(fb: &Gray4Canvas, drew: bool) -> u32 {
+/// From the display's loop with nothing being drawn: `fb` holds the picture an eye is shown, or
+/// is about to be, moved `down` for that eye (undone here); `drew`: it is a new one. The time this took, in microseconds.
+pub fn offer(fb: &Gray4Canvas, down: i8, drew: bool) -> u32 {
     if !on() {
         return 0;
     }
@@ -153,7 +153,7 @@ pub fn offer(fb: &Gray4Canvas, drew: bool) -> u32 {
         if drew {
             mirror.drew();
         }
-        let picture = Picture { bytes: fb.as_bytes(), first: MARGIN_LEFT_BYTES, stride: STRIDE };
+        let picture = Picture { bytes: fb.as_bytes(), first: MARGIN_LEFT_BYTES, stride: STRIDE, down };
         mirror.make(frame, now_ms(), picture, || took() >= MAKE_US)
     })
     .unwrap_or(false);

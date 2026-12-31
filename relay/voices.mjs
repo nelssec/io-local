@@ -494,7 +494,7 @@ export function attribute(text, segments, turns, { timed: placed = false } = {})
 // Starts the thread that holds the models. `ready` is false until they are loaded, and stays false when they
 // are missing or will not load; the relay then works as it did before there were voices.
 export function listener({ vad, speaker, threads = 2, log = console.log } = {}) {
-  const ears = { ready: false, speech: async () => null, prints: async () => null };
+  const ears = { ready: false, speech: async () => null, again: async () => null, prints: async () => null };
   if (!vad || !speaker || !fs.existsSync(vad) || !fs.existsSync(speaker)) {
     log("voices: off, the models are not installed (run relay/fetch-voice-models.sh)");
     return ears;
@@ -553,6 +553,8 @@ export function listener({ vad, speaker, threads = 2, log = console.log } = {}) 
   };
   // Where somebody speaks in a 16 kHz mono WAV, as [[start, end], ...] in seconds.
   ears.speech = async (wav) => (await ask("speech", wav))?.spans ?? null;
+  // The same at a second look, for a recording with none: under the rumble of a car or the wind there may be some.
+  ears.again = async (wav) => (await ask("again", wav))?.spans ?? null;
   // One voiceprint for each group of stretches, or null for a group too short to make one from.
   ears.prints = async (wav, groups) => (groups.length ? (await ask("prints", wav, groups))?.prints ?? null : []);
   start();

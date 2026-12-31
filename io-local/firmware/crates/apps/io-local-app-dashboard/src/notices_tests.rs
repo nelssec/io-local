@@ -138,12 +138,12 @@ fn a_press_opens_one_in_full_and_a_press_goes_back_to_it_in_the_list() {
     let lines = glasses.body();
     assert_eq!(lines.len(), 5);
     assert_eq!(lines[..4].join(" ").trim(), long);
-    assert_eq!((lines[4].as_str(), glasses.footer().as_str()), ("[Back]  Clear", "Press: back - turn: what the phone can do"));
+    assert_eq!((lines[4].as_str(), glasses.footer().as_str()), ("[Back]  Clear  Remove from the list", "Press: back - turn: what the phone can do"));
     glasses.press();
     assert_eq!((glasses.app.view(), glasses.body()[1].as_str()), (View::Notices, "> Messages - Dana - now"));
     // Taken back, when it was the first of two presses.
     let sys = glasses.sys.clone();
-    assert!(!glasses.app.press_waits(&sys));
+    assert!(!glasses.app.press_stays(&sys));
     glasses.press();
     glasses.app.undo_press();
     assert_eq!(glasses.app.view(), View::Notices);
@@ -153,20 +153,19 @@ fn a_press_opens_one_in_full_and_a_press_goes_back_to_it_in_the_list() {
 fn a_button_is_chosen_with_the_crown_and_pressed_once() {
     let mut glasses = list(&[Seen { positive: "Answer", negative: "Decline", ..said(7, "Dana", "Incoming call") }]);
     glasses.press();
-    assert_eq!(glasses.options(), "[Back]  Decline  Answer");
+    assert_eq!(glasses.options(), "[Back]  Decline  Answer  Remove from the list");
     glasses.down();
     glasses.down();
-    glasses.down();
-    assert_eq!((glasses.options().as_str(), glasses.footer().as_str()), ("Back  Decline  [Answer]", "Press: do it on the phone"));
+    assert_eq!((glasses.options().as_str(), glasses.footer().as_str()), ("Back  Decline  [Answer]  Remove from the list", "Press: do it on the phone"));
     let sys = glasses.sys.clone();
-    assert!(glasses.app.press_waits(&sys), "it cannot be taken back");
+    assert!(glasses.app.press_stays(&sys), "it cannot be taken back");
     assert_eq!(glasses.press_button(), Some((7, true)));
     assert_eq!(glasses.options(), "Sent to the phone: Answer");
     assert_eq!(glasses.press_button(), None, "once");
     // The phone would not: it can be tried again.
     from_phone(FromPhone::Acted { uid: 7, taken: false });
     glasses.rest(100);
-    assert_eq!((glasses.options().as_str(), glasses.footer().as_str()), ("Back  Decline  [Answer]", "The phone did not take it."));
+    assert_eq!((glasses.options().as_str(), glasses.footer().as_str()), ("Back  Decline  [Answer]  Remove from the list", "The phone did not take it."));
     glasses.up();
     assert_eq!(glasses.press_button(), Some((7, false)));
     from_phone(FromPhone::Acted { uid: 7, taken: true });
@@ -180,11 +179,11 @@ fn without_the_phone_there_are_no_buttons() {
     let mut glasses = list(&[said(1, "Jo", "Hello")]);
     glasses.press();
     glasses.down();
-    assert_eq!(glasses.options(), "Back  [Clear]");
+    assert_eq!(glasses.options(), "Back  [Clear]  Remove from the list");
     from_phone(FromPhone::Lost);
     glasses.rest(100);
     // One is not left under the crown to be pressed on nothing.
-    assert_eq!((glasses.options().as_str(), glasses.footer().as_str()), ("[Back]", "Press: back"));
+    assert_eq!((glasses.options().as_str(), glasses.footer().as_str()), ("[Back]  Remove from the list", "Press: back - turn: remove it"));
     glasses.press();
     assert_eq!(glasses.app.view(), View::Notices);
 }
@@ -220,6 +219,98 @@ fn a_long_press_clears_the_list_and_the_next_one_goes_home() {
     assert!(!glasses.app.held());
     let sys = glasses.sys.clone();
     assert!(glasses.app.go_home(&sys, &mut ShellCmdQueue::new()));
+}
+
+#[test]
+fn one_that_was_read_is_removed_here_and_the_phone_is_told_nothing() {
+    let mut glasses = list(&[said(1, "Jo", "one"), said(2, "Jo", "two"), said(3, "Jo", "three")]);
+    glasses.down();
+    glasses.press();
+    glasses.down();
+    glasses.down();
+    glasses.down();
+    assert_eq!((glasses.options().as_str(), glasses.footer().as_str()), ("Back  Clear  [Remove from the list]", "Press: remove it here, not on the phone"));
+    let sys = glasses.sys.clone();
+    assert!(glasses.app.press_stays(&sys), "it cannot be taken back");
+    let mut cmds = ShellCmdQueue::new();
+    glasses.app.on_input(AppInput::CrownPress, &sys, &mut glasses.anim, &mut cmds);
+    assert!(cmds.is_empty(), "nothing goes to the phone");
+    assert_eq!((kept(), glasses.app.view()), (vec!["three", "one"], View::Notices));
+    // The one after it is under the crown.
+    assert_eq!((glasses.body()[1].as_str(), glasses.footer().as_str()), ("> Messages - Jo - now", "Removed here. The phone keeps its own."));
+    assert_eq!(glasses.body()[2], "one");
+    // What the phone says of it now is about nothing that is kept.
+    from_phone(FromPhone::Gone(2));
+    assert_eq!(kept(), ["three", "one"]);
+    // The last one, with no phone there, leaves an empty list.
+    from_phone(FromPhone::Lost);
+    for _ in 0..2 {
+        glasses.press();
+        glasses.down();
+        assert_eq!(glasses.options(), "Back  [Remove from the list]");
+        glasses.press();
+    }
+    assert!(kept().is_empty());
+    assert_eq!(glasses.body(), ["Nothing from your phone yet."]);
+}
+
+#[test]
+fn removing_one_leaves_the_count_of_new_ones_right() {
+    let mut glasses = list(&[said(1, "Jo", "one"), said(2, "Jo", "two")]);
+    came(3, "Jo", "three");
+    came(4, "Jo", "four");
+    assert_eq!(board().unread(), 2);
+    let serial = |body: &str| board().notices().iter().find(|notice| notice.body == body).unwrap().serial;
+    board_mut().remove_notice(serial("one"));
+    assert_eq!(board().unread(), 2, "that one was read");
+    board_mut().remove_notice(serial("four"));
+    assert_eq!((board().unread(), kept()), (1, vec!["three", "two"]));
+    board_mut().remove_notice(999);
+    assert_eq!(board().unread(), 1);
+    glasses.rest(100);
+    assert_eq!(glasses.body()[1], "> Messages - Jo - now");
+}
+
+#[test]
+fn clear_all_is_below_the_last_one_and_asks_once() {
+    let mut glasses = list(&[said(1, "Jo", "one"), said(2, "Jo", "two")]);
+    glasses.down();
+    assert_eq!(glasses.body(), ["  Messages - Jo - now", "> Messages - Jo - now", "one", "  Clear all"]);
+    glasses.down();
+    glasses.down();
+    assert_eq!(glasses.body(), ["  Messages - Jo - now", "  Messages - Jo - now", "> Clear all"]);
+    glasses.press();
+    assert_eq!((glasses.body()[2].as_str(), kept().len()), ("> Press again to clear", 2));
+    // The first press was the first of two quick ones: as if it had not been.
+    glasses.app.undo_press();
+    assert_eq!(glasses.body()[2], "> Clear all");
+    // Turned away from, it asks anew.
+    glasses.press();
+    glasses.up();
+    assert_eq!(glasses.body()[1], "> Messages - Jo - now");
+    glasses.down();
+    assert_eq!(glasses.body()[2], "> Clear all");
+    glasses.press();
+    // One that has not been seen is not cleared with the rest unasked.
+    came(3, "Jo", "three");
+    glasses.press();
+    assert_eq!((glasses.body()[3].as_str(), kept().len()), ("> Press again to clear", 3));
+    let sys = glasses.sys.clone();
+    assert!(glasses.app.press_stays(&sys), "it cannot be taken back");
+    glasses.press();
+    assert_eq!((kept().len(), board().unread(), glasses.app.view()), (0, 0, View::Notices));
+    assert_eq!(glasses.footer(), "Cleared here. The phone keeps its own.");
+}
+
+#[test]
+fn the_chosen_option_is_whole_on_the_line_whatever_the_buttons_are_called() {
+    let mut glasses = list(&[Seen { positive: "Mark as answered", negative: "Remind me later!", ..said(7, "Dana", "Hello") }]);
+    glasses.press();
+    for _ in 0..3 {
+        glasses.down();
+    }
+    let options = glasses.options();
+    assert!(options.ends_with("[Remove from the list]"), "{options}");
 }
 
 #[test]

@@ -12,6 +12,11 @@ struct AskPrompts: Sendable {
     var ask: String { prompt("ask") }
     func ask(_ question: String, place: String) -> String { prompt("ask.user", ["question": .string(question), "where": .string(place)]) }
 
+    /// How to answer in a conversation, after the prompt of whatever answers.
+    var talk: String { prompt("talk") }
+    /// What was said before, in front of the question; "" when nothing was.
+    func before(_ turns: JSONValue) -> String { rules.text("talkSaid", turns) }
+
     /// Which kind of thing was said, by the tool it reaches for.
     var sort: String { prompt("ask.sort") }
     func sort(_ question: String, _ now: Date) -> String { prompt("ask.sort.user", ["now": .string(time(now)), "question": .string(question)]) }

@@ -7,6 +7,10 @@ struct NavFrame: Sendable, Equatable {
     var pose = ""
     var route = ""
     var roads: [String] = []
+    /// Places on the map (`MapMarks`).
+    var marks = ""
+    /// The glasses show no map, but the speed and the bends of the road ahead (`BendFinder`): these. The map is then not sent.
+    var bends: String?
 
     static let off = NavFrame()
 }
@@ -52,8 +56,10 @@ enum NavMap {
         return String(format: "%02x%02x", x, y)
     }
 
-    static func pose(_ place: Place, heading: Double, anchor: Place) -> String {
+    /// Without a heading its two bytes are 0: the map with no route is then drawn north up.
+    static func pose(_ place: Place, heading: Double?, anchor: Place) -> String {
         let d = metres(place, from: anchor)
+        guard let heading else { return (hex(d.east, d.north) ?? "8080") + "0000" }
         let radians = heading * .pi / 180
         let signed = { (value: Double) in UInt8(bitPattern: Int8((value * 127).rounded())) }
         return (hex(d.east, d.north) ?? "8080") + String(format: "%02x%02x", signed(cos(radians)), signed(sin(radians)))
@@ -119,21 +125,29 @@ enum NavMap {
     /// only on foot, the bearing of the way to go, degrees from true north; the glasses set it
     /// against the way the head faces and turn their arrow to it. It is a seventh part, which
     /// glasses that do not know it leave unread; the instruction gives up four bytes for it so
-    /// that the whole still fits the 240 the glasses keep.
+    /// that the whole still fits the 240 the glasses keep. `travel` (`Travel.words`) is an eighth, for
+    /// which it gives up some more; `soon`, a ninth, has the glasses put a banner up for the turn.
     static func text(
         toTurn: Double, instruction: String, remaining: Double, seconds: Double, arrival: String,
-        then: String, destination: String, imperial: Bool, walking: Double? = nil
+        then: String, destination: String, imperial: Bool, walking: Double? = nil, travel: String = "", soon: Bool = false, exact: String = ""
     ) -> String {
         let minutes = max(1, Int((seconds / 60).rounded()))
         let totals = "\(length(remaining, imperial: imperial)) - \(minutes) min - ETA \(arrival)"
         var next = then
         if next.lowercased().hasPrefix("turn ") { next = String(next.dropFirst(5)) }
         var parts = [
-            (length(toTurn, imperial: imperial), 12), (instruction, walking == nil ? 96 : 92), (totals, 40), (next, 48),
+            (length(toTurn, imperial: imperial), 12), (instruction, travel.isEmpty ? (walking == nil ? 96 : 92) : exact.isEmpty ? 83 : 79), (totals, 40), (next, 48),
             (destination.isEmpty ? "" : "to " + destination, 28), (turn(instruction), 10),
         ]
         if let walking, walking.isFinite {
             parts.append(("\((Int(walking.rounded()) % 360 + 360) % 360)", 3))
+        }
+        if !travel.isEmpty {
+            if parts.count == 6 { parts.append(("", 0)) }
+            parts.append((travel, 9))
+            if soon || !exact.isEmpty { parts.append((soon ? "1" : "", 1)) }
+            // A tenth: the turn more exactly than the sixth, which older firmware knows.
+            if !exact.isEmpty { parts.append((exact, 3)) }
         }
         return parts.map { GlassesWire.text($0.0, bytes: $0.1) }.joined(separator: GlassesWire.separator)
     }
@@ -141,26 +155,9 @@ enum NavMap {
     /// The words beside the map while there is no route to follow from here: what is the matter,
     /// and where the wearer was going, with a ring in place of an arrow. The map goes on moving, with
     /// the old route on it.
-    static func offRoute(_ words: String, destination: String) -> String {
-        [("", 12), (words, 96), ("", 40), ("", 48), (destination.isEmpty ? "" : "to " + destination, 28), ("arrive", 10)]
+    static func offRoute(_ words: String, destination: String, travel: String = "") -> String {
+        ([("", 12), (words, 96), ("", 40), ("", 48), (destination.isEmpty ? "" : "to " + destination, 28), ("arrive", 10)] + (travel.isEmpty ? [] : [("", 0), (travel, 9)]))
             .map { GlassesWire.text($0.0, bytes: $0.1) }.joined(separator: GlassesWire.separator)
-    }
-
-    /// Telling walking from riding, from the phone's speed alone. On foot until a speed no
-    /// walker reaches is seen; after that, in a vehicle until three minutes have passed without
-    /// one (a car stands at lights, a walker does not do 20 km/h).
-    struct OnFoot: Equatable, Sendable {
-        static let vehicle = 6.0
-        static let walker = 2.7
-        static let calm = 180.0
-        private var rodeAt: Double?
-
-        /// `speed` in m/s (below zero: not known), `time` in seconds on any clock.
-        mutating func walking(speed: Double, time: Double) -> Bool {
-            if speed >= Self.vehicle { rodeAt = time }
-            if let rodeAt, time - rodeAt < Self.calm, time >= rodeAt { return false }
-            return speed < Self.walker
-        }
     }
 
     /// The bearing to walk: towards the route `ahead` metres on from the nearest place on it,

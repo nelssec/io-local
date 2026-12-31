@@ -33,6 +33,7 @@ final class ProactiveCards {
                 settle()
                 keeper.forget()
                 problem = nil
+                stopAsking()
             }
             PhoneMicrophone.shared.cardsSwitched()
             // One switch: on keeps the day as well, off stops keeping it.
@@ -97,6 +98,22 @@ final class ProactiveCards {
         }
         waiting = []
         settle()
+        stopAsking()
+    }
+
+    /// The glasses were folded, or the link to them ended: there is nobody to show a card to. The relay goes on, and what
+    /// it makes goes with the next sentence.
+    func glassesGone() { asks.end() }
+
+    /// Nothing more is waited for, and the relay makes nothing of the talk under way.
+    private func stopAsking() {
+        questions = []
+        if let id = asks.end() { stopTurn(id) }
+    }
+
+    private func stopTurn(_ id: String) {
+        guard let relay = Relay.current else { return }
+        Task { try? await relay.stopTurn(id) }
     }
 
     /// The last card that came up, and when.
@@ -143,6 +160,31 @@ final class ProactiveCards {
         send: { kept, sound in try await ProactiveCards.sendKept(kept, sound) },
         say: { ProactiveCards.shared.relay($0) })
 
+    /// The numbers of spoken questions that have no answer yet.
+    @ObservationIgnored private var questions: Set<String> = []
+    /// The line the relay also sends for the last call, for a Lens that has no box for it.
+    @ObservationIgnored private var instead: String?
+
+    /// What a sentence left to be finished, fetched once it is there.
+    @ObservationIgnored private lazy var asks = makeAsks()
+
+    private func makeAsks() -> LaterAsks<Relay.Proactive> {
+        LaterAsks(
+            ask: { id in
+                guard let brain = Brain.current else { throw RelayError.badURL }
+                return try await brain.proactiveLater(id)
+            },
+            show: { [weak self] in self?.show($0) },
+            came: { [weak self] id, reply in
+                // Whatever has come, the box does not go on saying "Thinking...".
+                guard self?.questions.remove(id) != nil, reply?.card ?? "" == "", reply?.pushes ?? [] == [] else { return }
+                MeetingRecorder.shared.post("No answer came. Ask again.")
+            },
+            awake: { GlassesEars.shared.waitsForAnswer($0) },
+            again: { ($0 as? RelayError)?.isTemporary == true },
+            pause: { try? await Task.sleep(for: .seconds($0)) })
+    }
+
     private init() {
         // Once this is made: what an earlier run of Lens could not send goes now.
         Task { @MainActor in _ = ProactiveCards.shared.keeper.count }
@@ -185,6 +227,8 @@ final class ProactiveCards {
     func sentence(_ audio: Data, own: String? = nil) {
         // One that began before a pause ended holds words said during it.
         guard on, mayKeep, !ListeningPause.shared.touchedSentence else { return }
+        // A script being read aloud is not talk: no card, and not the day's text either.
+        if VoiceFollow.shared.holdsBack { return }
         count += 1
         var sentence = Sentence(number: count, audio: audio, meeting: MeetingRecorder.shared.listeningID, own: own)
         if Relay.current != nil, !MeetingRecorder.shared.recordingMeeting {
@@ -234,7 +278,14 @@ final class ProactiveCards {
                     if let id = sentence.kept { RelayCall.hopeless(error) ? self.keeper.answered(id) : self.keeper.missed(id) }
                 }
                 self.sent -= 1
-                self.outcomes[sentence.number] = outcome
+                if case .reply(let reply, _) = outcome, reply.call != nil, reply.ignored != true {
+                    // The wearer called: that is not kept waiting for what was said before it.
+                    self.outcomes[sentence.number] = .leftOut
+                    self.failures = 0
+                    self.show(reply)
+                } else {
+                    self.outcomes[sentence.number] = outcome
+                }
                 self.settle()
                 self.pump()
             }
@@ -264,7 +315,10 @@ final class ProactiveCards {
     }
 
     private func show(_ reply: Relay.Proactive) {
-        guard on, reply.ignored != true else { return }
+        guard on, reply.ignored != true else {
+            if !on, let pending = reply.pending { stopTurn(pending) }
+            return
+        }
         if let heard = reply.heard, !heard.isEmpty {
             lastHeard = Date()
             // The first name only: the line on the glasses is narrow.
@@ -280,11 +334,21 @@ final class ProactiveCards {
             }
             latest = Card(text: text, kind: kind, at: Date())
             // The glasses put it up as a banner over whatever the wearer is looking at, so it is
-            // not sent as a note as well.
-            GlassesLink.shared.post(.live(kind: kind, text: text))
+            // not sent as a note as well. Not over a script that is being read aloud: of talk from
+            // before it, a card can still come (`LaterAsks`), and then it is only shown here.
+            if !VoiceFollow.shared.holdsBack { GlassesLink.shared.post(.live(kind: kind, text: text)) }
+        }
+        if let call = reply.call, !ListeningPause.shared.isPaused {
+            // A box over whatever the wearer is looking at, waking the display. The answer takes its place.
+            GlassesLink.shared.post(.live(kind: call.question.isEmpty ? .called : .asked, text: call.question.isEmpty ? "Listening..." : call.question))
         }
         // While listening all day, the desktop's other lines and reminders come this way too.
-        for line in reply.pushes ?? [] { MeetingRecorder.shared.post(line) }
+        // (one of them the call that the box already shows: it may come with a later reply)
+        if let call = reply.call { instead = GlassesLink.shared.connected ? call.said : nil }
+        let lines = (reply.pushes ?? []).filter { $0 != instead }
+        for line in lines { MeetingRecorder.shared.post(line) }
+        // An answer comes with whichever reply is the next.
+        if reply.call == nil, !lines.isEmpty { questions = [] }
         for timer in reply.timers ?? [] { _ = Timers.shared.take(timer) }
         if let found = reply.reminders, !found.isEmpty {
             Task {
@@ -292,13 +356,14 @@ final class ProactiveCards {
                 await RemindersBridge.shared.sync()
             }
         }
-        // Something is being looked up, or written into Reminders: its result comes when it is ready
-        // and does not hold up the sentences after it.
+        // A card for the talk under way, something being looked up, or written into Reminders: its result comes when it
+        // is ready and does not hold up the sentences after it.
         if let pending = reply.pending {
-            Task {
-                guard let more = try? await Brain.current?.proactiveLater(pending) else { return }
-                self.show(more)
-            }
+            // The reply to something said just before a pause.
+            if ListeningPause.shared.isPaused, Relay.current != nil { return stopTurn(pending) }
+            let asked = reply.call?.question.isEmpty == false
+            if asked { questions.insert(pending) }
+            asks.left(pending, askIn: reply.askIn, said: reply.heard != nil, asked: asked)
         }
     }
 }

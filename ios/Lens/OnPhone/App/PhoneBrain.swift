@@ -59,9 +59,9 @@ final class PhoneBrain: LensBrain {
         }
     }
 
-    static func recogniser(_ language: String) async throws -> any Recogniser {
+    static func recogniser(_ language: String, quick: Bool = false) async throws -> any Recogniser {
         try allowed()
-        return try await OnPhoneSpeech.recogniser(for: language)
+        return try await OnPhoneSpeech.recogniser(for: language, quick: quick)
     }
 
     private static func allowed() throws {
@@ -90,8 +90,9 @@ final class PhoneBrain: LensBrain {
 
     func transcribe(_ audio: Data, type: String) async throws -> String { try await mind.transcribe(Self.sentence(audio)) }
 
-    func ask(_ question: String) async throws -> String {
-        let made = try await mind.answer(question)
+    func ask(_ question: String, talk: [AskTurn]?) async throws -> String {
+        let turns = talk.map { JSONValue.array($0.map { ["question": .string($0.question), "answer": .string($0.answer)] }) }
+        let made = try await mind.answer(question, talk: turns)
         if let item = made["captured"] {
             guard await add([item]) else { return Self.notAdded }
         }
@@ -132,8 +133,9 @@ final class PhoneBrain: LensBrain {
         return await MainActor.run { (try? MomentsRunner.shared.said(at: at, note: note)) != nil }
     }
 
-    func translate(_ audio: Data, from: String, partial: Bool, say: Bool, session: String?, own: String?) async throws -> Relay.Translation {
-        try Self.read(try await mind.translate(Self.sentence(audio), .init(from: from, partial: partial, say: say, session: session ?? ""), own: own))
+    func translate(_ audio: Data, _ how: Translating, heard: @escaping @Sendable (String) -> Void) async throws -> Relay.Translation {
+        try Self.read(try await mind.translate(Self.sentence(audio), .init(from: how.from, partial: how.partial, say: how.say, session: how.session ?? "", timed: true),
+                                               own: how.own, hearing: how.hearing, heard: heard))
     }
 
     func vocabulary() async throws -> [String] { setup.kept.terms ?? [] }
@@ -209,6 +211,7 @@ enum BrainSwitch {
         if mode == .relay { GlassesEars.shared.setAside(false) }
         LinkJournal.note("Lens now works \(mode == .phone ? "on this phone alone" : "with the relay")")
         await PhoneBrain.shared.mind.forget()
+        AskTalk.shared.forget()
         WakePhrase.shared.modeChanged()
         // Who agreed to listening long ago has not been asked for these by iOS. Everybody else is after agreeing.
         if mode == .phone, ListeningConsent.agreed() {

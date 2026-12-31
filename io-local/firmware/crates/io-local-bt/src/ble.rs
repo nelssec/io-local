@@ -1712,9 +1712,13 @@ impl BtController {
         self.kept_notifications = kept;
     }
 
-    /// Press a button of one of the phone's notifications. False if the phone cannot be told.
-    pub async fn press_notification(&mut self, uid: u32, positive: bool) -> bool {
-        let told = self.ancs.press(uid, positive);
+    /// Press a button of one of the phone's notifications, or with None ask who it is from, for a
+    /// reply. False if the phone cannot be told.
+    pub async fn press_notification(&mut self, uid: u32, positive: Option<bool>) -> bool {
+        let told = match positive {
+            Some(positive) => self.ancs.press(uid, positive),
+            None => self.ancs.ask_sender(uid),
+        };
         if let Some(handle) = self.conn_handle {
             self.pump_ancs(handle).await;
         }

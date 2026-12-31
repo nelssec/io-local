@@ -91,7 +91,9 @@ without a relay. These need one:
 
 1. Set up the relay. See [Set it up](../relay/README.md#set-it-up).
 2. Open Lens. On "Welcome to Lens" choose "My own relay".
-3. Type the `https://` address of your relay and press Check. Then press Save.
+3. Type the `https://` address of your relay and press Check. Then press Save. There is a field for the address at
+   home and one for the address away. One of them is enough. If you fill in both, they must lead to the same relay.
+   Lens uses the one at home while it answers.
 4. Do the steps in [Connect the glasses](#connect-the-glasses).
 
 ## Connect the glasses
@@ -141,7 +143,8 @@ The script does these things:
    the Mac is lost, so edit on the Linux machine.
 2. It runs `xcodegen generate` and makes an archive without a signature. The build number is the
    date and time.
-3. It puts the entitlements into the archive. An archive without a signature has none.
+3. It stops if the name of a real relay is in the app. Then it puts the entitlements into the archive. An archive
+   without a signature has none.
 4. It exports and uploads with `xcodebuild -exportArchive`. Apple signs the app at this step.
 5. It keeps the symbols of the last eight builds in `~/Developer/lens-symbols/` on the Mac.
 
@@ -157,6 +160,9 @@ In that build, use the Drive tab or "Drive To" in Shortcuts. For the teleprompte
 
 Apple processes a build for 5 to 15 minutes. Then the build is in the TestFlight app on the phone.
 
+`.github/workflows/lens.yml` builds Lens and runs its tests on GitHub's Macs, for a branch that you push as
+`ci/<name>`. It signs and uploads nothing.
+
 To change the version, set `MARKETING_VERSION` in `project.yml`.
 
 ## What the app asks for
@@ -171,11 +177,11 @@ from it.
 | Bluetooth | The link to the glasses, and the sound of their microphone. |
 | File types `.rpk` and `.iodash` | You can open a hosted app or a dashboard from Files or the share sheet. |
 | Calendar | The next entries on the glasses, from the calendars that you choose. If you use a relay, they go to it as well. This is off until you turn it on in Settings. |
-| Location when in use | The weather, drive times and directions from Apple, the check of the compass, and the streets near you. The streets come from your relay, or from Apple Maps without one. Your relay gets the name of your town with the weather. Without a relay, your AI provider gets them with a question. |
+| Location when in use | The weather, drive times and directions from Apple, the check of the compass, and the streets near you, also with no route while the Navigation page is in front. The streets come from your relay, or from Apple Maps without one. Your relay gets the name of your town with the weather. Without a relay, your AI provider gets them with a question. |
 | Local network | A relay or an AI server in your own network, and hosted apps that you allow to talk to a device there. iOS asks only if you use one. |
-| Speech recognition | Turning what the glasses hear into text on the phone. Lens without a relay uses it, and so does "Speech trial" in Maintenance. |
+| Speech recognition | Turning what the glasses hear into text on the phone. Lens without a relay uses it, and so do "Follow my voice" in the teleprompter and "Speech trial" in Maintenance. |
 | Reminders | Lens adds reminders for things you say you will do. It shows the lists that you choose on the glasses, and ticks off what you tick there. |
-| Notifications | Lens tells you when a timer or an alarm rings and when it lost the glasses. With a relay it also posts the notes of a meeting. |
+| Notifications | Lens tells you when a timer or an alarm rings and when it lost the glasses. A reply that you chose on the glasses waits here for your tap. With a relay Lens also posts the notes of a meeting. |
 | WeatherKit entitlement | Apple Weather for the dashboard. |
 | URL scheme `lens` | The share extension gives a place to the app with `lens://drive?...` and a text with `lens://script?...`. A `lens://compass-restore?...` link puts a compass calibration back, after Lens has asked you. |
 
@@ -201,7 +207,10 @@ Lens is a SwiftUI app for iPhone. The Xcode project is generated from `ios/proje
 | `ios/Lens/Link/GlassesStorage.swift` | Sound kept on the glasses' own storage: the storage test, the keep switch and whether you agreed to it, forgetting, fetching kept blocks. |
 | `ios/Lens/Link/LensDefaults.swift` | The switches kept on the phone and what each is before anyone has touched it: listening, "Only with the glasses" and "Leave out TV and podcasts" on, every battery trial off. |
 | `ios/Lens/Link/ListeningConsent.swift`, `AssistantName.swift`, `OpeningMarker.swift` | Whether you agreed to listening; what the assistant is called and its usual wake phrase; the mark of an opening that has not ended well yet. |
-| `ios/Lens/Link/RelayAddress.swift`, `RelayCall.swift` | The address you type; one request to the relay, and the words for a failure. A request that was called off, for example because you left the page, is no failure. |
+| `ios/Lens/Link/RelayAddress.swift`, `RelayRoute.swift`, `RelayCall.swift` | The addresses you type; which of the two is used now; one request to the relay, and the words for a failure. A request that was called off, for example because you left the page, is no failure. |
+| `ios/Lens/Link/HandedOver.swift`, `LaterAsks.swift` | What the relay handed over, so that Lens takes each thing once; and how long Lens stays awake for what a sentence left to be finished. |
+| `ios/Lens/Link/AskTalk.swift`, `SpokenPrompt.swift`, `ios/Lens/Model/AskAwake.swift` | The conversation on the Ask page, kept in memory only and for five minutes after the last answer; how taking down a spoken question is getting on; and keeping Lens running meanwhile. |
+| `ios/Lens/Link/LivePage.swift`, `LiveTiming.swift`, `ios/Lens/OnPhone/LiveHearing.swift` | Translate: what the page shows next, how long each stage of a sentence took (numbers only), and words that show while a sentence is still being said. |
 | `ios/Lens/Link/BrainMode.swift` | Which of the two does the thinking: the relay or this phone. |
 | `ios/Lens/Link/AudioAside.swift`, `KeptFetch.swift` | Sound that waits for the relay, put aside while Lens works without one; and the reading of sound that the glasses kept, for Lens without a relay. |
 | `ios/Lens/Link/PieceQueue.swift` | The pieces of a meeting that wait for the relay. A piece stays until the relay takes it or refuses it. |
@@ -216,7 +225,11 @@ Lens is a SwiftUI app for iPhone. The Xcode project is generated from `ios/proje
 | `ios/Lens/Link/AlertRules.swift` | When the glasses show an alert and when they hold it, how long the dashboard stays, and how far up you look for it. |
 | `ios/Lens/Link/WakeAlarm.swift`, `ios/Lens/Model/WakeAlarms.swift` | Alarms: the messages, with the time zone and the next clock change; the list on the phone and its notifications. |
 | `ios/Lens/Link/DayLists.swift`, `ios/Lens/Model/DayKeeper.swift` | The to-dos and calendar entries from the phone, and which lists and calendars you chose. |
+| `ios/Lens/Link/TodoBoard.swift`, `QuickTodos.swift`, `ios/Lens/Model/TodoPlaces.swift` | The page To-dos in Lens; the items that you can add on the glasses; and where a to-do is kept, in Apple Reminders or on the relay. |
+| `ios/Lens/Link/ReadyReply.swift`, `ios/Lens/Model/ReplyCenter.swift`, `ReplyIntents.swift` | Ready replies: the texts, which message one answers, how it goes out, and the steps of the shortcut. |
+| `ios/Lens/Link/DataCards.swift` | The data cards of a dashboard: the address, the value in its answer, and how often it is fetched. |
 | `ios/Lens/Link/PrompterWire.swift`, `ScriptFiles.swift`, `SharedScript.swift`, `ios/Lens/Model/Teleprompter.swift` | The teleprompter: the messages, the scripts on the phone, a text that came from the share sheet, and the state of the page. |
+| `ios/Lens/Model/VoiceFollow.swift`, `ios/Lens/OnPhone/ScriptAligner.swift` | The teleprompter that follows your voice: the listening, and finding the place in the script. |
 | `ios/Lens/Link/GlassesMark.swift` | A moment that you marked on the glasses. |
 | `ios/Lens/Link/DashboardFiles.swift`, `CreatorPage.swift`, `DashboardWire.swift` | Dashboards you design: the files on the phone, the web view for the creator page with no network, and the messages that show, store, list, rename and delete them on the glasses (`DashboardDesk`). |
 | `ios/Lens/Link/MirrorWire.swift`, `ios/Lens/Model/GlassesMirror.swift`, `ios/Lens/Views/MirrorView.swift` | The mirror: the messages, putting the picture together and what goes to the relay; its state; its page and the bar above the tabs. |
@@ -232,8 +245,11 @@ Lens is a SwiftUI app for iPhone. The Xcode project is generated from `ios/proje
 | `ios/Lens/OnPhone/Day/` | Apple Reminders and the calendars: access, which lists and entries to show, and the to-dos of the relay beside them. |
 | `ios/Lens/OnPhone/App/` | The screens and the running of it: `BrainModeView.swift` (the first question and the choice in Settings), `PhoneSetupView.swift`, `PhoneBrain.swift`, `KeptRunner.swift`, `PhoneMeetings.swift` and `PhoneMeetingsView.swift`, `PhoneMemoryView.swift`, `AheadOnPhone.swift`, `StreetFinder.swift`, `TonguesView.swift`, `LensBackupView.swift`, `MediaHere.swift`, `MomentsRunner.swift`, and the speech trial. |
 | `ios/Lens/OnPhone/Install/`, `ios/Lens/Link/FirstInstallLink.swift`, `ios/Lens/Model/FirstInstallGlasses.swift` | The first install and updates with no relay: signed releases from GitHub (`PublishedRelease.swift`), RayNeo's own file (`StockFile.swift`), the package made on the phone, and the steps in order (`FirstInstall.swift`). See [RELEASING.md](../io-local/RELEASING.md). |
-| `ios/Lens/Link/Hosted*.swift` | Apps whose script runs on the phone while the glasses draw. The script runs in a web view that is not shown, in a process of its own, not inside Lens: the messages and drawing (`HostedWire`), reading an `.rpk` (`HostedPackage`), the hosts one may reach (`HostedNet`), the web view that the script runs in and its limits (`HostedSandbox`, `HostedPrelude`), the form on the phone, saved data and devices on the home network (`HostedSettings`, `HostedStorage`, `HostedHome`), and the running of one (`HostedRunner`). How to write one: [examples/hosted/README.md](../examples/hosted/README.md). |
+| `ios/Lens/Link/Hosted*.swift` | Apps whose script runs on the phone while the glasses draw. The script runs in a web view that is not shown, in a process of its own, not inside Lens: the messages and drawing (`HostedWire`), reading an `.rpk` (`HostedPackage`), the hosts one may reach (`HostedNet`), the web view that the script runs in and its limits (`HostedSandbox`, `HostedPrelude`), the form on the phone and the lists that an app fills (`HostedSettings`, `HostedForm`), saved data (`HostedStorage`), devices at home and over Tailscale (`HostedHome`), the notice of a closed app (`HostedNotices`), and the running of one (`HostedRunner`). How to write one: [examples/hosted/README.md](../examples/hosted/README.md). |
 | `ios/Lens/Link/NavMap.swift`, `OffRoute.swift`, `SharedPlace.swift`, `NotifyApps.swift`, `LinkJournal.swift` | The driving map frame; when you are off the route and when to ask for another; a place shared from a maps app; the list of apps whose notifications the glasses show; the phone's own journal of the link. |
+| `ios/Lens/Link/IdleMap.swift`, `MapMarks.swift`, `NearText.swift`, `TravelMode.swift`, `TurnKind.swift`, `BendFinder.swift`, `Arrival.swift` | The Navigation page: the map with no route, the signs on it, a search by voice, driving or walking, which arrow a turn gets, the bends ahead, and the arrival. |
+| `ios/Lens/Model/StreetMap.swift`, `MarkFinder.swift`, `NearbyPlaces.swift`, `Travel.swift` | The same page with the phone's position and Apple Maps. |
+| `ios/Lens/Link/RecordArea.swift` | "Look at the record area" in Maintenance. |
 | `ios/Lens/Model/` | App state and services. |
 | `ios/Lens/Model/BluetoothLink.swift` | The CoreBluetooth transport (`BluetoothCentral`, `BluetoothLink`). |
 | `ios/Lens/Model/GlassesLink.swift` | Keeps Lens connected to the glasses, reconnects, restores saved settings, and offers the actions the screens call. |
@@ -245,10 +261,10 @@ Lens is a SwiftUI app for iPhone. The Xcode project is generated from `ios/proje
 | `ios/Lens/Model/Relay.swift` | The HTTPS client for the relay. |
 | `ios/Lens/Model/MeetingRecorder.swift`, `PhoneMicrophone.swift`, `LiveMicrophone.swift`, `ProactiveCards.swift`, `ListeningPause.swift` | Meeting recording, what is done with what the glasses hear (Ask, Translate, voice samples, cards), sentence cutting, cards, and the pause. All of it is from the glasses' microphone. Lens never uses the phone's. |
 | `ios/Lens/Model/DashboardFeed.swift`, `Ahead.swift`, `Reminders.swift`, `Timers.swift` | The calendar, weather and battery feed; the morning briefing, nudges and pre-meeting card; Apple Reminders; timers. |
-| `ios/Lens/Model/Navigator.swift`, `PlaceSearch.swift` | Driving directions (Apple Maps) and place search. |
+| `ios/Lens/Model/Navigator.swift`, `PlaceSearch.swift` | Directions for driving and walking (Apple Maps) and place search. |
 | `ios/Lens/Model/FirmwareUpdater.swift`, `BackupRun.swift`, `VoiceBook.swift` | State behind the Maintenance and Voices screens. |
 | `ios/Lens/Model/Intents.swift` | Shortcuts and Siri actions. |
-| `ios/Lens/Views/` | The screens: `Views.swift` (Record, Ask, Meetings, Settings), `NavigateView.swift` (Drive), `MemoryView.swift`, `GlassesView.swift`, `OwnSettingsSection.swift`, `NotificationsView.swift`, `MaintenanceView.swift`, `FirmwareUpdateView.swift`, `FirstInstallView.swift`, `PublishedVersionsView.swift`, `VoicesView.swift`, `HostedAppsView.swift`, `HostedSetupView.swift`, `DashboardCreatorView.swift`, `GlassesDashboardsView.swift`, `CompassSetupView.swift`, `TranslateSaidView.swift`, `WakePhraseSection.swift`, `AlarmsView.swift`, `AlertRulesSection.swift`, `DayListsView.swift`, `TeleprompterView.swift`, `WriteUpView.swift`, `RelayAddressView.swift`, `ListeningConsentView.swift` (the question before listening, and Privacy), `FirstQuestions.swift` (the questions before the storage area is taken and before a link replaces the compass set-up). `Fold.swift` shows two panes on a wide screen and one on a narrow one. `Theme.swift` holds colours and shared controls. |
+| `ios/Lens/Views/` | The screens: `Views.swift` (Record, Ask, Meetings, Settings), `NavigateView.swift` (Drive), `MemoryView.swift`, `GlassesView.swift`, `OwnSettingsSection.swift`, `NotificationsView.swift`, `MaintenanceView.swift`, `FirmwareUpdateView.swift`, `FirstInstallView.swift`, `PublishedVersionsView.swift`, `VoicesView.swift`, `HostedAppsView.swift`, `HostedSetupView.swift`, `DashboardCreatorView.swift`, `GlassesDashboardsView.swift`, `CompassSetupView.swift`, `TranslateSaidView.swift`, `WakePhraseSection.swift`, `AlarmsView.swift`, `AlertRulesSection.swift`, `DayListsView.swift` (To-dos, calendars and lists), `RepliesView.swift`, `DataCardView.swift`, `TeleprompterView.swift`, `FollowViews.swift`, `AgentsView.swift`, `WriteUpView.swift`, `RelayAddressView.swift`, `ListeningConsentView.swift` (the question before listening, and Privacy), `FirstQuestions.swift` (the questions before the storage area is taken and before a link replaces the compass set-up). `Fold.swift` shows two panes on a wide screen and one on a narrow one. `Theme.swift` holds colours and shared controls. |
 | `ios/Lens/Resources/Assets.xcassets` | The app icon and accent colour. |
 | `ios/Lens/Resources/prompts/`, `ai-prices.json`, `PRIVACY.md`, `creator.html`, `alarm.wav`, `PrivacyInfo.xcprivacy` | The copy of `shared/prompts/`, the prices for the estimate of the cost, the copy of the privacy statement, the page that designs a dashboard, the sound of an alarm, and the privacy manifest for Apple. |
 | `ios/Lens/Lens-Bridging-Header.h` | Exposes the C Opus decoder to Swift. |
@@ -277,14 +293,14 @@ The channels. The firmware calls them business ids.
 | Business | Carries | Swift | Firmware |
 |---|---|---|---|
 | `0x10` pairing | The sign-in handshake. | `RNLink.swift`, `GlassesSession.swift` | `link_service.rs` |
-| `0x0F` system | Clock, phone battery and presence, and the settings record (12 bytes or more, newer firmware adds to the end: picture distance, brightness, look-up angle, captions, translation, screen height). Tag 7 is a separate message for the settings that the glasses save themselves: Look Around, Motion, Crown, Hold to open and Extra memory. A value of 255 means "do not change". The glasses answer with all five values and a byte that says how the extra memory stands. Tag 8 is the time in UTC, the zone and the next clock change. Tag 9 is the alarms, both ways: up to four with their time and days, and what was stopped, snoozed or missed. Their names stay on the phone. Tag `0x0C` is the rules for alerts, how long the dashboard stays, and how far up the head looks now. | `GlassesSession.swift`, `OwnSettings.swift`, `WakeAlarm.swift`, `AlertRules.swift`, `Model/GlassesLink.swift` | `rnlink.rs` names the business, `io-local-protocol/src/system.rs`, `time.rs`, `alarms.rs` and `alerts.rs` the messages. |
+| `0x0F` system | Clock, phone battery and presence, and the settings record (12 bytes or more, newer firmware adds to the end: picture distance, brightness, look-up angle, captions, translation, screen height). Tag 7 is a separate message for the settings that the glasses save themselves: Look Around, Motion, Crown, Hold to open, Extra memory and Eye fit. A value of 255 means "do not change". The glasses answer with all values and a byte that says how the extra memory stands. Eye fit is the last three bytes, and older firmware does not have them. Tag 8 is the time in UTC, the zone and the next clock change. Tag 9 is the alarms, both ways: up to four with their time and days, and what was stopped, snoozed or missed. Their names stay on the phone. Tag `0x0C` is the rules for alerts, how long the dashboard stays, and how far up the head looks now. | `GlassesSession.swift`, `OwnSettings.swift`, `WakeAlarm.swift`, `AlertRules.swift`, `Model/GlassesLink.swift` | `rnlink.rs` names the business, `io-local-protocol/src/system.rs`, `time.rs`, `alarms.rs` and `alerts.rs` the messages. |
 | `0x09` update service | Firmware name and battery level. Also the stock firmware's own install: the glasses ask for the file list and file ranges, and the phone answers. | `GlassesSession.swift`, `FirmwareInstall.swift` | `link_service.rs` (read-only answers on io-local) |
-| `0xF2` dashboard | Kind 5: one ready-made text field, or one row of a list (calendar, weather, reminders, to-dos, meetings, agents, navigation, notification apps, live lines, pause, timers). The field `hasAgents` is `1` or `0`: whether there are coding agents to show. `fresh` has the age of each part in minutes. Kind 7: one thing the wearer did on the glasses, such as ticking a to-do or marking a moment. | `GlassesWire.swift`, `GlassesBridge.swift`, `NavMap.swift` | `dashboard_wire.rs` |
+| `0xF2` dashboard | Kind 5: one ready-made text field, or one row of a list (calendar, weather, reminders, to-dos, meetings, agents, navigation, notification apps, live lines, pause, timers, data cards, ready replies). The field `hasAgents` is `1` or `0`: whether there are coding agents to show. `fresh` has the age of each part in minutes. Kind 7: one thing the wearer did on the glasses, such as ticking a to-do, marking a moment or choosing a reply. "map" says that the Navigation page is in front, and what was pressed there. | `GlassesWire.swift`, `GlassesBridge.swift`, `NavMap.swift` | `dashboard_wire.rs` |
 | `0xF3` diagnostics | Everything else, by kind. See below. | `GlassesSession.swift` and the files named below | `link_service.rs` |
 | `0xF1` apps | Hosted apps: the list, the screens they send, and the turns and presses that come back. | `HostedWire.swift`, `GlassesSession.swift` | `io-local-protocol/src/hosted.rs` |
 | `0xF1` tag 5 | Dashboards made in Lens: parts of 440 bytes, preview, store, delete, rename, use. The glasses answer each, and say how the eight places stand. Older firmware does not answer, and Lens then hides this. | `DashboardWire.swift` | `io-local-layout/src/link.rs` |
 | `0xF1` tag 6 | The mirror: start, stop, "send all rows again" and "still here" from Lens; the state and the pictures from the glasses. Older firmware does not answer. | `MirrorWire.swift` | `io-local-protocol/src/mirror.rs` |
-| `0xF1` tag 7 | The teleprompter: scripts in parts of 440 bytes, eight places of up to 15,872 bytes, show, run, pause and delete. Older firmware does not answer. | `PrompterWire.swift` | `io-local-protocol/src/prompter.rs` |
+| `0xF1` tag 7 | The teleprompter: scripts in parts of 440 bytes, eight places of up to 15,872 bytes, show, run, pause and delete. Message 8 carries the place that your voice has reached. Older firmware does not answer. | `PrompterWire.swift` | `io-local-protocol/src/prompter.rs` |
 | `0xF4` bulk | Pieces of recorded sound the glasses send without being asked. | `GlassesAudio.swift` | `bulk.rs` |
 
 The kinds on the diagnostics channel, `0xF3`.
@@ -307,15 +323,15 @@ The kinds on the diagnostics channel, `0xF3`.
 The glasses record into blocks and keep each one until the phone says it has it. The phone writes a block to its own disk before it acknowledges it. Sound is ADPCM. Glasses with an older build could be asked for Opus, so Lens can still decode it.
 When a link that worked drops, Lens asks for the glasses again at once. iOS holds that request while Lens sleeps. If the link did not work for ten seconds, Lens waits five seconds first. With Bluetooth off it waits until Bluetooth is on. After a restart of the iPhone it starts once you have unlocked the phone. If the glasses were open and are gone for 15 minutes, Lens posts "Lens lost the glasses. Open Lens to bring them back.", at most once in 24 hours.
 
-io-local starts with its own defaults for the settings record: brightness, picture distance and the like. Lens saves the last record it wrote and writes it back on the next connection (`GlassesLink.ready`). If the firmware changed in between, it writes only the settings that both versions know. The settings made on the glasses, such as Look Around, Motion, Crown and Extra memory, and the compass calibration are saved on the glasses' own storage chip. Lens reads these settings from the glasses and changes one at a time. It does not keep them and does not send them at a connection.
+io-local starts with its own defaults for the settings record: brightness, picture distance and the like. Lens saves the last record it wrote and writes it back on the next connection (`GlassesLink.ready`). If the firmware changed in between, it writes only the settings that both versions know. The settings made on the glasses, such as Look Around, Motion, Crown, Extra memory and Eye fit, and the compass calibration are saved on the glasses' own storage chip. Lens reads these settings from the glasses and changes one at a time. It does not keep them and does not send them at a connection.
 
-The menu on the glasses is Navigation, Apps, Settings, Dashboard, To-dos, Live, Agents, Day. Agents is there only when the relay has Herdr. The relay says so in `hasAgents` of `/api/glance`. Lens sends it on as the dashboard field `hasAgents`, once after each connection and then only when it changes. The glasses save it (`saved.rs`, key 16) and use it the next time the menu opens. Without a relay Lens sends `0`. When the relay is older and does not say, or cannot be reached, Lens sends nothing and the glasses keep what they have. Firmware without this field refuses it and shows Agents always.
+The menu on the glasses is Navigation, Apps, Teleprompter, Settings, Ask, Dashboard, To-dos, Live, Translate, Agents, Day. Agents is there only when the relay has Herdr. The relay says so in `hasAgents` of `/api/glance`. Lens sends it on as the dashboard field `hasAgents`, once after each connection and then only when it changes. The glasses save it (`saved.rs`, key 16) and use it the next time the menu opens. Without a relay Lens sends `0`. When the relay is older and does not say, or cannot be reached, Lens sends nothing and the glasses keep what they have. Firmware without this field refuses it and shows Agents always.
 
 ### How the app talks to the relay
 
 This part is for Lens with a relay. On this phone, Lens calls the AI provider itself (`OnPhone/ProviderClient.swift`) and asks the relay for nothing.
 
-`Model/Relay.swift` is the client. The relay is your own (`relay/server.mjs`). The app reaches it over HTTPS at the address that you typed. The address must be an `https://` URL.
+`Model/Relay.swift` is the client. The relay is your own (`relay/server.mjs`). The app reaches it over HTTPS at the address that you typed, or at one of the two. Each must be an `https://` URL. With two addresses, Lens tries the one at home first when the network changes, and goes to the other if there is no answer in 1.5 seconds.
 
 The relay holds the AI key, so Lens needs none. The relay binds to localhost. `tailscale serve` publishes it and tells it which account calls. The relay answers only its owner.
 
@@ -327,14 +343,14 @@ Lens asks for the dashboard every 15 seconds while you use the glasses, and ever
 The app calls these kinds of endpoint:
 
 - Health: `/api/health`. It also says which model answers and what the assistant is called.
-- Meetings and listening: start, upload audio pieces, finish, list, read and delete meetings, and correct what was TV (`/api/meetings...`). `/api/proactive` takes one sentence and may return a card. `/api/transcribe` and `/api/translate` serve Ask and Translate on the glasses.
-- Ask: `/api/ask`.
-- Memory: `/api/memory/...`, `/api/briefing/...`, `/api/nudges`, `/api/prep`, `/api/proactive/later/<id>`.
+- Meetings and listening: start, upload audio pieces, finish, list, read and delete meetings, and correct what was TV (`/api/meetings...`). `/api/proactive` takes one sentence and may return a card. `/api/transcribe` and `/api/translate` serve Ask and Translate on the glasses. Translate asks with `early=1`, which gives the words first, and gets the rest from `/api/translate/rest/<id>`.
+- Ask: `/api/ask`. The earlier turns of the conversation go with the question.
+- Memory: `/api/memory/...`, `/api/briefing/...`, `/api/nudges`, `/api/prep`. `/api/proactive/later/<id>` gives the card for the talk a sentence was part of, asked for once when the talk pauses. DELETE on it, when you pause listening, stops that card.
 - Voices: list, enrol, rename, merge and delete (`/api/voices...`).
 - Names and terms: `/api/vocabulary`.
 - Wake phrase: `/api/wake-phrase`.
-- Dashboard feed: the phone's calendar, weather, battery and reminders go up (`/api/dashboard`, `/api/reminders`). The glance feed, agents, recent meetings and to-dos come down (`/api/glance`, `/api/agents...`, `/api/recent`, `/api/todos`, `/api/todos/done`).
-- Navigation: street lines around a position (`/api/roads`).
+- Dashboard feed: the phone's calendar, weather, battery and reminders go up (`/api/dashboard`, `/api/reminders`). The glance feed, agents, recent meetings and to-dos come down (`/api/glance`, `/api/agents...`, `/api/recent`, `/api/todos`, `/api/todos/done`). A to-do that you add or remove in Lens goes up to `/api/todos`.
+- Navigation: street lines around a position (`/api/roads`), on a route, and with no route if you switched that on.
 - Marked moments: `/api/marks...`.
 - Glasses maintenance: the io-local update and its payload, the stock install package and its files, firmware and dashboard-app status when the desktop holds the link, glasses settings through the desktop, and "release the glasses" (`/api/glasses/...`).
 - Mirror: `/api/mirror`, only while the mirror is on.
@@ -342,14 +358,14 @@ The app calls these kinds of endpoint:
 - Backup: `/api/glasses-backup/next` (from `GlassesBackup.swift`).
 - Logs: `/api/glasses-log` and `/api/phone-log`.
 
-The phone calls the Apple services itself: WeatherKit, MapKit and EventKit (calendar and reminders). These calls do not go through the relay. A hosted app that you allowed to reach a host also calls it from the phone.
+The phone calls the Apple services itself: WeatherKit, MapKit and EventKit (calendar and reminders). These calls do not go through the relay. A hosted app that you allowed to reach a host also calls it from the phone, and so does a data card.
 
 ## What can be controlled from the app
 
 The defaults are the ones in the code. "Off" means the stored value is false until the user changes it. "Glasses connected" means the control is disabled until the phone holds the link.
 
 The risk notes repeat the text that the app shows and the comments in the source. I did not test each risk on the glasses.
-I have not tried these on an iPhone yet: Lens without a relay, alarms, the teleprompter, marked moments, "Leave out TV and podcasts", the rules for alerts, the choice of calendars and reminder lists, and "Collect sound in blocks".
+I have not tried these on an iPhone yet: Lens without a relay, alarms, the teleprompter, replies, data cards, marked moments, "Leave out TV and podcasts", the rules for alerts, the choice of calendars and reminder lists, and "Collect sound in blocks".
 
 ### Record tab (`Views/Views.swift`, `RecordView`)
 
@@ -372,12 +388,15 @@ Voices by name need a relay. On this phone, all-day listening waits for the wake
 
 | Screen | Control | What it does | Default / notes |
 |---|---|---|---|
+| Drive | Driving / Walking | Phone. How you travel. Apple Maps is asked for a route of that kind. You can also change it on the glasses. | Driving. |
 | Drive | Where to? field, suggestions, Search | Phone and glasses. `Navigator.start`. Apple Maps finds the place and the route. The next turn and a small map go to the glasses. Street lines come from the relay. Without one they come from Apple Maps, and only near the turns ahead. If you leave the route, Lens finds another by itself. | Asks for location permission. If iOS ends Lens during a route, the glasses ask you to open Lens, and the route then goes on. |
 | Drive | Clear (x) | Empties the field. | |
 | Drive | From your calendar | Starts a route to the place of a coming calendar entry. | Shown only if calendar access was already given. |
 | Drive | Recent | Starts a route to a recent place. Long-press, Remove: forgets it. | Kept on the phone. |
-| Drive | End route | `Navigator.stop()`. Takes the driving screen off the glasses. | |
-| Any tab | Driving bar: tap, or End | Tap shows the Drive tab. End stops the route. | Shown while a route runs and another tab is open. |
+| Drive | End route | `Navigator.stop()`. Takes the route off the glasses. | |
+| Drive | Show the map with no route | Phone, and relay if you use one. The Navigation page on the glasses shows the streets around you. It works while Lens is open on the phone and that page is in front. Your position goes to Apple, and with a relay to the relay too. | On without a relay. Off with one until you turn it on. |
+| Drive | Speed while driving | Phone. As your region, mph or km/h. No speed limit is shown. | As your region. |
+| Any tab | Driving or walking bar: tap, or End | Tap shows the Drive tab. End stops the route. | Shown while a route runs and another tab is open. |
 | Share sheet | Send to Lens | The share extension hands a place to Lens, which starts the route. A text opens as a new script in the teleprompter. | Not in the build from `project-public.yml`. |
 
 ### Memory tab (`Views/MemoryView.swift`)
@@ -425,17 +444,21 @@ Without a relay (`OnPhone/App/PhoneMemoryView.swift`, `PhoneMeetingsView.swift`)
 | Glasses | Press to send what I say | Phone. `confirmBeforeSending`. On: a dictated draft waits for a press on the glasses. Off: it is sent after three seconds. | Off. |
 | Glasses | Always translate | Phone. `PhoneMicrophone.spokenLanguage`. The language of the other person for Translate. "Any language, both ways" learns the other person's language from what they say, or from you when you say "in German". Then your English comes back in it. Without a relay it tells apart up to four languages besides English, those whose speech from Apple is on the phone, and it answers at the end of a sentence. "English" shows captions. The other choices are one language, or one language and English. Applies the next time Translate starts. | Any language, both ways. |
 | Glasses | Show how to say it | Phone and relay. `TranslateSaid.wanted`. What you say in English comes back with a say-it line to read aloud, such as "GOO-ten MOR-gen". A language that the glasses cannot draw always comes that way. Lens shows it as written. | On. |
-| Glasses | Brightness | Glasses. Written to the settings record. | Read from the glasses. Setting it turns off automatic brightness (app text). |
+| Glasses | Brightness | Glasses. Written to the settings record. | Read from the glasses. A brightness that you set stays for five seconds and then follows the light, unless automatic brightness is off. |
+| Glasses | Automatic brightness | Glasses. The brightness follows the light. Turn it off to hold one level. | Read from the glasses. |
 | Glasses | Screen height | Glasses. Where the picture sits on the panel. | Shown only if the firmware has the setting. |
 | Glasses | Picture distance: Near / Middle / Far | Glasses. | Read from the glasses. |
 | Glasses | Look up to wake | Glasses. The head-up angle, 0 to 60 degrees, with a slider or in steps of 2. "Set from where I look now" counts four seconds and sets it two degrees below where your head is. It refuses an angle under 5. | 20 in the app's model until read from the glasses. |
 | Glasses | Dashboard stays | Glasses. How long the dashboard stays after you look up: 3, 5, 10, 12 or 15 seconds, or until dismissed. | 12 seconds. "Until dismissed" ends after ten minutes. Not shown for older firmware. |
 | Glasses | On the glasses: Look Around, Motion (Full / Reduced), Crown (Light / Medium / Firm), Hold to open, Extra memory | Glasses. The same settings as in the Settings list on the glasses, saved there. A change on the phone applies at once. Extra memory keeps the clock of 64 MB of memory on while the glasses are open, at about 2 mA. That is about a tenth of the battery in a day. Nothing uses the memory yet. A line under the switch says if it is ready, and why not. | Read from the glasses. Disabled when the glasses are not connected. Not shown if the firmware does not have the message. |
+| Glasses | Left eye, Right eye, Side to side, Back to how it comes | Glasses. Lines up the pictures of the two eyes. The same setting as Eye fit on the glasses. | No change. Not shown if the firmware does not have it. |
 | Glasses | Save | Relay. Sends the settings to the desktop, which passes them on. | Only when Connect from this phone is off. |
-| Glasses | Phone notifications, Alarms, Apps, Teleprompter, Dashboards, Mirror, Maintenance | Open those pages. | |
+| Glasses | Phone notifications, To-dos, Alarms, Apps, Teleprompter, Dashboards, Mirror, Maintenance | Open those pages. | |
 | Glasses | Pull to refresh; Retry on an error | Reads settings again. | |
 | Glasses, Dashboards | The creator page | Phone. Designs are files in Lens. While the page is open the glasses show the design and store nothing. | The glasses get their home back when you leave the page. |
 | Glasses, Dashboards | Send to glasses, and the list On the glasses | Glasses. Stores a design in one of eight places and makes it the home page. The list can choose, rename and delete. | Built in. The glasses can store a design only if they keep sound (see Maintenance). Not shown for older firmware. Not yet run on the real glasses. |
+| Glasses, Dashboards | Set up a data card | Phone. A label, an `https` address, which value of the answer to show, and how often to fetch it: every 5, 15 or 30 minutes, hour, 3 hours or 12 hours. You switch on the address yourself. | Three cards. Opened from the creator page. Fetched only while the glasses are connected. |
+| Glasses, To-dos | Add a to-do; tap; swipe left; Done just now | Phone, and relay if your to-dos are there. Adds one, finishes one, removes one, or puts one back. | The to-dos are in Apple Reminders or on the relay, as you chose in Settings. |
 | Glasses, Mirror | Start for 2, 5 or 15 min; Stop | Glasses. They send a copy of what they show, up to 10 pictures a second. It ends by itself when the time is up, when you fold the glasses, when the link or Lens is gone, under 15 percent battery, or too warm or too cold. | Off. Needs firmware with the mirror. Not yet run on the real glasses. |
 | Glasses, Mirror | Green / Grey | Phone. How the picture looks here. | Green. |
 | Glasses, Mirror | On your computer | Shows the address of the relay's `/mirror` page, which shows and records the picture. | Only with a relay. Pictures go there only while the page is open. |
@@ -445,9 +468,12 @@ Without a relay (`OnPhone/App/PhoneMemoryView.swift`, `PhoneMeetingsView.swift`)
 | Glasses, Teleprompter | New script, Edit, Delete | Phone. The scripts are files in Lens. | At most 200. Delete can also remove the script from the glasses. |
 | Glasses, Teleprompter | Send to glasses, Take off the glasses | Glasses. Stores the script there, so it can be read without the phone. | Eight places. The glasses can store a script only if they keep sound (see Maintenance). |
 | Glasses, Teleprompter | Start, Pause | Glasses. Opens the script, which scrolls after three seconds. On the glasses, press the crown to scroll or pause, turn it for the speed or one line, and tap the temple to go back a paragraph. | 130 words a minute until you change it. |
+| Glasses, Teleprompter | Follow my voice, On the glasses (Scrolling / Line by line), Language | Phone and glasses. The script moves with your voice. Apple's speech recognition on the iPhone finds the place, also with a relay. The words are not kept and go nowhere. | Off, for each script. Needs newer firmware. Not yet tried on real glasses. |
+| Glasses, Teleprompter | Practise following | Phone. Shows on the phone how a script follows. You read aloud with the glasses on, or type. | |
 | Notifications | Show phone notifications | Glasses. Lens sends the list of allowed apps. iOS asks to pair on first use. The notifications go from the phone to the glasses directly. | Off. |
 | Notifications | One switch per app | Glasses. Adds or removes that app. | Messages, Phone, Teams and Outlook on; the rest off. An app that is not in the list needs "All other apps". |
 | Notifications | All other apps | Glasses. Lets through every app not in the list. | Off. |
+| Notifications | Answer messages | Opens the page for ready replies. See [Answer messages](#answer-messages). | |
 | Notifications | Show an alert for | Glasses. 5, 7 or 10 seconds. | 7 seconds. This row and the three below are not shown for older firmware. |
 | Notifications | Do not disturb: In a meeting, With the teleprompter open, While navigating, While the mirror is on | Glasses. Holds alerts at those times. The glasses keep the last 20 alerts until they are switched off. | All off. |
 | Notifications | Quiet hours, From, To | Glasses. Holds alerts between two times. | Off. 22:00 to 07:00. |
@@ -455,10 +481,26 @@ Without a relay (`OnPhone/App/PhoneMemoryView.swift`, `PhoneMeetingsView.swift`)
 | Apps | Choose a file on this phone, Look on my computer, Add | Phone and relay. Adds a hosted app from an `.rpk` file. | At most 8 apps. |
 | Apps | See my next calendar entries | Phone. Lets the app read the next timed entries. | Off. Shown only if the app asks. It also needs the calendar switch in Settings. |
 | Apps | Reach (a host) | Phone. Lets the app reach that host over https. | Off. One switch for each host that the app names. Hosts on the refused list have no switch. |
-| Apps | Set up | Phone. The form that the app asks for, such as an address or a token. | Shown only if the app has a form. Secrets are in the keychain. |
-| Apps | Talk to (an address) | Phone. Lets the app reach one device on the home network. | Off. Off again after the address changes. |
+| Apps | Set up | Phone. The form that the app asks for, such as an address, a token, or a choice from a list that the app fills. | Shown only if the app has a form. Secrets are in the keychain. |
+| Apps | Talk to (an address) | Phone. Lets the app reach one device on the home network, or one of yours over Tailscale. The switch is in the form too. | Off. Off again after the address changes. A Tailscale address works only while Tailscale is on. |
+| Apps | Show a notice when it is closed | Phone. Lets the app leave one notice with Lens. | Off. Shown only if the app asks. At most 6 an hour are shown, for all apps together. |
 | Apps | Clear saved data | Phone. Empties what the app saved for itself. | |
 | Apps | Remove | Phone. Deletes the app and what you allowed it. | |
+
+### Answer messages
+
+This is for Messages, WhatsApp and Telegram. You choose a ready reply on the glasses, and it waits on the iPhone as a
+notification. Tap it to send. iOS does not let Lens send a message by itself.
+
+| Control | What it does | Default / notes |
+|---|---|---|
+| Ready replies | Phone. Up to three texts of at most 40 letters. The glasses get them when you open Reply. | Yes, On my way, Call you later. |
+| Send without a tap | Phone. Your own shortcut sends the reply in Messages. | Off. Needs iOS 27, the shortcut, and a test that went through. |
+| Make the shortcut | The steps for the shortcut "Lens Reply". It looks the name up in your contacts and sends only if exactly one contact has it. | |
+| Test it | Sends a real message to the contact that you name. Name yourself. | |
+
+Without the tap, Lens sends nothing until it has seen a group message that the iPhone marked as one. A reply to a group
+always waits for your tap, and so does one in WhatsApp or Telegram.
 
 ### Maintenance (`Views/MaintenanceView.swift`)
 
@@ -475,6 +517,7 @@ The screen calls these "the things done rarely and with care".
 | Maintenance | Deeper rest while folded | **Battery trial.** After twenty seconds folded: half clock speed, the phone is asked to wait up to 1.5 seconds for the glasses, and the radio sleeps between its events. | Off, and off at every start. Risk: the link may drop while folded; opening the glasses puts everything back. |
 | Maintenance | Deep sleep after 10 minutes folded | **Battery trial.** The glasses end the link and stop advertising until opened or put on a charger. Nothing reaches them meanwhile. | Off, and off at every start. |
 | Maintenance | Settings the batteries keep | Glasses. Shows if the settings that some chips hold only while a battery feeds them are the same as in the copy on the glasses. | **Read-only**. The glasses compare them about 1.5 minutes after a start. |
+| Maintenance | Look at the record area | Glasses. Reads 16 places in the glasses' memory and says which are empty. | **Read-only**. |
 | Maintenance | Mark my own voice | **Trial.** `WearerMark.ask`. The glasses open the bone-conduction pickup in the temple and measure how loud it hears you. They only measure for now. **They do not listen while this is on**: nothing is written down and the wake phrase is not heard. The sound of the pickup stays in the glasses. | Off. It ends by itself after ten minutes. |
 | Maintenance | Collect sound in blocks | **Trial.** `MicBlocks`. The microphone fills blocks of sound by itself, so that the processor of the glasses sleeps more while they listen. | Off, and off at every start of the glasses. Not used while "Mark my own voice" is on. If it does not work, the glasses go back to the usual way. |
 | Maintenance | Speech trial | Phone. Opens a page that tests if the iPhone can turn what the glasses hear into text by itself, also while it is locked. | No sound leaves the phone for it. It needs iOS 26 or later. |
@@ -517,8 +560,9 @@ The steps are in [Install from the iPhone alone](../io-local/README.md#install-f
 | Screen | Control | What it does | Default / notes |
 |---|---|---|---|
 | Settings | What thinks for Lens | Chooses "My own relay" or "On this phone", and shows what each can do. | Asked the first time Lens opens. Nothing is lost when you change it. |
-| Settings | Relay address, Save | Phone. The HTTPS address of your relay. | Empty until you type it. Lens asks for it when you choose the relay on the first opening. |
-| Settings | Check | Relay. Calls the health endpoint of the address you typed and says whether speech-to-text is running. | |
+| Settings | Relay: At home, Away, Save | Phone. The HTTPS addresses of your relay. One is enough. | Empty until you type them. Lens asks when you choose the relay on the first opening. |
+| Settings | Check | Relay. Calls the health endpoint of each address you typed and says whether speech-to-text is running. | |
+| Settings | Coding agents | Relay. Says if the relay finds Herdr and how many agents there are, and how to add one. | Only with a relay. |
 | Settings | Live notes during meetings | Relay. Audio uploads ask for notes as the meeting goes. | On. Not shown without a relay. |
 | Settings | Wake phrase, Save wake phrase, Use the usual phrase | Phone, and relay if you use one. What you say to ask something while Lens listens all day. 2 to 4 words, letters only, at least 3 syllables, at most 32 characters, and not only everyday words. A phrase that breaks these rules is refused, with the reason. | Hey Claude when Claude answers, or Hey Assistant with another model. A phrase you typed is never changed. Not measured with real speech for other phrases. |
 | Settings | Send notes as notifications | Phone. Each note is posted as a phone notification, which the glasses can mirror. | On. Not shown without a relay. |
@@ -526,6 +570,7 @@ The steps are in [Install from the iPhone alone](../io-local/README.md#install-f
 | Settings | Calendars | Phone. Which calendars are shown. | Shown while the calendar switch is on. All are on, also one that you add later. Entries that were cancelled or that you declined are not shown. |
 | Settings | Show Apple Reminders as my to-dos | Phone and glasses. The to-dos on the glasses are your reminders, up to two weeks ahead. What you tick on the glasses is ticked in Reminders. | On without a relay, off with one. The glasses keep a tick while the phone is away. |
 | Settings | Reminder lists: one switch per list, New ones go to | Phone. Which lists are shown, and where Lens puts a new reminder. | |
+| Settings | Reminder lists: Quick items | Phone and glasses. Short things that you can add on the glasses, under "Add" at the end of To-dos. | At most 6, with 20 letters each. |
 | Settings | Show the weather on the glasses | Phone, and relay if you use one. Adds Apple Weather to the feed. | Off. Uses location. |
 | Settings | Show when to leave for the next event | Phone, and relay if you use one. Adds a drive time from Apple Maps. | Off. Uses location. |
 | Settings | Send now, or Bring up to date without a relay | Sends the feed at once. | |
@@ -584,6 +629,7 @@ The steps are in [Install from the iPhone alone](../io-local/README.md#install-f
 | Shortcuts app / Siri | Pause Listening, Resume Listening | Pause for a number of minutes, or end the pause. | 30 minutes; 1 to 720 allowed. |
 | Shortcuts app / Siri | Drive To | Starts directions to a place. | Opens the app. |
 | Shortcuts app / Siri | Ask Lens | Asks a question and returns the answer. It works with a relay and without one. | |
+| Shortcuts app | Get Reply from the Glasses, Check Who Gets the Reply, Reply Was Sent | The three steps of the shortcut that sends a ready reply (`Model/ReplyIntents.swift`). | See [Answer messages](#answer-messages). |
 
 ### Debug-only launch arguments
 

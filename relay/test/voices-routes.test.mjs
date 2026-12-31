@@ -87,7 +87,7 @@ before(async () => {
   child = spawn(process.execPath, ["server.mjs"], {
     cwd: relay,
     env: {
-      ...env, GLASSES_RELAY_PORT: String(port), GLASSES_DATA_DIR: data, GLASSES_HERDR: "/nonexistent",
+      ...env, GLASSES_RELAY_PORT: String(port), GLASSES_DATA_DIR: data, GLASSES_TURN_QUIET_MS: "0", GLASSES_HERDR: "/nonexistent",
       GLASSES_VOICE_ENGINE: path.join(relay, "test/fixtures/voice-engine.mjs"),
       GLASSES_WHISPER_URL: `http://127.0.0.1:${whisper.address().port}`,
       ANTHROPIC_BASE_URL: `http://127.0.0.1:${claude.address().port}`, ANTHROPIC_API_KEY: "test-key-not-real",

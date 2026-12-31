@@ -1,0 +1,8 @@
+{
+  "package": "local.example.eggtimer",
+  "version": "1.0.0",
+  "name": "Egg timer",
+  "iolocalIcon": "wake",
+  "permissions": ["iolocal.notice"],
+  "networkHosts": []
+}

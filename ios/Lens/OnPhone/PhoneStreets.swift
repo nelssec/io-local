@@ -5,6 +5,9 @@ import Foundation
 /// routes are asked for that go another way than the turn: straight on, or to the other side. They follow real streets, and what of
 /// them is not the route itself is drawn as one. Away from the turns the glasses show the route alone.
 ///
+/// With no route (`IdleMap`) the same is done around the wearer: short routes to each side, which show the streets they follow and
+/// not all there are.
+///
 /// Here is what to ask and what to make of it; `StreetFinder` asks.
 struct PhoneStreets: Sendable, Equatable {
     struct Spot: Sendable, Equatable {
@@ -33,6 +36,14 @@ struct PhoneStreets: Sendable, Equatable {
     static let perMinute = 12
     /// Nearer to the route than this it is the route.
     static let same = 15.0
+
+    /// With no route: how far the short routes from the wearer lead on foot and riding, and how far from the wearer their lines are kept.
+    static let around = 300.0
+    static let aroundRiding = 400.0
+    static let keepAround = 450.0
+    /// Seconds between two such looks, and metres: asked from here before, it is not asked again.
+    static let lookAgain = 20.0
+    static let lookedNear = 100.0
 
     static func metres(_ spot: Spot, from: Spot) -> (east: Double, north: Double) {
         ((spot.lon - from.lon) * 111_320 * cos(from.lat * .pi / 180), (spot.lat - from.lat) * 111_320)
@@ -84,9 +95,18 @@ struct PhoneStreets: Sendable, Equatable {
             .prefix(perTurn).map { moved(turn.at, past, bearing: $0) }
     }
 
+    /// Where the short routes around the wearer lead: on, to each side, and on foot back as well.
+    static func waysAround(_ here: Spot, heading: Double, riding: Bool) -> [Spot] {
+        (riding ? [0.0, 90, 270] : [0, 90, 270, 180]).map { moved(here, riding ? aroundRiding : around, bearing: (heading + $0).truncatingRemainder(dividingBy: 360)) }
+    }
+
     /// What of a short route is another street: the parts near the turn that are off the main route, thinned out.
     static func streets(_ line: [Spot], beside route: [Spot], near turn: Turn) -> [[Spot]] {
-        let near = route.filter { distance($0, turn.at) < 3 * keep }
+        streets(line, beside: [route.filter { distance($0, turn.at) < 3 * keep }], near: turn.at, within: keep)
+    }
+
+    /// The parts of a line near a place that are not one of `known`, thinned out.
+    static func streets(_ line: [Spot], beside known: [[Spot]], near place: Spot, within keep: Double) -> [[Spot]] {
         // Points stand far apart on a straight street: some are put between.
         var points: [Spot] = []
         for (a, b) in zip(line, line.dropFirst()) {
@@ -103,7 +123,7 @@ struct PhoneStreets: Sendable, Equatable {
             now = []
         }
         for point in points {
-            if distance(point, turn.at) > keep || off(point, near) < same {
+            if distance(point, place) > keep || known.contains(where: { off(point, $0) < same }) {
                 // One point more, so that the street reaches the route.
                 if !now.isEmpty { now.append(point) }
                 end()

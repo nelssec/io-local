@@ -7,7 +7,7 @@
 pub mod analog;
 pub mod fast_ota;
 pub mod guard;
-pub mod mpu;
+pub mod mpu; #[cfg(feature = "new-switcher")] pub mod records;
 
 pub use analog::{
     ANALOG_STATE_NOT_RUN, ANALOG_STATE_RUNNING, AnalogReport, AnalogState, analog_boot,
@@ -21,7 +21,7 @@ pub use guard::{
     trial_expired, trial_remaining_ms, trial_state,
 };
 
-use core::arch::global_asm;
+use core::arch::global_asm; #[cfg(feature = "new-switcher")] pub use records::*;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -793,7 +793,7 @@ unsafe fn itcm_erase_sector(nor_offset: u32) {
 /// reads armed afterwards.
 ///
 /// Does nothing outside a switcher-started run (payload present, latch spent).
-pub fn rearm_boot_latch() -> bool {
+#[cfg(not(feature = "new-switcher"))] pub fn rearm_boot_latch() -> bool {
     unsafe {
         if read32(0x30A9_C000) != 0x4F52_4E47 || read32(0x30BF_A000) != 0 {
             return false;
@@ -808,7 +808,7 @@ pub fn rearm_boot_latch() -> bool {
 /// Whether the next reset starts io-local: `Some(true)` once the latch has been re-armed,
 /// `Some(false)` while it is still spent (a reset now starts stock), `None` if this run was not
 /// started by the boot switcher at all. Reads only.
-pub fn boot_latch_armed() -> Option<bool> {
+#[cfg(not(feature = "new-switcher"))] pub fn boot_latch_armed() -> Option<bool> {
     unsafe {
         if read32(0x30A9_C000) != 0x4F52_4E47 {
             return None;
@@ -819,7 +819,7 @@ pub fn boot_latch_armed() -> Option<bool> {
 
 /// Spend the boot latch, so the next reset starts stock and stays there until the next install.
 /// For a deliberate return to stock and for crashes. Does nothing if the latch is already spent.
-pub fn spend_boot_latch() {
+#[cfg(not(feature = "new-switcher"))] pub fn spend_boot_latch() {
     unsafe {
         if read32(0x30A9_C000) != 0x4F52_4E47 || read32(0x30BF_A000) != 0xFFFF_FFFF {
             return;
@@ -848,7 +848,7 @@ pub fn blame_memory(on: bool) {
     TO_BLAME.set(blame::MEMORY, on);
 }
 
-fn spend_boot_latch_for_crash() {
+#[cfg(not(feature = "new-switcher"))] fn spend_boot_latch_for_crash() {
     if TO_BLAME.crash_starts_stock() {
         spend_boot_latch();
     }
@@ -856,7 +856,7 @@ fn spend_boot_latch_for_crash() {
 
 /// Safely write a 16-byte non-volatile milestone into the 1.0.8.13 Trial Latch sector
 /// (`slot_off` MUST be one of `0x40, 0x60, 0x80, 0xA0, 0xC0, 0xE0, 0x100, 0x110`).
-pub fn record_flight_slot(slot_off: u32, w0: u32, w1: u32, w2: u32, w3: u32) {
+#[cfg(not(feature = "new-switcher"))] pub fn record_flight_slot(slot_off: u32, w0: u32, w1: u32, w2: u32, w3: u32) {
     if !(0x40..=0x130).contains(&slot_off) || (slot_off & 0xF) != 0 {
         return;
     }

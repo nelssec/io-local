@@ -1,7 +1,7 @@
 //! The app menu: what it lists, how the head and the crown choose, what opens an item, and
 //! what is drawn. The numbers of the head model itself are tested in `io_local_app_sdk::tilt`.
 
-use super::menu::{DWELL_FILL_S, DWELL_SETTLE_S, IDLE_HOME_S};
+use super::menu::{DWELL_FILL_S, DWELL_SETTLE_S, IDLE_HOME_S, ROW};
 use super::*;
 use io_local_icons::Icon;
 use io_local_ui::{RectF, Tilt25D};
@@ -17,11 +17,13 @@ const NAV: MenuTarget = MenuTarget::App(AppId::Nav);
 const SETTINGS: MenuTarget = MenuTarget::App(AppId::Settings);
 const APPS: MenuTarget = MenuTarget::App(AppId::Hosted);
 const PROMPTER: MenuTarget = MenuTarget::App(AppId::Prompter);
-const ORDER: [MenuTarget; 9] = [NAV, APPS, PROMPTER, SETTINGS, DASH, TODOS, LIVE, AGENTS, DAY];
+const ASK: MenuTarget = MenuTarget::View(DashboardView::Ask);
+const TRANSLATE: MenuTarget = MenuTarget::View(DashboardView::Translate);
+const ORDER: [MenuTarget; 11] = [NAV, APPS, PROMPTER, SETTINGS, ASK, DASH, TODOS, LIVE, TRANSLATE, AGENTS, DAY];
 /// The row where there are no coding agents to show.
-const WITHOUT: [MenuTarget; 8] = [NAV, APPS, PROMPTER, SETTINGS, DASH, TODOS, LIVE, DAY];
+const WITHOUT: [MenuTarget; 10] = [NAV, APPS, PROMPTER, SETTINGS, ASK, DASH, TODOS, LIVE, TRANSLATE, DAY];
 /// Where the Dashboard stands in the row, and the menu opens.
-const START: usize = 4;
+const START: usize = 5;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Cmd {
@@ -221,7 +223,7 @@ fn the_one_menu_lists_the_apps_then_home_then_the_dashboards_views() {
     let targets: Vec<MenuTarget> = MENU_ITEMS.iter().map(|item| item.target).collect();
     assert_eq!(targets, ORDER);
     let labels: Vec<&str> = MENU_ITEMS.iter().map(|item| item.label).collect();
-    assert_eq!(labels, ["Navigation", "Apps", "Teleprompter", "Settings", "Dashboard", "To-dos", "Live", "Agents", "Day"]);
+    assert_eq!(labels, ["Navigation", "Apps", "Teleprompter", "Settings", "Ask", "Dashboard", "To-dos", "Live", "Translate", "Agents", "Day"]);
     // No speaker, no Music; and the menu does not list itself.
     assert!(!targets.contains(&MenuTarget::App(AppId::Music)));
     assert!(!targets.contains(&MenuTarget::App(AppId::Hub)));
@@ -234,8 +236,8 @@ fn the_menu_opens_on_the_dashboard_in_the_middle_of_the_row() {
     assert_eq!(rig.hub.selected_index(), START);
     assert_eq!(rig.hub.menu().position(), START as f32);
     assert_eq!(rig.at(), DASH);
-    // Four items either way; without Agents three to its right.
-    assert_eq!((START, ORDER.len() - 1 - START, WITHOUT.len() - 1 - START), (4, 4, 3));
+    // Five items either way; without Agents four to its right.
+    assert_eq!((START, ORDER.len() - 1 - START, WITHOUT.len() - 1 - START), (5, 5, 4));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -257,7 +259,7 @@ fn agents_is_in_the_row_only_where_there_are_agents_to_show() {
 
 #[test]
 fn without_agents_the_head_reaches_both_ends_from_the_middle_in_one_turn() {
-    for (deg, row) in [(-7.0, &[SETTINGS, PROMPTER, APPS, NAV][..]), (7.0, &[TODOS, LIVE, DAY])] {
+    for (deg, row) in [(-6.4, &[ASK, SETTINGS, PROMPTER, APPS, NAV][..]), (6.4, &[TODOS, LIVE, TRANSLATE, DAY])] {
         let mut rig = Rig::told(false);
         for target in row {
             rig.turn(deg, 20.0);
@@ -277,13 +279,13 @@ fn without_agents_the_head_reaches_both_ends_from_the_middle_in_one_turn() {
 fn without_agents_the_crown_walks_the_row_and_comes_round_its_ends() {
     let mut rig = Rig::told(false);
     let mut seen = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..WITHOUT.len() {
         seen.push(rig.at());
         rig.input(AppInput::CrownRotate(1));
     }
-    assert_eq!(seen, [DASH, TODOS, LIVE, DAY, NAV, APPS, PROMPTER, SETTINGS]);
+    assert_eq!(seen, [DASH, TODOS, LIVE, TRANSLATE, DAY, NAV, APPS, PROMPTER, SETTINGS, ASK]);
     assert_eq!(rig.at(), DASH);
-    for (steps, target) in [(-4, NAV), (4, NAV), (3, DAY), (-5, DAY)] {
+    for (steps, target) in [(-5, NAV), (5, NAV), (4, DAY), (-6, DAY)] {
         let mut rig = Rig::told(false);
         rig.input(AppInput::CrownRotate(steps));
         assert_eq!(rig.at(), target, "{steps} steps");
@@ -330,15 +332,16 @@ fn without_agents_the_picture_keeps_its_distances() {
     rig.rest(0.8);
     let frame = rig.draw();
     assert_eq!(frame.text("Live"), Some((270.0, 132.0, 22, 255)));
-    assert_eq!(frame.text("Day"), Some((420.0, 132.0, 19, 119)));
+    assert_eq!(frame.text("Translate"), Some((420.0, 132.0, 19, 119)));
+    assert_eq!(frame.text("Day"), Some((570.0, 132.0, 19, 68)));
     assert_eq!(frame.text("Agents"), None);
-    assert!(frame.cmds.contains(&Cmd::Line { x0: 60.0, y0: 186.0, x1: 480.0, y1: 186.0, w: 2.0, luma: 68 }));
+    assert!(frame.cmds.contains(&Cmd::Line { x0: 63.0, y0: 186.0, x1: 477.0, y1: 186.0, w: 2.0, luma: 68 }));
     let stops: Vec<f32> = frame.cmds.iter().filter_map(|cmd| match cmd {
         Cmd::Dot { cx, cy, r, luma: 119 } if *cy == 186.0 && *r == 3.5 => Some(*cx),
         _ => None,
     }).collect();
-    assert_eq!(stops, [60.0, 120.0, 180.0, 240.0, 300.0, 360.0, 480.0]);
-    assert_eq!(frame.caret_x(), Some(420.0));
+    assert_eq!(stops, [63.0, 109.0, 155.0, 201.0, 247.0, 293.0, 339.0, 431.0, 477.0]);
+    assert_eq!(frame.caret_x(), Some(385.0));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -350,15 +353,17 @@ fn without_agents_the_picture_keeps_its_distances() {
 fn crown_steps_walk_the_row_both_ways_and_come_round_its_ends() {
     let mut rig = Rig::new();
     let mut seen = vec![rig.at()];
-    for _ in 0..9 {
+    for _ in 0..ORDER.len() {
         rig.input(AppInput::CrownRotate(1));
         seen.push(rig.at());
     }
     // To the right end, Day, then round to the left end, Navigation, and on to the Dashboard.
-    assert_eq!(seen[..5], ORDER[START..]);
-    assert_eq!(seen[5..9], ORDER[..START]);
-    assert_eq!(seen[9], DASH, "all the way round to where it opened");
-    // One step back from the Dashboard is Settings: press, one step back, press.
+    assert_eq!(seen[..6], ORDER[START..]);
+    assert_eq!(seen[6..11], ORDER[..START]);
+    assert_eq!(seen[11], DASH, "all the way round to where it opened");
+    // One step back from the Dashboard is Ask: press, one step back, press. Then Settings.
+    rig.input(AppInput::CrownRotate(-1));
+    assert_eq!(rig.at(), ASK);
     rig.input(AppInput::CrownRotate(-1));
     assert_eq!(rig.at(), SETTINGS);
     rig.input(AppInput::CrownRotate(-3));
@@ -387,10 +392,12 @@ fn a_press_or_a_tap_opens_what_is_chosen_and_a_nod_does_not() {
 
 #[test]
 fn the_dashboards_views_are_opened_through_the_dashboard_app() {
-    let mut rig = Rig::new();
-    rig.input(AppInput::CrownRotate(4));
-    rig.input(AppInput::CrownPress);
-    assert!(matches!(rig.cmds[0], ShellCmd::OpenDashboard(DashboardView::Day)));
+    for (steps, view) in [(5, DashboardView::Day), (-1, DashboardView::Ask), (3, DashboardView::Translate)] {
+        let mut rig = Rig::new();
+        rig.input(AppInput::CrownRotate(steps));
+        rig.input(AppInput::CrownPress);
+        assert!(matches!(rig.cmds[0], ShellCmd::OpenDashboard(opened) if opened == view));
+    }
     let mut rig = Rig::new();
     rig.input(AppInput::CrownPress);
     assert!(matches!(rig.cmds[0], ShellCmd::OpenApp { app: AppId::Dashboard, .. }));
@@ -403,7 +410,7 @@ fn a_step_makes_the_head_the_middle_of_the_new_item() {
     assert_eq!(rig.at(), DASH);
     rig.input(AppInput::CrownRotate(1));
     assert_eq!(rig.at(), TODOS);
-    assert_eq!(rig.hub.menu().position(), 5.0);
+    assert_eq!(rig.hub.menu().position(), 6.0);
     // The rest of the old way to To-dos no longer counts toward Live.
     rig.turn(3.5, 20.0);
     assert_eq!(rig.at(), TODOS);
@@ -416,19 +423,19 @@ fn a_step_makes_the_head_the_middle_of_the_new_item() {
 // ---------------------------------------------------------------------------------------
 
 /// Was `imu_spatial_pan_and_magnetic_focus_snap`: the camera over a canvas with magnets is
-/// gone; seven degrees an item with hysteresis is what chooses now.
+/// gone; 6.4 degrees an item with hysteresis is what chooses now.
 #[test]
-fn turning_the_head_chooses_with_hysteresis_seven_degrees_an_item() {
+fn turning_the_head_chooses_with_hysteresis_6_4_degrees_an_item() {
     let mut rig = Rig::new();
     rig.turn(1.4, 10.0);
-    assert_eq!(rig.hub.menu().position(), 4.0, "inside the dead zone nothing moves");
-    rig.turn(2.7, 10.0); // 4.1 degrees: 59 %
+    assert_eq!(rig.hub.menu().position(), 5.0, "inside the dead zone nothing moves");
+    rig.turn(2.35, 10.0); // 3.75 degrees: 59 %
     assert_eq!(rig.at(), DASH);
-    rig.turn(0.2, 10.0); // 4.3 degrees: 61 %
+    rig.turn(0.2, 10.0); // 3.95 degrees: 62 %
     assert_eq!(rig.at(), TODOS);
-    rig.turn(-1.4, 10.0); // back to 2.9: still To-dos
+    rig.turn(-1.3, 10.0); // back to 2.65: still To-dos
     assert_eq!(rig.at(), TODOS);
-    rig.turn(-0.2, 10.0); // 2.7: 39 %
+    rig.turn(-0.2, 10.0); // 2.45: 38 %
     assert_eq!(rig.at(), DASH);
     // The head does not come round the end as steps do.
     for _ in 0..3 {
@@ -439,16 +446,16 @@ fn turning_the_head_chooses_with_hysteresis_seven_degrees_an_item() {
     assert_eq!(rig.opened(), None, "turning the head opens nothing");
 }
 
-/// The head moves the choice four items at most from where it last rested, so both ends are
+/// The head moves the choice five items at most from where it last rested, so both ends are
 /// one turn from the Dashboard; after 0.6 s of rest that place is the new middle.
 #[test]
-fn the_head_reaches_four_items_from_where_it_rested_and_no_further() {
+fn the_head_reaches_five_items_from_where_it_rested_and_no_further() {
     let mut rig = Rig::new();
     rig.turn(-40.0, 30.0);
     assert_eq!(rig.at(), NAV);
     rig.rest(0.8);
     assert_eq!(rig.hub.menu().position(), 0.0);
-    // A long turn goes four items and stops.
+    // A long turn goes five items and stops.
     rig.turn(60.0, 30.0);
     assert_eq!(rig.at(), DASH);
     rig.rest(0.8);
@@ -456,30 +463,57 @@ fn the_head_reaches_four_items_from_where_it_rested_and_no_further() {
     assert_eq!(rig.at(), DAY);
 }
 
-/// From the Dashboard each end is one move of the head, with no rest on the way: four items
-/// to Navigation and four to Day. The angles are little more than the least that will do (60 %
+/// From the Dashboard each end is one move of the head, with no rest on the way: five items
+/// to Navigation and five to Day. The angles are little more than the least that will do (60 %
 /// of the way to the last item).
 #[test]
 fn the_head_reaches_both_ends_from_the_middle_in_one_turn() {
     let mut rig = Rig::new();
-    rig.turn(-25.5, 20.0);
+    rig.turn(-29.8, 20.0);
     assert_eq!(rig.at(), NAV);
 
     let mut rig = Rig::new();
-    rig.turn(25.5, 20.0);
+    rig.turn(29.8, 20.0);
     assert_eq!(rig.at(), DAY);
 
     // Every item between is passed on the way, one at a time.
     let mut rig = Rig::new();
-    for target in [TODOS, LIVE, AGENTS, DAY] {
-        rig.turn(7.0, 20.0);
+    for target in [TODOS, LIVE, TRANSLATE, AGENTS, DAY] {
+        rig.turn(6.4, 20.0);
         assert_eq!(rig.at(), target);
+    }
+}
+
+/// How far the head turns from the Dashboard to the middle of either end of the row, and the least
+/// that chooses it. A head turns about 32 degrees with ease: when an item is added and this fails,
+/// the row needs a narrower step (`ROW`), not another number here.
+#[test]
+fn both_ends_are_within_32_degrees_of_the_middle() {
+    for (agents, count, left, right) in [(true, 11, 32.0, 32.0), (false, 10, 32.0, 25.6)] {
+        let row = Rig::told(agents).hub.menu().count();
+        assert_eq!(row, count, "the row has another length: say how far its ends are");
+        let after = count - 1 - START as u8;
+        for (way, items, reach) in [(-1.0, START as u8, left), (1.0, after, right)] {
+            let far = items as f32 * ROW.deg_per_item;
+            assert!((far - reach).abs() < 0.01 && far <= 32.01, "{count} items: {far} degrees to the end");
+            assert!(items <= ROW.reach, "{count} items: the end is out of the head's reach");
+            // Turned until the end is chosen.
+            let mut rig = Rig::told(agents);
+            let end = if way < 0.0 { 0 } else { count - 1 };
+            let mut turned = 0.0;
+            while rig.hub.menu().selected() != end {
+                rig.turn(way * 0.1, 6.0);
+                turned += 0.1;
+                assert!(turned <= reach, "{count} items: not there after {turned} degrees");
+            }
+            assert!((turned - (reach - 0.4 * ROW.deg_per_item)).abs() < 0.15, "{count} items: {turned} degrees");
+        }
     }
 }
 
 #[test]
 fn the_crown_reaches_both_ends_from_the_middle_either_way_round() {
-    for (steps, target) in [(-4, NAV), (5, NAV), (4, DAY), (-5, DAY)] {
+    for (steps, target) in [(-5, NAV), (6, NAV), (5, DAY), (-6, DAY)] {
         // In one go, and a step at a time.
         let mut rig = Rig::new();
         rig.input(AppInput::CrownRotate(steps));
@@ -530,13 +564,13 @@ fn past_the_reach_turning_back_answers_at_once() {
     rig.turn(60.0, 30.0);
     assert_eq!(rig.at(), DASH);
     rig.turn(-4.5, 30.0);
-    assert_eq!(rig.at(), SETTINGS);
+    assert_eq!(rig.at(), ASK);
 }
 
 #[test]
 fn a_fast_turn_holds_the_choice_until_the_head_slows() {
     let mut rig = Rig::new();
-    rig.turn(7.0, 120.0);
+    rig.turn(6.4, 120.0);
     assert_eq!(rig.at(), DASH);
     rig.rest(0.2);
     assert_eq!(rig.at(), TODOS);
@@ -568,7 +602,7 @@ fn under_a_banner_the_head_moves_nothing_and_is_zeroed_again_after() {
     assert_eq!(rig.at(), DASH);
     rig.sys.hold_still = false;
     rig.read(0.0);
-    assert_eq!(rig.hub.menu().position(), 4.0);
+    assert_eq!(rig.hub.menu().position(), 5.0);
     rig.turn(4.5, 20.0);
     assert_eq!(rig.at(), TODOS);
 }
@@ -587,7 +621,7 @@ fn yaw_wraps_across_the_seam_without_a_jump() {
         rig.tick();
     }
     assert_eq!(rig.at(), TODOS);
-    assert!(rig.hub.menu().position() < 5.0, "4.5 degrees, not 355");
+    assert!(rig.hub.menu().position() < 6.0, "4.5 degrees, not 355");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -598,7 +632,7 @@ fn yaw_wraps_across_the_seam_without_a_jump() {
 fn resting_on_an_item_opens_nothing_unless_hold_to_open_is_switched_on() {
     assert!(!SystemSnapshot::default().dwell_open, "off by default");
     let mut rig = Rig::new();
-    rig.turn(7.0, 20.0);
+    rig.turn(6.4, 20.0);
     rig.rest(3.0);
     assert_eq!(rig.opened(), None);
     assert_eq!(rig.hub.menu().ring(), None);
@@ -608,7 +642,7 @@ fn resting_on_an_item_opens_nothing_unless_hold_to_open_is_switched_on() {
 #[test]
 fn with_hold_to_open_the_ring_starts_after_the_settle_and_opens_when_full() {
     let mut rig = Rig::with_dwell();
-    rig.turn(7.0, 20.0);
+    rig.turn(6.4, 20.0);
     rig.read(0.0); // the head has stopped, and the sensor says so
     assert_eq!(rig.at(), TODOS);
     rig.rest(DWELL_SETTLE_S - 0.05);
@@ -641,7 +675,7 @@ fn the_item_the_menu_opens_on_never_opens_by_itself() {
 #[test]
 fn a_two_degree_move_drops_the_ring() {
     let mut rig = Rig::with_dwell();
-    rig.turn(7.0, 20.0);
+    rig.turn(6.4, 20.0);
     rig.rest(DWELL_SETTLE_S + 0.6);
     assert!(rig.hub.menu().ring().is_some());
     rig.turn(2.1, 10.0); // slow, but far enough; still on To-dos
@@ -657,7 +691,7 @@ fn a_two_degree_move_drops_the_ring() {
 #[test]
 fn turning_faster_than_fifteen_degrees_a_second_drops_the_ring() {
     let mut rig = Rig::with_dwell();
-    rig.turn(7.0, 20.0);
+    rig.turn(6.4, 20.0);
     rig.rest(DWELL_SETTLE_S + 0.6);
     assert!(rig.hub.menu().ring().is_some());
     rig.turn(0.5, 30.0); // a twitch: far less than two degrees, but quick
@@ -672,7 +706,7 @@ fn turning_faster_than_fifteen_degrees_a_second_drops_the_ring() {
 #[test]
 fn walking_and_steps_drop_the_ring() {
     let mut rig = Rig::with_dwell();
-    rig.turn(7.0, 20.0);
+    rig.turn(6.4, 20.0);
     rig.rest(DWELL_SETTLE_S + 0.6);
     assert!(rig.hub.menu().ring().is_some());
     rig.input(AppInput::CrownRotate(1));
@@ -711,7 +745,7 @@ fn a_step_or_a_choice_made_with_the_head_starts_the_eight_seconds_again() {
     rig.input(AppInput::CrownRotate(1));
     rig.rest(6.0);
     assert_eq!(rig.went_home(), 0);
-    rig.turn(-7.0, 20.0); // back to the Dashboard by head
+    rig.turn(-6.4, 20.0); // back to the Dashboard by head
     assert_eq!(rig.at(), DASH);
     rig.rest(6.0);
     assert_eq!(rig.went_home(), 0);
@@ -785,21 +819,21 @@ fn at_rest_the_chosen_item_is_centred_in_brackets_with_its_neighbours_dimmer() {
 
     // Its neighbours: 150 px either side, 19 px, the quiet tier.
     assert_eq!(frame.text("To-dos"), Some((120.0, 132.0, 19, 119)));
-    assert_eq!(frame.text("Agents"), Some((420.0, 132.0, 19, 119)));
+    assert_eq!(frame.text("Translate"), Some((420.0, 132.0, 19, 119)));
     // Those beyond the key column are only a trace at the edge, and the rest are not drawn.
-    assert_eq!(frame.text("Day"), Some((570.0, 132.0, 19, 68)));
+    assert_eq!(frame.text("Agents"), Some((570.0, 132.0, 19, 68)));
     assert_eq!(frame.text("Dashboard"), Some((-30.0, 132.0, 19, 68)));
-    assert_eq!(frame.text("Settings"), None);
+    assert_eq!(frame.text("Ask"), None);
 
     // The rail: a rule, one stop an item (a ring for the chosen one), the caret on that stop.
-    assert!(frame.cmds.contains(&Cmd::Line { x0: 58.0, y0: 186.0, x1: 482.0, y1: 186.0, w: 2.0, luma: 68 }));
+    assert!(frame.cmds.contains(&Cmd::Line { x0: 60.0, y0: 186.0, x1: 480.0, y1: 186.0, w: 2.0, luma: 68 }));
     let stops: Vec<f32> = frame.cmds.iter().filter_map(|cmd| match cmd {
         Cmd::Dot { cx, cy, r, luma: 119 } if *cy == 186.0 && *r == 3.5 => Some(*cx),
         _ => None,
     }).collect();
-    assert_eq!(stops, [58.0, 111.0, 164.0, 217.0, 270.0, 323.0, 429.0, 482.0]);
-    assert!(frame.cmds.contains(&Cmd::Circle { cx: 376.0, cy: 186.0, r: 6.0, w: 2.0, luma: 255 }));
-    assert_eq!(frame.caret_x(), Some(376.0));
+    assert_eq!(stops, [60.0, 102.0, 144.0, 186.0, 228.0, 270.0, 312.0, 396.0, 438.0, 480.0]);
+    assert!(frame.cmds.contains(&Cmd::Circle { cx: 354.0, cy: 186.0, r: 6.0, w: 2.0, luma: 255 }));
+    assert_eq!(frame.caret_x(), Some(354.0));
     assert_eq!(frame.text("Press: open  \u{b7}  press twice: dashboard").map(|t| (t.2, t.3)), Some((16, 187)));
 }
 
@@ -809,7 +843,7 @@ fn the_menu_opens_with_the_dashboard_centred_and_the_caret_on_its_stop() {
     let frame = rig.draw();
     assert_eq!(frame.text("Dashboard"), Some((270.0, 132.0, 22, 255)));
     assert_eq!(frame.text("To-dos"), Some((420.0, 132.0, 19, 119)));
-    assert_eq!(frame.text("Settings"), Some((120.0, 132.0, 19, 119)));
+    assert_eq!(frame.text("Ask"), Some((120.0, 132.0, 19, 119)));
     assert_eq!(frame.caret_x(), Some(270.0));
 }
 
@@ -818,19 +852,19 @@ fn mid_tilt_the_caret_is_between_two_stops_and_the_row_has_moved_with_the_head()
     let mut rig = Rig::new();
     rig.input(AppInput::CrownRotate(2));
     rig.rest(0.8);
-    rig.turn(3.85, 10.0); // 55 % of the way to Agents
+    rig.turn(3.52, 10.0); // 55 % of the way to Translate
     // The row follows the head smoothed, a moment behind it.
     rig.rest(0.3);
     assert_eq!(rig.at(), LIVE);
     let frame = rig.draw();
     let caret = frame.caret_x().unwrap();
-    assert!(caret > 395.0 && caret < 417.0, "between the stops at 376 and 429: {caret}");
+    assert!(caret > 369.0 && caret < 387.0, "between the stops at 354 and 396: {caret}");
     let (x, ..) = frame.text("Live").unwrap();
     assert!(x < 200.0, "the row has gone left under the head: {x}");
     // The brackets stay with the chosen item.
     assert!(frame.bracket_corners().iter().all(|(cx, _)| (cx - x).abs() < 75.0));
-    // And Day has come into view.
-    assert!(frame.text("Day").unwrap().0 < 500.0);
+    // And Agents has come into view.
+    assert!(frame.text("Agents").unwrap().0 < 500.0);
 }
 
 /// Nothing the panel cannot show well: no filled boxes, no bitmaps, no stroke under 2 px, and
@@ -885,20 +919,20 @@ fn the_brackets_glide_to_the_item_chosen_and_the_caret_does_not_shake_with_the_h
     for _ in 0..12 {
         rig.hub.tick(1.0 / 60.0, &rig.sys, &mut rig.anim, &mut cmds);
         assert!(rig.hub.capabilities().continuous_render);
-        // Against the row, in items: from Live (5) towards Agents (6).
-        let (agents_x, ..) = rig.draw().text("Agents").unwrap();
-        seen.push(6.0 + (bracket_x(&mut rig) - agents_x) / 150.0);
+        // Against the row, in items: from Live (7) towards Translate (8).
+        let (next_x, ..) = rig.draw().text("Translate").unwrap();
+        seen.push(8.0 + (bracket_x(&mut rig) - next_x) / 150.0);
     }
-    assert!(seen[0] > 5.0 && seen[0] < 5.5, "{seen:?}");
+    assert!(seen[0] > 7.0 && seen[0] < 7.5, "{seen:?}");
     assert!(seen.windows(2).all(|pair| pair[1] >= pair[0]), "{seen:?}");
-    assert_eq!(seen[11], 6.0, "{seen:?}");
+    assert_eq!(seen[11], 8.0, "{seen:?}");
     rig.rest(0.8);
     assert_eq!(bracket_x(&mut rig), 270.0);
     assert!(!rig.hub.capabilities().continuous_render);
 
     // The head turning steadily, as the sensor reports it: nothing for a frame or two, then a
     // step of a tenth to three tenths of a degree at once. Unsmoothed the caret would stand
-    // still and then jump up to 2.6 px; smoothed it moves every frame, by about as much.
+    // still and then jump up to 2 px; smoothed it moves every frame, by about as much.
     let mut last = rig.draw().caret_x().unwrap();
     let (mut wait, mut owed, mut steps) = (0u32, 0.0f32, Vec::new());
     for n in 0u32..66 {
@@ -917,12 +951,13 @@ fn the_brackets_glide_to_the_item_chosen_and_the_caret_does_not_shake_with_the_h
         steps.push(caret - last);
         last = caret;
     }
-    // Once it is under way (past the slack round the item, and up to speed): never still,
+    // Once it is under way (past the slack round the item, up to speed, and not yet in the slack
+    // round the next, 4.9 degrees on): never still,
     // never a jump, and one frame's step much like the next. Unsmoothed, the steps here
-    // would be 0, 1.4, 2.9 or 4.3 px.
-    let steady = &steps[28..56];
+    // would be 0, 1.1, 2.3 or 3.4 px.
+    let steady = &steps[28..46];
     let (least, most) = steady.iter().fold((f32::MAX, 0.0f32), |(least, most), step| (least.min(*step), most.max(*step)));
-    assert!(least > 1.0 && most < 1.9, "the caret's steps, px a frame: {least} to {most}: {steps:?}");
+    assert!(least > 0.8 && most < 1.5, "the caret's steps, px a frame: {least} to {most}: {steps:?}");
     assert!(steady.windows(2).all(|pair| (pair[1] - pair[0]).abs() < 0.35), "{steps:?}");
     rig.rest(0.8);
 

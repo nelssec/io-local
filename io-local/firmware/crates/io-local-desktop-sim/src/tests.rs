@@ -1,7 +1,7 @@
 //! End-to-end io-local integration tests covering `IoLocalShell`, `IoLocalAppSet`,
 //! `DirtyTracker`, `SoftBackend`, live interactive HTTP simulator (`--serve`), animation
 //! progression filmstrips, universal zero-redraw convergence, unconditional `ShakeSleep`,
-//! off-state Toast wake, bidirectional settings sync, and Quick Panel Crown + IMU anchoring.
+//! off-state Toast wake, and bidirectional settings sync.
 
 use std::path::PathBuf;
 
@@ -12,17 +12,13 @@ use io_local_app_hub::MenuTarget;
 use io_local_app_settings::SettingRow;
 use io_local_protocol::AppPayload;
 use io_local_protocol::music::{MusicLyricLine, MusicMessage, MusicMeta};
-use io_local_protocol::nav::{
-    BuildingFootprint, Maneuver, NavDisplayMode, NavMessage, NavSummary, NavVectorFrame,
-    RoutePoint,
-};
 use io_local_protocol::notify::{NotificationToast, NotifyAppKind, NotifyMessage};
 use io_local_protocol::system::{
     ClockSync, HandoffCmd, PhoneState, SettingsSync, SystemMessage, WakeMode,
 };
 use io_local_shell::{
-    HardwareSetting, LONG_PRESS_MIN_SCREEN_SCALE, IoLocalShell, PowerState, QuickAction,
-    QuickPanel, ShellInput, ShellOutbound,
+    HardwareSetting, LONG_PRESS_MIN_SCREEN_SCALE, IoLocalShell, PowerState,
+    ShellInput, ShellOutbound,
 };
 use io_local_ui::{RectF, RenderBackend, TextAlign, luma};
 
@@ -106,43 +102,6 @@ fn assert_converges_to_zero_redraw(
     }
 }
 
-fn sample_stationary_nav_packets(mode: NavDisplayMode) -> (NavSummary, NavVectorFrame) {
-    let summary = NavSummary {
-        maneuver: Maneuver::TurnRight,
-        dist_to_turn_m: 120,
-        remaining_m: 1_850,
-        remaining_min: 14,
-        near_junction: false,
-        mode,
-        road_name: hstr("复兴中路"),
-        eta_text: hstr("19:01 到达"),
-    };
-    let mut route = HVec::new();
-    let _ = route.push(RoutePoint { x_dm: 0, z_dm: 0 });
-    let _ = route.push(RoutePoint { x_dm: 0, z_dm: 220 });
-    let _ = route.push(RoutePoint { x_dm: 140, z_dm: 340 });
-
-    let mut buildings = HVec::new();
-    let _ = buildings.push(BuildingFootprint {
-        cx_dm: -140,
-        cz_dm: 180,
-        w_dm: 90,
-        d_dm: 110,
-        h_dm: 140,
-        yaw_cdeg: 0,
-    });
-
-    let frame = NavVectorFrame {
-        seq: 1,
-        heading_cdeg: 0,
-        speed_cms: 0, // Strictly stationary!
-        route,
-        buildings,
-        pois: HVec::new(),
-    };
-    (summary, frame)
-}
-
 fn sample_toast(id: u32, ttl_ms: u16) -> NotificationToast {
     NotificationToast {
         id,
@@ -203,12 +162,12 @@ fn wake_hub_crown_opens_all_three_apps() {
     warmup_frames(&mut shell, &mut apps, &backend, 25, FRAME_DT_S);
 
     // Steps of the crown from the Dashboard, where the app menu opens, back to the apps on its
-    // left: -1=Settings, -2=Teleprompter, -3=Apps, -4=Navigation.
+    // left: -1=Ask, -2=Settings, -3=Teleprompter, -4=Apps, -5=Navigation.
     let targets = [
-        (-4i16, AppId::Nav),
-        (-2i16, AppId::Prompter),
+        (-5i16, AppId::Nav),
+        (-3i16, AppId::Prompter),
         (0i16, AppId::Dashboard),
-        (-1i16, AppId::Settings),
+        (-2i16, AppId::Settings),
     ];
 
     for (steps, expected_app) in targets {
@@ -235,53 +194,6 @@ fn wake_hub_crown_opens_all_three_apps() {
         assert_eq!(shell.active_app(), AppId::Hub);
         warmup_frames(&mut shell, &mut apps, &backend, 25, FRAME_DT_S);
     }
-}
-
-#[test]
-fn quick_panel_pointer_hover_and_temple_tap_mutates_settings() {
-    let mut backend = SoftBackend::new();
-    let mut apps = IoLocalAppSet::new();
-    let mut shell = IoLocalShell::new_active(&mut apps);
-    warmup_frames(&mut shell, &mut apps, &backend, 24, FRAME_DT_S);
-
-    let initial_brightness = shell.system().brightness;
-    let initial_distance = shell.system().distance_preset;
-
-    // Double-click opens Quick Control Panel & enables IMU radial pointer.
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut apps);
-    assert!(shell.quick_panel().is_open());
-    assert!(shell.pointer().enabled);
-
-    // Hover over Brightness tile and tap temple -> mutates brightness!
-    let (bx, by) = QuickPanel::cell_center(QuickAction::Brightness);
-    for _ in 0..20 {
-        shell.set_pointer_screen_pos(bx, by, FRAME_DT_S);
-        warmup_frames(&mut shell, &mut apps, &backend, 1, FRAME_DT_S);
-    }
-    assert_eq!(shell.pointer().hovered(), Some(QuickAction::Brightness.widget_id()));
-    shell.handle_input(ShellInput::TempleTap, &mut apps);
-    assert_ne!(
-        shell.system().brightness,
-        initial_brightness,
-        "TempleTap on Brightness tile must mutate brightness"
-    );
-
-    // Hover over FocusDepth tile and tap temple -> cycles distance preset!
-    let (fx, fy) = QuickPanel::cell_center(QuickAction::FocusDepth);
-    for _ in 0..20 {
-        shell.set_pointer_screen_pos(fx, fy, FRAME_DT_S);
-        warmup_frames(&mut shell, &mut apps, &backend, 1, FRAME_DT_S);
-    }
-    assert_eq!(shell.pointer().hovered(), Some(QuickAction::FocusDepth.widget_id()));
-    shell.handle_input(ShellInput::TempleTap, &mut apps);
-    assert_eq!(
-        shell.system().distance_preset,
-        (initial_distance + 1) % 3,
-        "TempleTap on FocusDepth tile must cycle distance preset"
-    );
-
-    render_mono(&mut shell, &mut apps, &mut backend);
-    assert!(backend.non_zero_pixels() > 500);
 }
 
 #[test]
@@ -322,23 +234,20 @@ fn handoff_start_nav_pause_by_phone_wake_and_stop_projection() {
 }
 
 #[test]
-fn shake_sleep_unconditionally_sleeps_from_quick_panel_plus_toast() {
+fn shake_sleep_unconditionally_sleeps_under_a_toast() {
     let backend = SoftBackend::new();
     let mut apps = IoLocalAppSet::new();
     let mut shell = IoLocalShell::new_active(&mut apps);
     warmup_frames(&mut shell, &mut apps, &backend, 20, FRAME_DT_S);
 
-    // Open Quick Panel AND pop a top Toast simultaneously.
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut apps);
+    // Pop a top Toast.
     shell.on_notify_message(NotifyMessage::Toast(sample_toast(77, 4500)));
     warmup_frames(&mut shell, &mut apps, &backend, 24, FRAME_DT_S);
-    assert!(shell.quick_panel().is_open());
     assert!(shell.toast().is_visible());
 
-    // ShakeSleep MUST unconditionally dismiss Quick Panel & Toast and power off display!
+    // ShakeSleep MUST unconditionally dismiss the Toast and power off display!
     shell.handle_input(ShellInput::ShakeSleep, &mut apps);
     assert_eq!(shell.power_state(), PowerState::Off);
-    assert!(!shell.quick_panel().is_open());
     assert!(!shell.toast().is_visible());
     assert!(!shell.pointer().enabled);
 
@@ -410,13 +319,13 @@ fn soft_backend_radial_dim_edge_fade_and_text_sweep_primitives() {
 }
 
 #[test]
-fn all_fourteen_dumped_screens_and_filmstrips_are_valid_non_empty_pngs() {
+fn all_dumped_screens_and_filmstrips_are_valid_non_empty_pngs() {
     let mut backend = SoftBackend::new();
     let out_dir: PathBuf = std::env::temp_dir().join("rayneo_io_local_desktop_sim_test_frames");
     let _ = std::fs::remove_dir_all(&out_dir);
 
     let reports = dump_all_scenes(&mut backend, &out_dir, 1).expect("dump_all_scenes failed");
-    assert_eq!(reports.len(), 14, "expected 11 screens + 3 animation filmstrips");
+    assert_eq!(reports.len(), 13, "expected 10 screens + 3 animation filmstrips");
 
     for rep in &reports {
         assert!(
@@ -443,9 +352,9 @@ fn all_fourteen_dumped_screens_and_filmstrips_are_valid_non_empty_pngs() {
         assert_eq!((w, h), (rep.width, rep.height));
     }
 
-    // Verify 12_nav_3d_stereo_lr.png exact binocular stereo dimensions & disparity
-    let stereo = &reports[10];
-    assert_eq!(stereo.name, "12_nav_3d_stereo_lr.png");
+    // Verify 12_stereo_lr.png exact binocular stereo dimensions & disparity
+    let stereo = &reports[9];
+    assert_eq!(stereo.name, "12_stereo_lr.png");
     assert_eq!((stereo.width, stereo.height), (1080, 220));
     let diff = stereo.stereo_diff_pixels.expect("stereo diff must be measured");
     assert!(
@@ -459,7 +368,7 @@ fn all_fourteen_dumped_screens_and_filmstrips_are_valid_non_empty_pngs() {
         "14_anim_music_sweep.png",
         "15_anim_charge_ring.png",
     ];
-    for (rep, expected_name) in reports[11..14].iter().zip(expected_filmstrips.iter()) {
+    for (rep, expected_name) in reports[10..13].iter().zip(expected_filmstrips.iter()) {
         assert_eq!(rep.name, *expected_name);
         assert_eq!(
             (rep.width, rep.height),
@@ -480,7 +389,7 @@ fn all_fourteen_dumped_screens_and_filmstrips_are_valid_non_empty_pngs() {
 // ============================================================================
 
 #[test]
-fn universal_zero_redraw_convergence_across_all_eleven_static_screens() {
+fn universal_zero_redraw_convergence_across_all_ten_static_screens() {
     let backend = SoftBackend::new();
 
     // 1. The app menu at rest on the Dashboard, where it opens
@@ -492,12 +401,12 @@ fn universal_zero_redraw_convergence_across_all_eleven_static_screens() {
         assert!(shell.should_power_display());
     }
 
-    // 2. The app menu after steps of the crown (four back, to the left end of the row: Navigation)
+    // 2. The app menu after steps of the crown (five back, to the left end of the row: Navigation)
     {
         let (mut shell, mut apps) = make_clock_seeded_os();
         shell.wake_to_active(&mut apps);
         warmup_frames(&mut shell, &mut apps, &backend, 30, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownRotate(-4), &mut apps);
+        shell.handle_input(ShellInput::CrownRotate(-5), &mut apps);
         assert_eq!(apps.hub.focused(), MenuTarget::App(AppId::Nav));
         assert_converges_to_zero_redraw("Hub focused", &mut shell, &mut apps, &backend, 120);
         assert!(shell.should_power_display());
@@ -578,33 +487,11 @@ fn universal_zero_redraw_convergence_across_all_eleven_static_screens() {
         assert_eq!(apps.music.position_ms(), 180_000);
     }
 
-    // 7. Stationary Nav 3D (speed_cms == 0 in live mode + immune to tiny IMU jitter)
+    // 7. The Navigation page, and small movements of the head on it
     {
         let (mut shell, mut apps) = make_clock_seeded_os();
         shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::StartNav), &mut apps);
-        let (summary, frame) = sample_stationary_nav_packets(NavDisplayMode::Immersive3D);
-        shell.on_app_payload(&AppPayload::Nav(NavMessage::Summary(summary)), &mut apps);
-        shell.on_app_payload(&AppPayload::Nav(NavMessage::VectorFrame(frame)), &mut apps);
-        assert_converges_to_zero_redraw(
-            "Stationary Nav 3D",
-            &mut shell,
-            &mut apps,
-            &backend,
-            120,
-        );
-
-        // Stationary MEMS yaw jitter below deadzone (±0.08 deg < 0.25 deg) must not wake GPU!
-        shell.handle_input(
-            ShellInput::ImuMotion {
-                yaw_deg: 0.0,
-                pitch_deg: 0.0,
-                roll_deg: 0.0,
-                yaw_rate_dps: 0.0,
-                pitch_rate_dps: 0.0,
-                dt_s: FRAME_DT_S,
-            },
-            &mut apps,
-        );
+        assert_converges_to_zero_redraw("Navigation", &mut shell, &mut apps, &backend, 120);
         for i in 0..8 {
             let jitter = if i % 2 == 0 { 0.08 } else { -0.08 };
             shell.handle_input(
@@ -619,45 +506,8 @@ fn universal_zero_redraw_convergence_across_all_eleven_static_screens() {
                 &mut apps,
             );
             shell.tick(FRAME_DT_S, &mut apps);
-            assert!(
-                !shell.needs_render(&apps),
-                "Stationary Nav 3D woke GPU on sub-deadzone IMU yaw jitter ({jitter} deg)"
-            );
+            assert!(!shell.needs_render(&apps), "drawn again for {jitter} deg");
         }
-    }
-
-    // 8. Stationary Nav Lite (NavDisplayMode::Lite + speed_cms == 0)
-    {
-        let (mut shell, mut apps) = make_clock_seeded_os();
-        shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::StartNav), &mut apps);
-        let (summary, frame) = sample_stationary_nav_packets(NavDisplayMode::Lite);
-        shell.on_app_payload(&AppPayload::Nav(NavMessage::Summary(summary)), &mut apps);
-        shell.on_app_payload(&AppPayload::Nav(NavMessage::VectorFrame(frame)), &mut apps);
-        assert_eq!(apps.nav.mode(), NavDisplayMode::Lite);
-        assert_converges_to_zero_redraw(
-            "Stationary Nav Lite",
-            &mut shell,
-            &mut apps,
-            &backend,
-            120,
-        );
-    }
-
-    // 11. Quick Panel idle (open, pointer settled)
-    {
-        let (mut shell, mut apps) = make_clock_seeded_os();
-        shell.wake_to_active(&mut apps);
-        warmup_frames(&mut shell, &mut apps, &backend, 24, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownDoubleClick, &mut apps);
-        assert!(shell.quick_panel().is_open());
-        assert_converges_to_zero_redraw(
-            "Quick Panel idle",
-            &mut shell,
-            &mut apps,
-            &backend,
-            120,
-        );
-        assert!(shell.quick_panel().is_open());
     }
 }
 
@@ -685,10 +535,6 @@ fn unconditional_shake_sleep_from_every_os_state_clears_handoff_and_powers_off()
             shell.handoff_app(),
             None,
             "ShakeSleep from {state_name} must clear handoff_app"
-        );
-        assert!(
-            !shell.quick_panel().is_open(),
-            "ShakeSleep from {state_name} must close Quick Panel"
         );
         assert!(
             !shell.toast().is_visible(),
@@ -757,17 +603,6 @@ fn unconditional_shake_sleep_from_every_os_state_clears_handoff_and_powers_off()
         warmup_frames(&mut shell, &mut apps, &backend, 24, FRAME_DT_S);
         assert_eq!(shell.active_app(), AppId::Settings);
         verify_shake_sleeps("Settings", &mut shell, &mut apps, false);
-    }
-
-    // 6. Quick Panel (open over active handoff Nav app)
-    {
-        let (mut shell, mut apps) = make_clock_seeded_os();
-        shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::StartNav), &mut apps);
-        shell.handle_input(ShellInput::CrownDoubleClick, &mut apps);
-        warmup_frames(&mut shell, &mut apps, &backend, 24, FRAME_DT_S);
-        assert!(shell.quick_panel().is_open());
-        assert!(shell.system().handoff_active);
-        verify_shake_sleeps("Quick Panel", &mut shell, &mut apps, true);
     }
 
     // 7. Glance (including while a handoff was paused by phone wake)
@@ -899,6 +734,7 @@ fn bidirectional_local_settings_sync_emits_without_echo_loop() {
         captions_enabled: false,
         translation_enabled: true,
         picture_row: 60,
+        brightness_fixed: false,
     };
     shell.on_system_message(SystemMessage::SettingsSync(remote_sync), &mut apps);
     assert_eq!(shell.settings_sync(), remote_sync);
@@ -928,119 +764,6 @@ fn bidirectional_local_settings_sync_emits_without_echo_loop() {
         &mut apps,
         &backend,
         120,
-    );
-}
-
-#[test]
-fn quick_panel_crown_rotate_reanchors_imu_against_stationary_jitter() {
-    let backend = SoftBackend::new();
-    let (mut shell, mut apps) = make_clock_seeded_os();
-    shell.wake_to_active(&mut apps);
-    warmup_frames(&mut shell, &mut apps, &backend, 24, FRAME_DT_S);
-
-    // Establish realistic non-zero head pose before opening Quick Panel.
-    let base_yaw = 14.0f32;
-    let base_pitch = -4.5f32;
-    shell.handle_input(
-        ShellInput::ImuMotion {
-            yaw_deg: base_yaw,
-            pitch_deg: base_pitch,
-            roll_deg: 0.0,
-            yaw_rate_dps: 0.0,
-            pitch_rate_dps: 0.0,
-            dt_s: FRAME_DT_S,
-        },
-        &mut apps,
-    );
-
-    // Open Quick Panel and settle (`ImuPointer` starts centered on `FocusDepth`).
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut apps);
-    warmup_frames(&mut shell, &mut apps, &backend, 36, FRAME_DT_S);
-    assert!(shell.quick_panel().is_open());
-
-    // Move pointer off-center to Brightness and rotate crown to adjust brightness directly
-    // while keeping hover anchored against stationary MEMS IMU jitter.
-    let (bx, by) = QuickPanel::cell_center(QuickAction::Brightness);
-    shell.set_pointer_screen_pos(bx, by, FRAME_DT_S);
-    shell.handle_input(
-        ShellInput::ImuMotion {
-            yaw_deg: base_yaw,
-            pitch_deg: base_pitch,
-            roll_deg: 0.0,
-            yaw_rate_dps: 0.0,
-            pitch_rate_dps: 0.0,
-            dt_s: FRAME_DT_S,
-        },
-        &mut apps,
-    );
-    let initial_b = shell.system().brightness;
-    shell.handle_input(ShellInput::CrownRotate(1), &mut apps);
-    assert!(shell.system().brightness > initial_b);
-    assert_eq!(
-        shell.pointer().hovered(),
-        Some(QuickAction::Brightness.widget_id())
-    );
-    // Re-anchor pointer on LightHome using the same flow and verify stationary jitter holds it.
-    let (lx, ly) = QuickPanel::cell_center(QuickAction::LightHome);
-    shell.set_pointer_screen_pos(lx, ly, FRAME_DT_S);
-    shell.handle_input(
-        ShellInput::ImuMotion {
-            yaw_deg: base_yaw,
-            pitch_deg: base_pitch,
-            roll_deg: 0.0,
-            yaw_rate_dps: 0.0,
-            pitch_rate_dps: 0.0,
-            dt_s: FRAME_DT_S,
-        },
-        &mut apps,
-    );
-    assert_eq!(
-        shell.pointer().hovered(),
-        Some(QuickAction::LightHome.widget_id())
-    );
-
-    // Pump 30 frames of stationary MEMS IMU jitter around (base_yaw, base_pitch):
-    // pointer MUST remain anchored on LightHome and NEVER snap back to viewport center!
-    for i in 0..30 {
-        let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-        shell.handle_input(
-            ShellInput::ImuMotion {
-                yaw_deg: base_yaw + sign * 0.08,
-                pitch_deg: base_pitch - sign * 0.05,
-                roll_deg: 0.0,
-                yaw_rate_dps: sign * 0.25,
-                pitch_rate_dps: -sign * 0.15,
-                dt_s: FRAME_DT_S,
-            },
-            &mut apps,
-        );
-        warmup_frames(&mut shell, &mut apps, &backend, 1, FRAME_DT_S);
-        assert_eq!(
-            shell.pointer().hovered(),
-            Some(QuickAction::LightHome.widget_id()),
-            "Stationary IMU jitter on frame {i} must not pull CrownRotate focus off LightHome"
-        );
-    }
-
-    // Verify a deliberate large head turn rightward STILL moves pointer naturally onto another tile.
-    for _ in 0..24 {
-        shell.handle_input(
-            ShellInput::ImuMotion {
-                yaw_deg: base_yaw + 10.0,
-                pitch_deg: base_pitch,
-                roll_deg: 0.0,
-                yaw_rate_dps: 0.0,
-                pitch_rate_dps: 0.0,
-                dt_s: FRAME_DT_S,
-            },
-            &mut apps,
-        );
-        warmup_frames(&mut shell, &mut apps, &backend, 1, FRAME_DT_S);
-    }
-    assert_ne!(
-        shell.pointer().hovered(),
-        Some(QuickAction::LightHome.widget_id()),
-        "Deliberate head yaw turn should still move pointer away from Crown-anchored tile"
     );
 }
 
@@ -1113,13 +836,11 @@ fn animation_filmstrip_trajectories_match_glance_music_and_charge_ring_physics()
         );
     }
 
-    // 3. Charge Ring EaseOutCubic progression over Quick Panel at t=0.15, 0.40, 0.65, 0.84s
+    // 3. Charge Ring EaseOutCubic progression at t=0.15, 0.40, 0.65, 0.84s
     {
         let (mut shell, mut apps) = make_clock_seeded_os();
         shell.wake_to_active(&mut apps);
         warmup_frames(&mut shell, &mut apps, &backend, 24, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownDoubleClick, &mut apps);
-        warmup_frames(&mut shell, &mut apps, &backend, 36, FRAME_DT_S);
         shell.handle_input(ShellInput::CrownLongPressStart, &mut apps);
 
         let mut prev_prog = 0.0f32;
@@ -1232,9 +953,9 @@ fn live_server_clock_gating_converges_to_zero_redraw_and_wakes_on_crown_rotate()
     }
     assert!(last_skip_pct > 5.0);
 
-    // Inject crown_rotate(-4): immediately wakes rendering (X-Rendered: 1) and chooses
+    // Inject crown_rotate(-5): immediately wakes rendering (X-Rendered: 1) and chooses
     // Navigation, at the left end of the menu.
-    let inp = sim.handle_http_request("POST", "/api/input?kind=crown_rotate&v1=-4");
+    let inp = sim.handle_http_request("POST", "/api/input?kind=crown_rotate&v1=-5");
     assert_eq!(inp.status_code, 200);
     assert_eq!(sim.apps().hub.focused(), MenuTarget::App(AppId::Nav));
 
@@ -1342,14 +1063,13 @@ fn live_server_shake_sleep_wake_toast_handoff_music_nav_stereo_settings() {
         "Stereo L/R frame must show true binocular disparity (diff={stereo_diff})"
     );
 
-    // 7. Open Settings + Double-click Quick Panel + Hold 0.85s exit + Reset.
+    // 7. Open Settings + two quick presses + Hold 0.85s exit + Reset.
     let hs = sim.handle_http_request("POST", "/api/input?kind=handoff_settings");
     assert_eq!(hs.status_code, 200);
     assert_eq!(hs.header("X-App"), Some("Settings"));
 
-    let qp = sim.handle_http_request("POST", "/api/input?kind=crown_double_click");
-    assert_eq!(qp.header("X-Quick-Panel"), Some("1"));
-    assert_eq!(qp.header("X-Pointer-Active"), Some("1"));
+    let two = sim.handle_http_request("POST", "/api/input?kind=crown_double_click");
+    assert_eq!(two.header("X-Pointer-Active"), Some("0"));
 
     let hold_on = sim.handle_http_request("POST", "/api/input?kind=crown_hold&v1=1");
     assert_eq!(hold_on.status_code, 200);
@@ -1655,7 +1375,7 @@ mod hosted_apps {
             let mut rig = Self { shell, apps };
             rig.say(HostedMessage::Catalog([HostedApp { id: 5, icon: 0, name: "One".try_into().unwrap() }].into_iter().collect()));
             rig.input(ShellInput::CrownShortPress);
-            rig.input(ShellInput::CrownRotate(-3));
+            rig.input(ShellInput::CrownRotate(-4));
             rig.rest(0.5);
             rig.input(ShellInput::CrownShortPress);
             assert_eq!(rig.shell.active_app(), AppId::Hosted);
@@ -1673,20 +1393,18 @@ mod hosted_apps {
     }
 
     #[test]
-    fn a_double_press_a_long_press_and_a_shake_stay_with_the_glasses() {
+    fn a_second_quick_press_a_long_press_and_a_shake_stay_with_the_glasses() {
         let inputs = |rig: &mut Rig| rig.said().iter().filter(|r| matches!(r, HostedReply::Input { .. })).count();
         let mut rig = Rig::open();
         rig.input(ShellInput::CrownRotate(1));
         rig.input(ShellInput::CrownShortPress);
         assert_eq!(inputs(&mut rig), 2);
 
-        // Double press: the quick panel, over the app; what is done there is not the app's either.
-        rig.input(ShellInput::CrownDoubleClick);
-        assert!(rig.shell.quick_panel().is_open());
-        rig.input(ShellInput::CrownRotate(1));
+        // Two quick presses: the app has the first, at once, and nothing opens over it.
+        rig.input(ShellInput::CrownFirstPress);
+        assert_eq!(inputs(&mut rig), 1);
         rig.input(ShellInput::CrownDoubleClick);
         rig.rest(0.5);
-        assert!(!rig.shell.quick_panel().is_open());
         assert_eq!((inputs(&mut rig), rig.shell.active_app()), (0, AppId::Hosted));
 
         // Long press: home, and the app is closed on the glasses.

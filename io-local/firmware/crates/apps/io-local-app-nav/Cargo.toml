@@ -7,8 +7,7 @@ license.workspace = true
 [dependencies]
 io-local-anim = { workspace = true }
 io-local-icons = { workspace = true }
-io-local-protocol = { workspace = true }
 io-local-ui = { workspace = true }
 io-local-app-sdk = { workspace = true }
+io-local-app-dashboard = { workspace = true }
 heapless = { workspace = true }
-libm = { workspace = true }

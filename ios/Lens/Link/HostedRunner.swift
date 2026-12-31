@@ -60,7 +60,7 @@ actor HostedRunner {
         if let running {
             let still = self.apps.first { $0.package.id == running.id }
             if still?.package != running || still?.grants.hosts != was?.grants.hosts || still?.grants.homes != was?.grants.homes
-                || (still?.grants.calendar == nil) != (was?.grants.calendar == nil) {
+                || (still?.grants.calendar == nil) != (was?.grants.calendar == nil) || (still?.grants.notice == nil) != (was?.grants.notice == nil) {
                 await stop(nil)
             } else if let new = still?.grants.settings, new != was?.grants.settings {
                 holdsSecret = holdsSecret || new.holdsSecret
@@ -154,7 +154,7 @@ actor HostedRunner {
             guard data != frame else { return }
             (frame, unsent) = (data, true)
             await send()
-        case .log, .console: break
+        case .log, .console, .answer: break
         case .ended(let why): await stop(why)
         }
     }

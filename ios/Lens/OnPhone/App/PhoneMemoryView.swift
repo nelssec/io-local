@@ -77,6 +77,7 @@ final class MemoryDesk {
     func deleted() async {
         answers = []
         version += 1
+        AskTalk.shared.forget()
         await PhoneBrain.shared.mind.forgetAnswer()
     }
 }

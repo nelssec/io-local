@@ -488,17 +488,6 @@ fn nothing_ever_jumps() {
         }
         assert_eq!(rig.app.position(), to);
     }
-    // The quick panel lies over it: it waits, gently, and goes on.
-    rig.press();
-    rig.go(2_000);
-    rig.sys.panel_open = true;
-    assert!(rig.fastest(1_000) < 1.0);
-    let held = rig.app.position();
-    rig.go(1_000);
-    assert!((rig.app.position() - held).abs() < 0.01);
-    rig.sys.panel_open = false;
-    rig.go(1_000);
-    assert!(rig.app.running() && rig.app.position() > held);
 }
 
 #[test]
@@ -701,7 +690,7 @@ fn the_phone_opens_a_script_and_it_begins_after_three_seconds() {
     rig.say(PrompterMessage::Run(false));
     assert!(!rig.app.running());
     rig.go(50);
-    assert_eq!(rig.told.last(), Some(&PrompterWhere { slot: 2, running: false, ended: false, wpm: 130, word: 0 }));
+    assert_eq!(rig.told.last(), Some(&PrompterWhere { slot: 2, running: false, ended: false, following: false, wpm: 130, word: 0 }));
     // Another while this one is open, and not to run.
     rig.say(PrompterMessage::Show { slot: 1, run: false });
     rig.go(4_000);
@@ -763,6 +752,320 @@ fn a_gap_is_never_the_line_to_read() {
     let mut lines = Lines::new();
     lines.set("I\n\nA");
     assert_eq!((lines.is_blank(0), lines.is_blank(1), lines.is_blank(2)), (false, true, false));
+}
+
+// --- Following the voice --------------------------------------------------------------------------
+
+fn follow(how: Follow, word: usize) -> PrompterMessage {
+    PrompterMessage::Follow { slot: 1, how, lines: false, word: word as u16, pace: if how == Follow::Hears { 130 } else { 0 } }
+}
+
+/// A rig with the phone in reach, that can follow.
+fn offered(text: &str) -> Rig {
+    let mut rig = Rig::reading(text);
+    rig.sys.ble_connected = true;
+    rig.go(50);
+    rig.say(follow(Follow::Waits, 0));
+    rig
+}
+
+fn state(rig: &Rig) -> (Option<bool>, bool, Option<&'static str>) {
+    (rig.app.following(), rig.app.running(), rig.app.sign())
+}
+
+#[test]
+fn a_press_follows_while_the_phone_offers_it_and_the_crown_takes_over_until_the_next() {
+    let text = SPEECH.repeat(3);
+    let mut rig = offered(&text);
+    assert_eq!(state(&rig), (None, false, Some("By hand  \u{b7}  press: follow my voice")), "an offer moves nothing");
+    rig.press();
+    rig.go(50);
+    assert_eq!(state(&rig), (Some(false), false, Some("Waiting for your voice")));
+    assert!(rig.told.last().unwrap().following);
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for word in 0..40 {
+        rig.say(follow(Follow::Hears, word));
+        rig.go(450);
+        let (_, line) = rig.app.line();
+        assert!(word < 4 || words[word.saturating_sub(2)..word + 4].iter().any(|one| line.contains(one)), "word {word}: {line:?}");
+    }
+    assert_eq!(state(&rig), (Some(true), false, Some("Following your voice")));
+    // A turn is one line, by hand, and the voice moves nothing any more.
+    for take_over in [AppInput::CrownRotate(-1), AppInput::CrownPress] {
+        rig.input(take_over);
+        rig.go(1_500);
+        let at = rig.app.position();
+        assert!(!rig.told.last().unwrap().following);
+        rig.say(follow(Follow::Hears, 80));
+        rig.go(1_500);
+        assert_eq!((rig.app.position(), state(&rig)), (at, (None, false, Some("By hand  \u{b7}  press: follow my voice"))));
+        rig.press();
+        rig.go(50);
+        assert_eq!(rig.app.following(), Some(false));
+    }
+    // The first of two presses is taken back.
+    rig.press();
+    rig.app.undo_press();
+    assert_eq!(rig.app.following(), Some(false));
+}
+
+#[test]
+fn between_words_it_goes_on_at_the_wearers_pace_and_stands_still_when_none_come() {
+    let text = SPEECH.repeat(3);
+    let mut rig = offered(&text);
+    rig.press();
+    // A word every 0.46 s is 130 a minute; the phone tells of them three at a time.
+    let mut last = 0.0;
+    for word in (3..60).step_by(3) {
+        rig.say(follow(Follow::Hears, word));
+        let most = rig.fastest(1_380);
+        assert!(most < 1.2, "word {word}: {most} px in 10 ms");
+        assert!(rig.app.position() > last, "word {word}: it goes on");
+        last = rig.app.position();
+    }
+    // The next word is a little behind where the page already is: it waits there.
+    let to = rig.app.to;
+    rig.say(follow(Follow::Hears, 57));
+    assert!(rig.app.place(57).unwrap() < to);
+    let was = rig.app.position();
+    rig.go(300);
+    assert!(rig.app.to >= to && rig.app.position() >= was);
+    // Told of the same word again and again, it does not creep on.
+    for _ in 0..20 {
+        rig.say(follow(Follow::Hears, 57));
+        rig.go(450);
+    }
+    assert!(rig.app.to < rig.app.place(61).unwrap());
+    // Nothing more: still within two seconds, no more than three words on, and nothing is drawn.
+    rig.go(2_500);
+    let rests = rig.app.position();
+    assert!(rests - was < 1.0, "{was} to {rests}");
+    rig.go(5_000);
+    assert_eq!((rig.app.position(), rig.app.look_in_ms()), (rests, None));
+    // The link goes: the same, and the crown works.
+    rig.sys.ble_connected = false;
+    rig.tick(10);
+    assert_eq!(rig.app.sign(), Some("Phone away  \u{b7}  turn: by hand"));
+    rig.turn(1);
+    rig.go(1_000);
+    assert_eq!((rig.app.following(), rig.app.sign()), (None, None));
+    rig.press();
+    assert!(rig.app.running(), "without the phone a press scrolls");
+}
+
+#[test]
+fn a_skipped_paragraph_and_a_line_said_again_are_clear_calm_moves() {
+    let text = SPEECH.repeat(3);
+    let mut rig = offered(&text);
+    rig.press();
+    rig.say(follow(Follow::Hears, 10));
+    rig.go(2_000);
+    for word in [60, 45] {
+        let from = rig.app.position();
+        rig.say(follow(Follow::Hears, word));
+        let to = rig.app.place(word as u16).unwrap();
+        let (whole, mut last) = (to - from, from);
+        for ms in (10..=2_500).step_by(10) {
+            rig.tick(10);
+            let now = rig.app.position();
+            assert!((now - last).abs() <= whole.abs() * 0.03 + 2e-2, "{word} at {ms}: {}", now - last);
+            assert!(ms < 1_500 || (now - to).abs() < 0.9, "{word} at {ms}: {now} of {to}");
+            last = now;
+        }
+    }
+}
+
+#[test]
+fn a_tap_goes_back_a_paragraph_and_following_goes_on_from_there() {
+    let text = SPEECH.repeat(3);
+    let mut rig = offered(&text);
+    rig.press();
+    rig.say(follow(Follow::Hears, 36));
+    rig.go(1_500);
+    rig.input(AppInput::TempleTap);
+    let to = rig.app.goal();
+    // Sent before the phone knew of the tap.
+    rig.go(100);
+    rig.say(follow(Follow::Hears, 37));
+    rig.go(1_500);
+    assert_eq!((rig.app.goal(), rig.app.following()), (to, Some(true)));
+    let told = *rig.told.last().unwrap();
+    assert!(told.following && told.word < 30, "{told:?}");
+    rig.say(follow(Follow::Hears, told.word as usize + 6));
+    rig.go(1_500);
+    assert!(rig.app.goal() > to && rig.app.goal() < to + 3);
+}
+
+#[test]
+fn the_phone_starts_it_ends_it_and_says_why_it_cannot() {
+    let mut rig = Rig::reading(SPEECH);
+    rig.sys.ble_connected = true;
+    rig.go(50);
+    // Picked in Lens.
+    rig.say(follow(Follow::Begin, 0));
+    rig.go(50);
+    assert!(rig.app.following() == Some(false) && rig.told.last().unwrap().following);
+    let last = SPEECH.split_whitespace().count();
+    rig.say(follow(Follow::Hears, last));
+    rig.go(3_000);
+    assert!(rig.app.ended());
+    rig.say(follow(Follow::Done, last));
+    rig.go(50);
+    assert_eq!(state(&rig), (None, false, None), "the end has its own words");
+    assert!(!rig.told.last().unwrap().following);
+    rig.press();
+    rig.go(1_000);
+    assert_eq!(rig.line(), 0);
+    rig.press();
+    assert_eq!(rig.app.following(), Some(false));
+    rig.say(follow(Follow::Paused, 0));
+    rig.go(50);
+    assert_eq!(state(&rig), (None, false, Some("Listening is paused  \u{b7}  press: scroll")));
+    rig.press();
+    assert!(rig.app.running());
+    rig.press();
+    rig.say(follow(Follow::Off, 0));
+    assert_eq!(rig.app.sign(), None);
+    // Asked where it is; and of another script, nothing.
+    let count = rig.told.len();
+    rig.say(PrompterMessage::Follow { slot: 0, how: Follow::Waits, lines: false, word: 0, pace: 0 });
+    rig.go(50);
+    assert_eq!(rig.told.len(), count + 1);
+    rig.say(PrompterMessage::Follow { slot: 2, how: Follow::Begin, lines: false, word: 0, pace: 0 });
+    assert_eq!((rig.app.following(), rig.app.voice.can), (None, false));
+}
+
+#[test]
+fn a_page_left_is_told_once_and_only_to_a_phone_that_follows() {
+    let mut rig = Rig::reading(SPEECH);
+    rig.app.on_exit();
+    assert_eq!(rig.app.farewell(), None, "to an older Lens, nothing new");
+    let mut rig = offered(SPEECH);
+    rig.press();
+    rig.app.on_exit();
+    assert_eq!(rig.app.farewell().map(|place| (place.slot, place.following)), Some((0, false)));
+    assert_eq!(rig.app.farewell(), None);
+    rig.app.on_enter(&rig.sys);
+    rig.press();
+    rig.go(50);
+    assert_eq!((rig.app.following(), rig.app.voice.can, rig.app.farewell()), (None, false, None));
+    // By hand with an old Lens the crown is what it was.
+    rig.press();
+    assert!(rig.app.running());
+}
+
+// --- One line at a time ---------------------------------------------------------------------------
+
+fn by_line(how: Follow, word: usize) -> PrompterMessage {
+    PrompterMessage::Follow { slot: 1, how, lines: true, word: word as u16, pace: 0 }
+}
+
+/// Open, offered, and following from the first line.
+fn by_lines(text: &str) -> Rig {
+    let mut rig = Rig::reading(text);
+    rig.sys.ble_connected = true;
+    rig.go(50);
+    rig.say(by_line(Follow::Waits, 0));
+    assert_eq!(rig.app.sign(), Some("Paused  \u{b7}  press: go on"));
+    rig.press();
+    rig.go(50);
+    rig
+}
+
+#[test]
+fn a_line_gives_way_to_the_next_only_when_its_last_word_has_been_said() {
+    let mut rig = by_lines(SPEECH);
+    let count = SPEECH.split_whitespace().count();
+    for word in 0..count {
+        rig.say(by_line(Follow::Hears, word));
+        rig.go(1_200);
+        let line = rig.line();
+        let begins = rig.app.word_at(line) as usize;
+        let words = rig.app.line().1.split_whitespace().count();
+        assert!((begins..begins + words).contains(&word), "word {word} is not in line {line}");
+        assert_eq!(rig.app.position(), line as f32 + 0.5, "a line stands in its place");
+    }
+    rig.say(by_line(Follow::Hears, count));
+    rig.go(1_200);
+    assert!(rig.app.ended());
+}
+
+#[test]
+fn it_never_runs_ahead_whatever_the_time() {
+    let mut rig = by_lines(SPEECH);
+    // The line has six words and five are said; then talk that is not in the script, for ten minutes.
+    rig.say(by_line(Follow::Hears, 5));
+    rig.go(1_000);
+    let (at, was) = (rig.app.position(), rig.line());
+    rig.say(by_line(Follow::Waits, 5));
+    rig.go(600_000);
+    assert_eq!((rig.app.position(), rig.line(), rig.app.look_in_ms()), (at, was, None), "and nothing is drawn");
+    // From Lens, or opened to scroll before the phone said how, nothing scrolls either.
+    rig.say(PrompterMessage::Run(true));
+    rig.go(5_000);
+    assert_eq!((rig.app.running(), rig.app.position()), (false, at));
+    rig.say(PrompterMessage::Show { slot: 1, run: true });
+    rig.go(100);
+    rig.say(by_line(Follow::Off, 0));
+    rig.go(10_000);
+    assert_eq!((rig.app.running(), rig.app.sign()), (false, Some("By hand  \u{b7}  press: next line")));
+}
+
+#[test]
+fn a_line_with_only_its_last_word_not_made_out_is_said_when_the_wearer_rests() {
+    let mut rig = by_lines(SPEECH);
+    assert_eq!(rig.app.line().1, "Good evening, and thank you all");
+    rig.say(by_line(Follow::Hears, 4));
+    rig.say(by_line(Follow::Rests, 4));
+    rig.go(1_200);
+    assert_eq!(rig.line(), 0, "two are missing");
+    rig.say(by_line(Follow::Hears, 5));
+    rig.say(by_line(Follow::Rests, 5));
+    rig.go(1_200);
+    assert_eq!(rig.line(), 1);
+    // The same word again does not take it back, nor does another rest take it on.
+    rig.say(by_line(Follow::Hears, 5));
+    rig.say(by_line(Follow::Rests, 5));
+    rig.go(1_200);
+    assert_eq!(rig.line(), 1);
+    // "this one." is too short for that.
+    rig.say(by_line(Follow::Hears, 14));
+    rig.say(by_line(Follow::Rests, 14));
+    rig.go(1_200);
+    assert_eq!(rig.app.line().1, "this one.");
+}
+
+#[test]
+fn a_turn_is_a_line_and_following_goes_on_from_there_and_a_press_pauses() {
+    let mut rig = by_lines(SPEECH);
+    rig.say(by_line(Follow::Hears, 7));
+    rig.go(1_200);
+    assert_eq!(rig.line(), 1);
+    for (steps, want) in [(1, 2), (-1, 1), (-1, 0)] {
+        rig.turn(steps);
+        rig.go(100);
+        // Sent before the phone knew.
+        rig.say(by_line(Follow::Hears, 8));
+        rig.go(1_200);
+        assert_eq!((rig.line(), rig.app.following().is_some()), (want, true));
+        let told = rig.told.last().unwrap();
+        assert_eq!((told.following, told.word), (true, rig.app.word_at(want)));
+    }
+    rig.press();
+    rig.say(by_line(Follow::Hears, 12));
+    rig.go(1_200);
+    assert_eq!((rig.line(), state(&rig)), (0, (None, false, Some("Paused  \u{b7}  press: go on"))));
+    rig.turn(1);
+    rig.go(1_200);
+    assert_eq!((rig.line(), rig.app.following()), (1, None));
+    rig.press();
+    assert_eq!(rig.app.following(), Some(false));
+    // The phone goes, or listening is paused: a press is the next line, and still nothing scrolls.
+    rig.say(by_line(Follow::Paused, 0));
+    assert_eq!(rig.app.sign(), Some("Listening is paused  \u{b7}  press: next line"));
+    rig.press();
+    rig.go(1_200);
+    assert_eq!((rig.line(), rig.app.running()), (2, false));
 }
 
 /// The page looks at the bytes of each line alone, not at the whole script for each frame.

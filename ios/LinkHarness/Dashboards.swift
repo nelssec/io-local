@@ -80,7 +80,7 @@ final class Doorbell: @unchecked Sendable {
         func take(_ data: Data) throws { try data.write(to: file); _ = try DashboardFiles.take(file) }
         try take(Data(good.utf8))
         try refused("too large", "too large") { try take(Data(good.utf8) + Data(repeating: 0x20, count: 32_768)) }
-        try refused("too new", "newer version") { try take(Data(good.replacingOccurrences(of: "\"format\":1", with: "\"format\":3").utf8)) }
+        try refused("too new", "newer version") { try take(Data(good.replacingOccurrences(of: "\"format\":1", with: "\"format\":4").utf8)) }
         for text in ["", "hello", "[]", "{}", "null", #"{"format":"1","pages":{}}"#, #"{"format":0,"pages":{}}"#, #"{"format":1,"pages":[]}"#, String(repeating: "[", count: 30_000)] {
             try refused("\(text.prefix(30))", "not a dashboard") { try take(Data(text.utf8)) }
         }
@@ -99,9 +99,11 @@ final class Doorbell: @unchecked Sendable {
         try refused("one byte more") { _ = try DashboardFiles.layout((layout + [0]).base64EncodedString()) }
         try refused("not base64") { _ = try DashboardFiles.layout("***") }
         try refused("too many") { _ = try DashboardFiles.layout(Data(count: 1985).base64EncodedString()) }
-        layout[2] = 2
-        try expect(try DashboardFiles.layout(layout.base64EncodedString()) == layout, "version 2")
-        layout[2] = 3
+        for version in 2...DashboardFiles.version {
+            layout[2] = UInt8(version)
+            try expect(try DashboardFiles.layout(layout.base64EncodedString()) == layout, "version \(version)")
+        }
+        layout[2] = UInt8(DashboardFiles.version + 1)
         try refused("another version") { _ = try DashboardFiles.layout(layout.base64EncodedString()) }
         let none = NoCustomDashboards()
         try expect(await none.canPreview() == false, "no preview")

@@ -240,7 +240,8 @@ class Machine(g.Chip):
         if self.names:
             for address, code in code_of(elf):
                 self.fix_long_shifts(address, len(code), code)
-            self.own_code(self.names["_bes_header_entry"] - 0x1000_0000, 0x4_0000)
+            base = self.names["_bes_header_entry"] - 0x1000_0000
+            self.own_code(base, 0xB_E000 if base == g.IO_LOCAL else 0x4_0000)
             main = self.names["io_local_main"] & ~1
             start, code = next((start, code) for start, code in code_of(elf) if start <= main < start + len(code))
             self.wait = start + code.index(b"\x20\xbf", main - start)

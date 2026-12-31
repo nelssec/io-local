@@ -26,6 +26,10 @@ struct NotificationsView: View {
                     Toggle("All other apps", isOn: $choice.others)
                 }
 
+                Section {
+                    NavigationLink("Answer messages") { RepliesView() }
+                }
+
                 AlertRulesSection()
 
                 Section {

@@ -12,7 +12,11 @@ enum HostedNet {
         case notNamed(String)
         /// Said to be at home, and its name leads elsewhere; or said to be on the internet, and leads home.
         case leadsAway(String), leadsHome(String)
+        /// Named as an address on Tailscale, and it leads elsewhere; or the other way round.
+        case notTailscale(String), leadsToTailscale(String)
         case crossing
+        /// Between the home network and Tailscale.
+        case changing
 
         var words: String {
             switch self {
@@ -21,8 +25,11 @@ enum HostedNet {
             case .never(let host): "\(host) is on the list that is always refused"
             case .notInManifest(let host): "\(host) is not in the app's manifest"
             case .notApproved(let host): "\(host) has not been approved in Lens"
-            case .notNamed(let place): "\(place) is neither in the app's manifest nor among its settings"
+            case .notNamed(let place): "\(place) is a home address that nobody typed in the app's settings"
             case .leadsAway(let host): "\(host) is not on your home network"
+            case .notTailscale(let host): "\(host) does not lead to your Tailscale network"
+            case .leadsToTailscale(let host): "\(host) leads to a Tailscale address. Type that address, or its name that ends in .ts.net"
+            case .changing: "a redirect may not lead between your home network and Tailscale"
             case .leadsHome(let host): "\(host) leads into a home network, and is not approved as an address there"
             case .crossing: "a redirect may not lead from the internet into your home network"
             }
@@ -221,6 +228,11 @@ final class HostedFetch: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
             guard [301, 302, 303, 307, 308].contains(answer.status), let to = answer.headers["location"], let next = URL(string: to, relativeTo: url)?.absoluteURL else { return answer }
             let from = way
             way = try judged(next, "redirect")
+            // What answers at home does not decide what is asked over Tailscale, nor the other way round.
+            if case .home(let to) = way, to.overTailscale != home.overTailscale {
+                note("app \(app): redirect refused, \(HostedNet.Refusal.changing.words)")
+                throw HostedNet.Refusal.changing
+            }
             url = next
             if answer.status == 303 || (answer.status < 303 && ask.method == "POST") {
                 if ask.method != "HEAD" { ask.method = "GET" }
@@ -277,15 +289,19 @@ final class HostedFetch: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     /// that is left. The name is not looked up again after that.
     private static func call(_ home: HostedHome, pin: String, request: Data?, head: Bool = false, connect: Double = HostedHomeCall.connectSeconds,
                              wires: HostedWires, hold: @Sendable (HostedHomeCall, Bool) -> Void = { _, _ in }) async throws -> Answer? {
+        // With Tailscale off not even the name is looked up.
+        if home.overTailscale, !wires.tailscaleIsOn() { throw HostedHomeTrouble.tailscaleOff }
         let found = if let ip = home.ip { [ip] } else { await wires.resolve(home.host) }
-        let near = found.filter(\.isPrivate).prefix(4)
+        // Tailscale's own numbers only for what is named as being there, and nothing else for that.
+        let near = found.filter { home.overTailscale ? $0.isTailscale : $0.isPrivate && !$0.isTailscale }.prefix(4)
         guard !near.isEmpty else {
-            if found.isEmpty { throw HostedHomeTrouble.away(home.place) }
-            throw HostedNet.Refusal.leadsAway(home.host)
+            if found.isEmpty { throw HostedHomeTrouble.unknown(home.host) }
+            if home.overTailscale { throw HostedNet.Refusal.notTailscale(home.host) }
+            throw found.contains(where: \.isTailscale) ? HostedNet.Refusal.leadsToTailscale(home.host) : .leadsAway(home.host)
         }
         var trouble: any Error = HostedHomeTrouble.away(home.place)
         for ip in near {
-            let call = HostedHomeCall(home, at: wires.dial(ip, home.port), pin: pin, request: request, head: head)
+            let call = HostedHomeCall(home, at: wires.dial(ip, home.port), pin: pin, request: request, head: head, tunnel: wires.tunnel)
             hold(call, true)
             defer { hold(call, false) }
             do { return try await call.run(connect: connect) } catch {
@@ -306,7 +322,10 @@ final class HostedFetch: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
                 _ = try await call(home, pin: pin, request: nil, connect: patience, wires: wires)
                 return
             } catch let trouble as HostedHomeTrouble {
-                guard case .away = trouble, home.host.hasSuffix(".local"), Date() < end else { throw trouble }
+                switch trouble {
+                case .away, .unknown: guard home.host.hasSuffix(".local"), Date() < end else { throw trouble }
+                default: throw trouble
+                }
                 try await Task.sleep(for: .seconds(1))
             }
         }

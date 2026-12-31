@@ -33,6 +33,7 @@ use io_local_gpu::{GPU_CMD_WORDS, GPU_GRAD_SLOTS, GPU_L8_STRIDE, GPU_VIEWPORT_H,
 use io_local_gpu_backend::{Gc265Backend, GpuMaskTextures};
 use io_local_layout::link::{Info, Keep, NotKept};
 use io_local_protocol::alarms::Alarm;
+use io_local_protocol::{AppPayload, Follow, PrompterMessage};
 use io_local_protocol::notify::{NotificationToast, NotifyAppKind, NotifyMessage};
 use io_local_protocol::system::ClockSync;
 use io_local_protocol::time::{Zone, civil};
@@ -361,6 +362,11 @@ fn page(name: &str, rig: &mut Rig) {
     });
     println!("SPEED frame.{name} words {}", rig.draw());
     rig.rest();
+    // From the half minute on, so that the clock's minute turns once in it, whatever was measured before.
+    while rig.ms / 1000 % 60 != 30 {
+        rig.touch();
+        rig.frame();
+    }
     let ends = rig.ms + 60_000;
     let (mut rounds, mut redraws) = (0, 0);
     while rig.ms < ends {
@@ -426,6 +432,41 @@ fn banner(rig: &mut Rig) {
     sender.push_str("Marguerite Oakenfield").unwrap();
     preview.push_str("The street is closed from Monday to Friday next week for the new water main").unwrap();
     rig.shell.on_notify_message(NotifyMessage::Toast(NotificationToast { id: 7, app: NotifyAppKind::Calendar, ttl_ms: 60_000, sender, preview, icon_16x16: None }));
+}
+
+/// A message opened by a turn on its banner, and the ready replies to it.
+fn reply(rig: &mut Rig) {
+    use io_local_bt::ancs::{PhoneAlert, PhoneNotification};
+    let words = "The street is closed from Monday to Friday next week for the new water main, so please move all cars.";
+    let one = PhoneNotification {
+        uid: 9,
+        category: 4,
+        app: "com.apple.MobileSMS".try_into().unwrap(),
+        title: "Marguerite Oakenfield".try_into().unwrap(),
+        message: words.try_into().unwrap(),
+        negative: "Clear".try_into().unwrap(),
+        ..Default::default()
+    };
+    rig.shell.system_mut().ble_connected = true;
+    dashboard::update(dashboard::FIELD_NOTIFY_APP, 0, 1, 1, b"com.apple.MobileSMS\x1fMessages");
+    rig.shell.on_notify_message(dashboard::phone_alert(&PhoneAlert::New(one)).unwrap());
+    rig.frame();
+    // As many turns as the message is long, and one to open it.
+    while rig.shell.toast().is_presenting() {
+        rig.input(ShellInput::CrownRotate(9));
+        rig.frame();
+    }
+    assert_eq!(rig.apps.dashboard().view(), View::Notice);
+    page("notice", rig);
+    rig.input(ShellInput::CrownRotate(-9));
+    rig.input(ShellInput::CrownRotate(1));
+    rig.input(ShellInput::CrownShortPress);
+    let long = "I will be there in ten to fifteen minutes";
+    dashboard::update_feed(dashboard::FIELD_REPLIES, format!("1\x1f{0}\x1f{0}\x1f{0}", &long[..40]).as_bytes());
+    page("reply", rig);
+    let rows = |rig: &Rig| rig.apps.dashboard().compose(rig.shell.system(), &|text: &str| text.len() as f32).lines.len();
+    assert_eq!(rows(rig), 5, "the menu is not open");
+    after("turn.reply", rig, 20, |rig| rig.input(ShellInput::CrownRotate(1)), |rig| rig.input(ShellInput::CrownRotate(-1)));
 }
 
 /// The dashboard made in Lens with the most widgets, of the examples the phone's tests use.
@@ -501,6 +542,75 @@ fn prompter(rig: &mut Rig) {
         16
     });
     assert!(rig.apps.prompter.running());
+    // Along with the wearer's voice, a word twice a second; and one line at a time.
+    for (name, lines) in [("prompter-follows", false), ("prompter-line", true)] {
+        let say = |rig: &mut Rig, how, word| {
+            let message = PrompterMessage::Follow { slot: 1, how, lines, word, pace: 130 };
+            rig.shell.on_app_payload(&AppPayload::Prompter(message), &mut rig.apps);
+        };
+        say(rig, Follow::Begin, 0);
+        say(rig, Follow::Hears, 900);
+        page(name, rig);
+        after(&format!("word.{name}"), rig, 32, |rig| say(rig, Follow::Hears, 910), |rig| say(rig, Follow::Hears, 900));
+        assert!(rig.apps.prompter.following().is_some());
+    }
+}
+
+/// The Navigation page on a route through a full town, in each of its looks, with its menu and a list of places.
+fn navigation(rig: &mut Rig) {
+    use dashboard::{FIELD_NAV, FIELD_NAV_AHEAD, FIELD_NAV_MARKS, FIELD_NAV_NEAR, FIELD_NAV_POSE, FIELD_NAV_ROAD, FIELD_NAV_ROUTE, update_feed};
+    rig.open(MenuTarget::App(AppId::Nav));
+    for street in 0..60u8 {
+        let road: String = (0..8).map(|point| format!("{:02x}{:02x}", 20 + point * 30, 10 + u32::from(street) * 4 + point % 2)).collect();
+        dashboard::update(FIELD_NAV_ROAD, street, 60, 1, format!("{}{road}", street % 4).as_bytes());
+    }
+    update_feed(FIELD_NAV_POSE, b"80807f00");
+    let route: String = (0..40).map(|point| format!("{:02x}{:02x}", 128 + point / 8 * 6, 128 + point * 3)).collect();
+    update_feed(FIELD_NAV_ROUTE, route.as_bytes());
+    update_feed(FIELD_NAV_MARKS, b"f8c84f5a7ah9878t6a70t6b71");
+    update_feed(FIELD_NAV_AHEAD, b"r3 300 ft\x1fl1 1000 ft");
+    update_feed(FIELD_NAV, b"670 ft\x1fTurn right onto Oak Ave\x1f2.7 mi - 8 min - ETA 9:49 AM\x1fleft\x1fto City Library\x1fright\x1f\x1fd42 mph\x1f\x1ftr");
+    let choose = |rig: &mut Rig, row: &str| {
+        rig.input(ShellInput::CrownShortPress);
+        rig.rest();
+        let at = rig.apps.nav.menu_rows().iter().position(|words| *words == row).unwrap();
+        (0..at).for_each(|_| rig.input(ShellInput::CrownRotate(1)));
+        rig.input(ShellInput::CrownShortPress);
+        rig.rest();
+    };
+    rig.rest();
+    page("nav-map", rig);
+    after("turn.nav-map", rig, 20, |rig| rig.input(ShellInput::CrownRotate(-1)), |rig| rig.input(ShellInput::CrownRotate(1)));
+    choose(rig, "Road ahead");
+    page("nav-road", rig);
+    choose(rig, "Speed and bends");
+    page("nav-speed", rig);
+    rig.input(ShellInput::CrownShortPress);
+    page("nav-menu", rig);
+    rig.input(ShellInput::CrownShortPress);
+    update_feed(FIELD_NAV_NEAR, b"petrol\x1f0.4 mi Shell\x1f0.7 mi Chevron\x1f1.2 mi Costco Gas\x1f1.9 mi 76\x1f2.3 mi Arco\x1f3.1 mi Space Age Fuel");
+    page("nav-places", rig);
+}
+
+/// The middle of a town: the Navigation page with no route, the page and the driving screen with one.
+fn maps(rig: &mut Rig) {
+    let mut roads = vec![String::from("00068ff74"), String::from("1960096789ca0beff")];
+    for at in (20..=212).step_by(12) {
+        roads.push(format!("2{at:02x}14{at:02x}e6"));
+        roads.push(format!("314{at:02x}e6{at:02x}"));
+    }
+    for (at, road) in roads.iter().enumerate() {
+        dashboard::update(dashboard::FIELD_NAV_ROAD, at as u8, roads.len() as u8, 1, road.as_bytes());
+    }
+    dashboard::update_feed(dashboard::FIELD_NAV_POSE, b"80745a5a");
+    dashboard::update_feed(dashboard::FIELD_NAV, b"d42 mph\x1fOld Market St\x1f\x1f\x1f\x1fmap");
+    rig.open(MenuTarget::App(AppId::Nav));
+    page("map", rig);
+    dashboard::update_feed(dashboard::FIELD_NAV_ROUTE, b"8074a074a0a0d0a0");
+    dashboard::update_feed(dashboard::FIELD_NAV, b"670 ft\x1fTurn left onto Main St\x1f2.7 mi - 8 min\x1fright onto Oak Ave\x1fto City Library\x1fleft\x1f\x1fd42 mph");
+    page("map-route", rig);
+    rig.shell.set_home(AppId::Dashboard, &mut rig.apps);
+    page("driving", rig);
 }
 
 #[test]
@@ -524,8 +634,12 @@ fn how_long_each_page_takes() {
         ("live", MenuTarget::View(DashboardView::Live)),
         ("agents", MenuTarget::View(DashboardView::Agents)),
         ("day", MenuTarget::View(DashboardView::Day)),
+        ("ask", MenuTarget::View(DashboardView::Ask)),
+        ("translate", MenuTarget::View(DashboardView::Translate)),
     ];
     for (name, target) in targets {
+        // Told again, so that nothing grows old while it is measured.
+        busy();
         rig.open(target);
         page(name, rig);
     }
@@ -544,8 +658,6 @@ fn how_long_each_page_takes() {
 
     rig.open(MenuTarget::App(AppId::Dashboard));
     after("banner.arrives", rig, 30, banner, |rig| rig.input(ShellInput::NodConfirm));
-    rig.input(ShellInput::CrownDoubleClick);
-    page("quick-panel", rig);
 
     rig.fresh();
     notices();
@@ -559,11 +671,20 @@ fn how_long_each_page_takes() {
     after("turn.notices", rig, 20, |rig| rig.input(ShellInput::CrownRotate(1)), |_| {});
 
     rig.fresh();
+    reply(rig);
+
+    rig.fresh();
     busy();
     dashboard::made::choose(Some(&made())).unwrap();
     page("made", rig);
     dashboard::made::choose(None).unwrap();
 
     rig.fresh();
+    maps(rig);
+
+    rig.fresh();
     prompter(rig);
+
+    rig.fresh();
+    navigation(rig);
 }

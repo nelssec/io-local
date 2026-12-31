@@ -78,12 +78,13 @@ enum OnPhoneSpeech {
     }
 
     /// What listens for a language, or why nothing can. Nothing is downloaded and nobody is asked anything.
-    static func recogniser(for language: String) async throws -> any Recogniser {
+    /// `quick`: words come as soon as they can be made out, and are changed more often afterwards.
+    static func recogniser(for language: String, quick: Bool = false) async throws -> any Recogniser {
         guard #available(iOS 26, macOS 26, *), let (model, locale) = await AppleRecogniser.best(for: language) else {
             throw SpeechFailure.notOnDevice(language)
         }
         guard await model.has(locale) else { throw SpeechFailure.needsDownload(language) }
-        return AppleRecogniser(model: model)
+        return AppleRecogniser(model: model, quick: quick)
     }
 }
 
@@ -121,10 +122,10 @@ struct AppleRecogniser: Recogniser {
             }
         }
 
-        func module(_ locale: Locale) -> Module {
+        func module(_ locale: Locale, quick: Bool = false) -> Module {
             switch self {
             case .conversation:
-                .conversation(SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [.audioTimeRange, .transcriptionConfidence]))
+                .conversation(SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: quick ? [.volatileResults, .fastResults] : [.volatileResults], attributeOptions: [.audioTimeRange, .transcriptionConfidence]))
             case .dictation:
                 .dictation(DictationTranscriber(locale: locale, contentHints: [.farField], transcriptionOptions: [.punctuation],
                                                 reportingOptions: [.volatileResults], attributeOptions: [.audioTimeRange, .transcriptionConfidence]))
@@ -167,6 +168,7 @@ struct AppleRecogniser: Recogniser {
     var model = Model.conversation
     /// Apple names no limit. A fresh start now and then keeps one stretch of talk from growing for ever.
     var longest = 300.0
+    var quick = false
 
     /// The model to use for a language: one that is on the phone before one that would have to be fetched.
     static func best(for language: String) async -> (Model, Locale)? {
@@ -191,7 +193,7 @@ struct AppleRecogniser: Recogniser {
         guard let locale = await model.locale(for: language) else { throw SpeechFailure.notOnDevice(language) }
         guard await model.has(locale) else { throw SpeechFailure.needsDownload(language) }
         try await Self.makeRoom(for: locale)
-        let module = model.module(locale)
+        let module = model.module(locale, quick: quick)
         guard let format = await module.module.availableCompatibleAudioFormats.first(where: {
             $0.sampleRate == Double(SilenceGate.rate) && $0.channelCount == 1 && [.pcmFormatInt16, .pcmFormatFloat32].contains($0.commonFormat)
         }) else { throw SpeechFailure.recogniser("no 16 kHz format") }

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Lens without a relay: what the relay does with a sentence, a question and a translation, done here. Its replies are
 /// the relay's own, as JSON, so the code that shows cards, sets timers and writes reminders is the same for both.
@@ -56,6 +57,8 @@ actor PhoneMind {
     private var spoken = (lines: [String](), at: Date.distantPast, from: "")
     /// Sentences are taken one after another, in the order heard.
     private var queue: Task<Void, Never>?
+    /// Their cards too, in a line of their own: writing one takes seconds, and a call to the assistant does not wait for it.
+    private var cardQueue: Task<Void, Never>?
 
     init(_ parts: Parts, rules: BrainRules = .shared) {
         self.parts = parts
@@ -79,9 +82,13 @@ actor PhoneMind {
         try await hear(sentence, in: parts.settings().language).text
     }
 
-    private func hear(_ sentence: HeardSentence, in language: String) async throws -> HeardLine { try await Self.hear(sentence, in: language, parts) }
+    private func hear(_ sentence: HeardSentence, in language: String, _ hearing: LiveHearing? = nil) async throws -> HeardLine {
+        try await Self.hear(sentence, in: language, parts, hearing)
+    }
 
-    static func hear(_ sentence: HeardSentence, in language: String, _ parts: Parts) async throws -> HeardLine {
+    static func hear(_ sentence: HeardSentence, in language: String, _ parts: Parts, _ hearing: LiveHearing? = nil) async throws -> HeardLine {
+        // Most of it was made out while it was being said. With nothing from that it is heard again whole.
+        if let hearing, hearing.language == language, let line = await hearing.finish(sentence.samples) { return line }
         let settings = parts.settings()
         parts.live.begin()
         defer { parts.live.end() }
@@ -94,16 +101,30 @@ actor PhoneMind {
         let before = queue
         let job = Task {
             await before?.value
-            return try await self.take(sentence)
+            let (reply, lines) = try await self.take(sentence)
+            return self.carded(reply, lines)
         }
         queue = Task { _ = try? await job.value }
-        return try await job.value
+        return await (try await job.value).value
     }
 
-    private func take(_ sentence: HeardSentence) async throws -> JSONValue {
+    /// The reply with the card for the last of `lines`; nil: it gets none.
+    private func carded(_ reply: [String: JSONValue], _ lines: [String]?) -> Task<JSONValue, Never> {
+        guard let lines else { return Task { .object(reply) } }
+        let before = cardQueue
+        let job = Task {
+            await before?.value
+            return await self.withCard(reply, lines)
+        }
+        cardQueue = Task { _ = await job.value }
+        return job
+    }
+
+    /// What is said back at once, and the lines to make a card from, if one may come of it.
+    private func take(_ sentence: HeardSentence) async throws -> ([String: JSONValue], [String]?) {
         let settings = parts.settings()
         let heard = try await hear(sentence, in: settings.language).text
-        guard !heard.isEmpty else { return ["heard": "", "card": "", "kind": ""] }
+        guard !heard.isEmpty else { return (["heard": "", "card": "", "kind": ""], nil) }
         let now = parts.now()
         // A new conversation after ten quiet minutes: the old one's lines and cards no longer bear on it.
         if now.timeIntervalSince(lastHeard) > 600 { (lines, cards) = ([], []) }
@@ -117,19 +138,26 @@ actor PhoneMind {
         if media { reply["media"] = true }
         if !called.question.isEmpty {
             // A mark is answered at once: there is nothing to think about.
-            if rules("markSaid", .string(called.question)).isNothing { reply["pushes"] = [.string(prompts.thinking(settings.name))] }
+            if rules("markSaid", .string(called.question)).isNothing {
+                let said = JSONValue.string(prompts.thinking(settings.name))
+                (reply["pushes"], reply["call"]) = ([said], ["question": .string(called.question), "said": said])
+            }
             reply["pending"] = .string(keep { await self.answered(called.question) })
-            return .object(reply)
+            return (reply, nil)
         }
         if called.waiting != nil {
-            reply["pushes"] = [.string(prompts.goOn(settings.name))]
-            return .object(reply)
+            let said = JSONValue.string(prompts.goOn(settings.name))
+            (reply["pushes"], reply["call"]) = ([said], ["question": "", "said": said])
+            return (reply, nil)
         }
-        guard settings.cards, !media else { return .object(reply) }
+        return (reply, settings.cards && !media ? lines : nil)
+    }
+
+    private func withCard(_ reply: [String: JSONValue], _ lines: [String]) async -> JSONValue {
+        var reply = reply
         do {
-            let (made, query) = try await card()
+            let (made, query) = try await card(lines)
             if let query {
-                let lines = lines
                 reply["pending"] = .string(keep { await self.lookedUp(lines, query) })
             } else if let made {
                 reply["card"] = .string(made.text)
@@ -182,7 +210,9 @@ actor PhoneMind {
     }
 
     /// relay/server.mjs, `answer`: { answer, from, captured?, timer? }, and `mark` { at, note } for the app to keep.
-    func answer(_ question: String) async throws -> JSONValue {
+    /// `talk` is the conversation it is part of, [{ question, answer }], oldest first; nil for a question by itself.
+    func answer(_ question: String, talk: JSONValue? = nil) async throws -> JSONValue {
+        let before = talk.map(prompts.before) ?? "", manner = talk == nil ? "" : prompts.talk
         let now = parts.now()
         let alarm = rules("alarmSaid", .string(question), .number(now.timeIntervalSince1970 * 1000))
         let timed = alarm.isNothing ? rules("timerSaid", .string(question)) : alarm
@@ -204,11 +234,11 @@ actor PhoneMind {
         let capture = rules("isCapture", .string(question)).bool
         // Begun before it is known to be wanted, so a plain question waits for nothing. What is plainly to be kept is not answered.
         let back = ai.account == nil && (Self.asksPast(question) || (parts.past != nil && MemoryQuestion.isPast(question)))
-        let begun = capture || back ? nil : Task { try await self.plain(question, place, ai) }
-        let way = ai.account == nil ? .unsorted : await sorted(question, now, ai)
+        let begun = capture || back ? nil : Task { try await self.plain(question, place, ai, before, manner) }
+        let way = ai.account == nil ? .unsorted : await sorted(question, now, ai, before)
         func plainly() async throws -> String {
             if let begun { return try await begun.value }
-            return try await plain(question, place, ai)
+            return try await plain(question, place, ai, before, manner)
         }
         let made: JSONValue
         switch way {
@@ -217,7 +247,7 @@ actor PhoneMind {
         case .past(let hint):
             made = try await past(question, hint)
         case .web(let query):
-            made = try await fromWeb(question, query, place, now, ai, plainly)
+            made = try await fromWeb(question, query, place, now, ai, before, manner, plainly)
         case .plain:
             made = ["answer": .string(fit(try await plainly())), "from": "general"]
         case .unsorted:
@@ -250,14 +280,14 @@ actor PhoneMind {
 
     private func fit(_ text: String) -> String { rules.text("fitAnswer", .string(text)) }
 
-    private func plain(_ question: String, _ place: String, _ ai: PhoneFirst) async throws -> String {
+    private func plain(_ question: String, _ place: String, _ ai: PhoneFirst, _ before: String, _ manner: String) async throws -> String {
         // It is waited for on the lens: one more try, and not for ever.
-        try await ai.ask(AIRequest(purpose: .ask, tier: .smart, system: prompts.ask, user: prompts.ask(question, place: place), maxTokens: 2000, timeout: .seconds(30), retries: 1)).words()
+        try await ai.ask(AIRequest(purpose: .ask, tier: .smart, system: prompts.ask + manner, user: before + prompts.ask(question, place: place), maxTokens: 2000, timeout: .seconds(30), retries: 1)).words()
     }
 
-    private func sorted(_ question: String, _ now: Date, _ ai: PhoneFirst) async -> Way {
+    private func sorted(_ question: String, _ now: Date, _ ai: PhoneFirst, _ before: String) async -> Way {
         guard let made = try? await ai.ask(AIRequest(
-            purpose: .ask, tier: .fast, system: prompts.sort, user: prompts.sort(question, now), maxTokens: 300,
+            purpose: .ask, tier: .fast, system: prompts.sort, user: before + prompts.sort(question, now), maxTokens: 300,
             quickly: true, cache: true, tools: prompts.tools, timeout: .seconds(8)
         )) else { return .unsorted }
         let way = rules("sortedAs", .array(made.calls.map { ["name": .string($0.name), "input": $0.input] }), .string(question))
@@ -269,10 +299,10 @@ actor PhoneMind {
         }
     }
 
-    private func fromWeb(_ question: String, _ query: String, _ place: String, _ now: Date, _ ai: PhoneFirst, _ plainly: () async throws -> String) async throws -> JSONValue {
+    private func fromWeb(_ question: String, _ query: String, _ place: String, _ now: Date, _ ai: PhoneFirst, _ before: String, _ manner: String, _ plainly: () async throws -> String) async throws -> JSONValue {
         if ai.account?.can.contains(.web) == true {
             do {
-                let answer = fit(try await search(ai, .ask, prompts.web, prompts.web(question, query, place: place, now)))
+                let answer = fit(try await search(ai, .ask, prompts.web + manner, before + prompts.web(question, query, place: place, now)))
                 return ["answer": .string(answer.isEmpty ? prompts.lookupFailed : answer), "from": "web"]
             } catch let error as AIError where error.kind == .noWeb {
                 // The model turned out to have no search, which is known from here on.
@@ -331,7 +361,7 @@ actor PhoneMind {
     }
 
     /// relay/server.mjs, `proactiveCard`: a card for the last line, or what to look up to make one.
-    private func card() async throws -> ((text: String, kind: String)?, String?) {
+    private func card(_ lines: [String]) async throws -> ((text: String, kind: String)?, String?) {
         let text = try await quick(prompts.card(parts.settings().terms), prompts.card(lines, shown: cards, looking: looking), 120)
         let query = rules.text("lookupIn", .string(text))
         guard !query.isEmpty else { return (await shown(text), nil) }
@@ -378,11 +408,46 @@ actor PhoneMind {
 
     /// `Relay.translate`. The phone's own translation is asked first, which sends nothing anywhere; the account where that
     /// does not know the languages, and always for how to say something. `own` is where the wearer was speaking, by the glasses.
-    func translate(_ sentence: HeardSentence, _ how: TranslateOptions, own: String? = nil) async throws -> JSONValue {
+    /// `hearing` has been listening while the sentence was being said (`listen`), and `heard` is told the words of a
+    /// finished sentence before they are translated.
+    func translate(_ sentence: HeardSentence, _ how: TranslateOptions, own: String? = nil, hearing: LiveHearing? = nil,
+                   heard: (@Sendable (String) -> Void)? = nil) async throws -> JSONValue {
+        let clock = ContinuousClock(), began = clock.now
+        let words = OSAllocatedUnfairLock(initialState: ContinuousClock.Instant?.none)
+        let made = try await translated(sentence, how, own, hearing) { text in
+            words.withLock { $0 = clock.now }
+            heard?(text)
+        }
+        guard how.timed, !how.partial, var reply = made.object else { return made }
+        let end = clock.now, at = words.withLock { $0 } ?? end
+        reply["ms"] = ["heard": .int(Self.ms(at - began)), "translated": .int(Self.ms(end - at))]
+        return .object(reply)
+    }
+
+    private static func ms(_ time: Duration) -> Int { Int(time / .milliseconds(1)) }
+
+    /// Listens to a sentence while it is still being said, once it is known in which language: `own` says whose voice it is so far.
+    /// `words` is told what has been made out, each time that changes. Nil while the language is not known.
+    func listen(_ how: TranslateOptions, own: String?, words: @escaping @Sendable (String) -> Void) async -> LiveHearing? {
+        let whose = own.flatMap(Self.share).map { rules.text("ownVerdict", ["frames": .int($0.frames), "own": .int($0.own)]) } ?? ""
+        let pair = how.from.split(separator: "-").map(String.init)
+        let language: String? = if how.from == "auto" {
+            await tongue.ear(session: how.session, whose: whose)
+        } else if pair.count == 2, whose != "other" {
+            whose == "wearer" ? parts.settings().language : nil
+        } else {
+            pair.first.flatMap { Self.tongues[$0] }
+        }
+        return language.map { LiveHearing($0, parts, words: words) }
+    }
+
+    private func translated(_ sentence: HeardSentence, _ how: TranslateOptions, _ own: String?, _ hearing: LiveHearing?,
+                            _ told: @escaping @Sendable (String) -> Void) async throws -> JSONValue {
+        if how.partial, let hearing { return try await draft(hearing) }
         if how.from == "auto" {
-            // The sentence so far is not shown: which language it is in is only told from the whole of it.
+            // Not known from a sentence so far, unless it is being listened to: which language it is in is only told from the whole.
             if how.partial { return ["heard": "", "english": ""] }
-            return try await tongue.translate(sentence, say: how.say, session: how.session, own: own)
+            return try await tongue.translate(sentence, say: how.say, session: how.session, own: own, hearing: hearing, heard: told)
         }
         let pair = how.from.split(separator: "-").map(String.init)
         guard let code = pair.first, let language = Self.tongues[code] else { throw AIError(kind: .settings, message: Self.pickLanguage) }
@@ -391,12 +456,21 @@ actor PhoneMind {
         spoken.from = how.from
         if how.partial { return try await draft(sentence, code, language, both: pair.count == 2) }
 
-        let (heard, english) = pair.count == 2 ? try await either(sentence, language, own) : (try await hear(sentence, in: language).text, code == "en")
+        let (heard, english) = pair.count == 2 ? try await either(sentence, language, own, hearing) : (try await hear(sentence, in: language, hearing).text, code == "en")
         guard !heard.isEmpty else { return ["heard": "", "english": ""] }
+        told(heard)
         let made = try await render(heard, code, english: english, both: pair.count == 2, say: how.say)
         spoken.lines = (spoken.lines + [heard]).suffix(6)
         spoken.at = parts.now()
         return made
+    }
+
+    /// The words made out so far, in English, only where the phone can do that by itself. The words are not given: they are
+    /// on the glasses already.
+    private func draft(_ hearing: LiveHearing) async throws -> JSONValue {
+        let words = hearing.words, code = AnyTongue.apple(AnyTongue.code(hearing.language))
+        guard code != "en", !words.isEmpty, let english = try await onPhone(words, code, "en") else { return ["heard": "", "english": ""] }
+        return ["heard": "", "english": .string(english)]
     }
 
     /// The sentence so far, only where the phone can do all of it: it is asked for twice a second.
@@ -408,7 +482,7 @@ actor PhoneMind {
 
     /// What was said in a conversation both ways, and whether it was in English. The wearer speaks English: plainly
     /// their voice, or plainly not, settles it, and otherwise it is the language the recogniser is surer of.
-    private func either(_ sentence: HeardSentence, _ language: String, _ own: String?) async throws -> (String, Bool) {
+    private func either(_ sentence: HeardSentence, _ language: String, _ own: String?, _ hearing: LiveHearing?) async throws -> (String, Bool) {
         let mine = parts.settings().language
         let settled: Bool? = switch own.flatMap(Self.share).map({ rules.text("ownVerdict", ["frames": .int($0.frames), "own": .int($0.own)]) }) {
         case "wearer": true
@@ -416,7 +490,7 @@ actor PhoneMind {
         default: nil
         }
         if let settled {
-            let heard = try await hear(sentence, in: settled ? mine : language).text
+            let heard = try await hear(sentence, in: settled ? mine : language, hearing).text
             if !heard.isEmpty { return (heard, settled) }
         }
         let theirs = try await hear(sentence, in: language)
@@ -536,4 +610,6 @@ struct TranslateOptions: Sendable, Equatable {
     var say = false
     /// One run of Translate: what was learnt of the language is kept for that long.
     var session = ""
+    /// How long it took is wanted in the reply too, as `ms`.
+    var timed = false
 }

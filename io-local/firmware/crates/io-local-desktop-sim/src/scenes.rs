@@ -1,7 +1,7 @@
 //! Deterministic 60 fps OS scenario runner dumping all 15 io-local screens as
 //! crisp monochrome green waveguide PNGs:
 //! - `01`..`11`: single screens at `540×220` / 2× `1080×440`
-//! - `12_nav_3d_stereo_lr.png`: `1080×220` binocular Left/Right stereo side-by-side
+//! - `12_stereo_lr.png`: `1080×220` binocular Left/Right stereo side-by-side
 //! - `13`..`15`: `540×880` vertical 4-panel animation progression contact filmstrips
 
 use std::io;
@@ -13,7 +13,7 @@ use io_local_app_sdk::{AppId, AppRegistry};
 use io_local_icons::Icon;
 use io_local_protocol::notify::{NotificationToast, NotifyAppKind, NotifyMessage};
 use io_local_protocol::system::{ClockSync, HandoffCmd, PhoneState, SystemMessage};
-use io_local_shell::{IoLocalShell, QuickAction, QuickPanel, ShellInput};
+use io_local_shell::{IoLocalShell, ShellInput};
 use io_local_ui::{RectF, RenderBackend, StereoPainter, TextAlign, Tilt25D, luma};
 
 use crate::app_set::IoLocalAppSet;
@@ -355,7 +355,6 @@ fn make_seeded_os(font_ready: bool) -> (IoLocalShell, IoLocalAppSet) {
         NotifyAppKind::Generic,
         NotifyAppKind::Generic,
     ];
-    sys.live_nav_hint = hstr("Turn right 200m - Fuxing Rd");
 
     (shell, apps)
 }
@@ -386,7 +385,7 @@ fn save_mono_scene(
 /// and write every crisp monochrome green waveguide PNG into `out_dir`.
 ///
 /// - Screens `01`..`11` are rendered at `(540 * scale) × (220 * scale)` (`scale = 2` -> `1080×440`).
-/// - Screen `12_nav_3d_stereo_lr.png` is always exact `1080 × 220` (Left + Right eyes side-by-side).
+/// - Screen `12_stereo_lr.png` is always exact `1080 × 220` (Left + Right eyes side-by-side).
 /// - Filmstrips `13`..`15` are always exact `540 × 880` (4 stacked `540 × 220` timestamped frames).
 pub fn dump_all_scenes(
     backend: &mut SoftBackend,
@@ -426,42 +425,38 @@ pub fn dump_all_scenes(
     // ------------------------------------------------------------------------
     {
         let (mut shell, mut apps) = make_seeded_os(font_ready);
-        shell.system_mut().live_nav_hint.clear();
         shell.wake_to_active(&mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 30, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownRotate(-4), &mut apps);
+        shell.handle_input(ShellInput::CrownRotate(-5), &mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 54, FRAME_DT_S);
         render_mono(&mut shell, &mut apps, backend);
         reports.push(save_mono_scene(out_dir, "03_hub_focus_nav.png", backend, scale)?);
     }
 
     // ------------------------------------------------------------------------
-    // 04_nav_3d.png — 3D wireframe city navigation with route glow, POIs, turn header, ETA
+    // 04_navigation.png — the Navigation page with nothing from the phone
     // ------------------------------------------------------------------------
     {
         let (mut shell, mut apps) = make_seeded_os(font_ready);
         shell.wake_to_active(&mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 24, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownRotate(-4), &mut apps);
+        shell.handle_input(ShellInput::CrownRotate(-5), &mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 20, FRAME_DT_S);
         shell.handle_input(ShellInput::CrownShortPress, &mut apps);
         assert_eq!(shell.active_app(), AppId::Nav);
         warmup_frames(&mut shell, &mut apps, backend, 60, FRAME_DT_S);
         render_mono(&mut shell, &mut apps, backend);
-        reports.push(save_mono_scene(out_dir, "04_nav_3d.png", backend, scale)?);
+        reports.push(save_mono_scene(out_dir, "04_navigation.png", backend, scale)?);
 
         // --------------------------------------------------------------------
-        // 05_nav_lite_junction.png — Light-disturbance nav with top junction banner popped in
+        // 05_navigation_menu.png — its menu, one press further
         // --------------------------------------------------------------------
-        shell.handle_input(ShellInput::CrownRotate(1), &mut apps);
-        if !apps.nav.should_show_lite_junction_banner() {
-            shell.handle_input(ShellInput::CrownShortPress, &mut apps);
-        }
+        shell.handle_input(ShellInput::CrownShortPress, &mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 54, FRAME_DT_S);
         render_mono(&mut shell, &mut apps, backend);
         reports.push(save_mono_scene(
             out_dir,
-            "05_nav_lite_junction.png",
+            "05_navigation_menu.png",
             backend,
             scale,
         )?);
@@ -507,30 +502,6 @@ pub fn dump_all_scenes(
     }
 
     // ------------------------------------------------------------------------
-    // 09_quick_panel_pointer.png — Double-Click Quick Panel + IMU radial dimming pointer hover
-    // ------------------------------------------------------------------------
-    {
-        let (mut shell, mut apps) = make_seeded_os(font_ready);
-        shell.wake_to_active(&mut apps);
-        warmup_frames(&mut shell, &mut apps, backend, 30, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownDoubleClick, &mut apps);
-        let (cx, cy) = QuickPanel::cell_center(QuickAction::FocusDepth);
-        // Position cursor slightly off-center over the glowing FocusDepth tile so the radial
-        // dimming halo visibly softens the icon/label right beneath the crisp cursor ring!
-        for _ in 0..42 {
-            shell.set_pointer_screen_pos(cx + 9.0, cy - 6.0, FRAME_DT_S);
-            warmup_frames(&mut shell, &mut apps, backend, 1, FRAME_DT_S);
-        }
-        render_mono(&mut shell, &mut apps, backend);
-        reports.push(save_mono_scene(
-            out_dir,
-            "09_quick_panel_pointer.png",
-            backend,
-            scale,
-        )?);
-    }
-
-    // ------------------------------------------------------------------------
     // 10_toast_overlay.png — Top notification Toast dropped cleanly over Hub
     // ------------------------------------------------------------------------
     {
@@ -562,7 +533,7 @@ pub fn dump_all_scenes(
         let (mut shell, mut apps) = make_seeded_os(font_ready);
         shell.wake_to_active(&mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 24, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownRotate(-4), &mut apps);
+        shell.handle_input(ShellInput::CrownRotate(-5), &mut apps);
         shell.handle_input(ShellInput::CrownShortPress, &mut apps);
         assert_eq!(shell.active_app(), AppId::Nav);
         warmup_frames(&mut shell, &mut apps, backend, 48, FRAME_DT_S);
@@ -579,15 +550,21 @@ pub fn dump_all_scenes(
     }
 
     // ------------------------------------------------------------------------
-    // 12_nav_3d_stereo_lr.png — Left & Right eyes side-by-side (1080×220) stereo disparity
+    // 12_stereo_lr.png — Left & Right eyes side-by-side (1080×220) stereo disparity
     // ------------------------------------------------------------------------
     {
         let (mut shell, mut apps) = make_seeded_os(font_ready);
         shell.wake_to_active(&mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 20, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownRotate(-4), &mut apps);
-        shell.handle_input(ShellInput::CrownShortPress, &mut apps);
-        assert_eq!(shell.active_app(), AppId::Nav);
+        // A banner stands nearer than what is under it.
+        shell.on_notify_message(NotifyMessage::Toast(NotificationToast {
+            id: 102,
+            app: NotifyAppKind::WeChat,
+            ttl_ms: 4500,
+            sender: hstr("Messages - Lin"),
+            preview: hstr("Waiting by the market on Fuxing Rd, text me when you arrive!"),
+            icon_16x16: None,
+        }));
         warmup_frames(&mut shell, &mut apps, backend, 60, FRAME_DT_S);
 
         // Render Left eye (+1.0)
@@ -622,7 +599,7 @@ pub fn dump_all_scenes(
             .unwrap_or(0);
 
         let stereo_rgb = stereo_lr_side_by_side_rgb(&left_l8, &right_l8, WAVEGUIDE_W, WAVEGUIDE_H);
-        let path = out_dir.join("12_nav_3d_stereo_lr.png");
+        let path = out_dir.join("12_stereo_lr.png");
         write_rgb_png(
             &path,
             (WAVEGUIDE_W * 2) as u32,
@@ -631,7 +608,7 @@ pub fn dump_all_scenes(
         )?;
 
         reports.push(SceneReport {
-            name: "12_nav_3d_stereo_lr.png",
+            name: "12_stereo_lr.png",
             path,
             width: (WAVEGUIDE_W * 2) as u32,
             height: WAVEGUIDE_H as u32,
@@ -728,23 +705,14 @@ pub fn dump_all_scenes(
     }
 
     // ------------------------------------------------------------------------
-    // 15_anim_charge_ring.png — 4-panel Long-Press Charge Ring over Quick Panel (540×880)
+    // 15_anim_charge_ring.png — 4-panel Long-Press Charge Ring over the menu (540×880)
     //   Timestamps: t=0.15s, 0.40s, 0.65s, 0.84s proving EaseOutCubic ring growth,
-    //   dark circular/capsule matte backdrop, Quick Panel dimming, and 1.0->0.92 scale-down.
+    //   dark circular/capsule matte backdrop, page dimming, and 1.0->0.92 scale-down.
     // ------------------------------------------------------------------------
     {
         let (mut shell, mut apps) = make_seeded_os(font_ready);
         shell.wake_to_active(&mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 30, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownDoubleClick, &mut apps);
-        // Hover Brightness (top-left tile) so the pointer sits cleanly off to the side while
-        // Quick Panel's center FocusDepth column sits directly behind the Charge Ring matte disk.
-        let (cx, cy) = QuickPanel::cell_center(QuickAction::Brightness);
-        for _ in 0..42 {
-            shell.set_pointer_screen_pos(cx, cy, FRAME_DT_S);
-            warmup_frames(&mut shell, &mut apps, backend, 1, FRAME_DT_S);
-        }
-
         shell.handle_input(ShellInput::CrownLongPressStart, &mut apps);
         let timestamps = [0.15f32, 0.40, 0.65, 0.84];
         let mut elapsed_s = 0.0f32;

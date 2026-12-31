@@ -242,7 +242,7 @@ impl LongPressCharge {
             pr.apply_radial_dim(VIEWPORT_CX, VIEWPORT_CY, 56.0, 0.22, 235);
 
             // Crisp dark circular matte disk (`outer_r + 12 px`) behind the ring so underlying
-            // Quick Panel icons/text never collide with the glowing arc (layer scales alpha).
+            // icons and text never collide with the glowing arc (layer scales alpha).
             pr.fill_circle(ring_cx, ring_cy, ring_r + 12.0, luma::BG, 215);
 
             // Clean dark matte capsule pill behind the centered action caption

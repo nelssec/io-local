@@ -17,9 +17,9 @@ THERE="${LENS_LINK_FOLDER:-Developer/lens-link${LENS_MAC_SUFFIX:-}}"
 cmp PRIVACY.md ios/Lens/Resources/PRIVACY.md
 RESPONDER=io-local/firmware/target/x86_64-unknown-linux-gnu/debug/rnlink_stdio
 (cd io-local/firmware && cargo build -q --offline --target x86_64-unknown-linux-gnu -p io-local-desktop-sim --bin rnlink_stdio)
-rsync -a --delete --exclude build --exclude DerivedData --exclude .build --exclude '*.xcodeproj' ios/ "$MAC":"$THERE"/
+timeout 300 rsync -a --delete --exclude build --exclude DerivedData --exclude .build --exclude '*.xcodeproj' ios/ "$MAC":"$THERE"/
 # A failed build must stop here: the last good binary is still on the Mac and would run in its place.
-ssh -o BatchMode=yes "$MAC" 'cd ~/'"$THERE"' && swift build -q > .build.log 2>&1; built=$?
+timeout 900 ssh -o BatchMode=yes "$MAC" 'cd ~/'"$THERE"' && swift build -q > .build.log 2>&1; built=$?
 grep -E "error:|warning: unre|warning: var" .build.log | cut -c1-300 | head -40; exit $built'
 
 work=$(mktemp -d)
@@ -43,7 +43,7 @@ fi
 # built, to read a file made with RayNeo's tools. IO_LOCAL_SIM_SHOTS=<folder here>: pictures of them.
 if command -v node >/dev/null && node examples/hosted/pack.mjs "$work/apps" >/dev/null; then
     [ ! -f build/glasses.rpk ] || cp build/glasses.rpk "$work/apps/built.rpk"
-    rsync -a --delete "$work/apps/" "$MAC":"$THERE"/.build/hosted-apps/
+    timeout 300 rsync -a --delete "$work/apps/" "$MAC":"$THERE"/.build/hosted-apps/
     desk="${desk}LENS_HOSTED_APPS=$THERE/.build/hosted-apps "
 fi
 
@@ -56,7 +56,7 @@ desk="${desk}JSC_useJIT=0 "
 [ -z "${LENS_AUDIO_OUT:-}" ] || desk="${desk}LENS_AUDIO_OUT=$LENS_AUDIO_OUT "
 pipe="$work/pipe" && mkfifo "$pipe"
 set +e
-ssh -o BatchMode=yes "${forward[@]}" "$MAC" "${desk}$THERE/.build/debug/LinkHarness" < "$pipe" | "$RESPONDER" > "$pipe"
+timeout 900 ssh -o BatchMode=yes "${forward[@]}" "$MAC" "${desk}$THERE/.build/debug/LinkHarness" < "$pipe" | "$RESPONDER" > "$pipe"
 status=${PIPESTATUS[0]}
 set -e
 [ "$status" -eq 0 ] || exit "$status"

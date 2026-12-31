@@ -148,7 +148,7 @@ impl Chip {
 }
 
 impl AudioChip for Chip {
-    fn erase(&mut self, block: u16) -> Result<(), ChipFault> {
+    fn erase(&mut self, block: u16) -> Result<(), ChipFault> { #[cfg(feature = "new-switcher")] if (block as u32) < package_end() { return Err(ChipFault::Failed); }
         if !UNLOCKED.load(Ordering::Relaxed) {
             return Err(ChipFault::Failed);
         }
@@ -156,7 +156,7 @@ impl AudioChip for Chip {
         Self::outcome(Self::wait(50), nand::AUDIO_ERASE_FAILED, block as u32 * 64)
     }
 
-    fn program(&mut self, page: u32, data: &[u8; PAGE]) -> Result<(), ChipFault> {
+    fn program(&mut self, page: u32, data: &[u8; PAGE]) -> Result<(), ChipFault> { #[cfg(feature = "new-switcher")] if page / 64 < package_end() { return Err(ChipFault::Failed); }
         if !UNLOCKED.load(Ordering::Relaxed) {
             return Err(ChipFault::Failed);
         }
@@ -288,7 +288,7 @@ fn ring() -> Option<([u16; MAX_BLOCKS], usize)> {
     let (slot, _) = best?;
     let mut blocks = [0u16; MAX_BLOCKS];
     let mut count = 0;
-    for index in KEPT_BLANK..DATA_BLOCKS {
+    for index in KEPT_BLANK..DATA_BLOCKS { #[cfg(feature = "new-switcher")] if DATA_FIRST as u32 + (index as u32) < package_end() { continue; }
         // The table crosses from the record's first page into its second.
         let at = DATA_TABLE + index * 2;
         let mut entry = [0u8; 2];
@@ -406,7 +406,7 @@ pub fn ready() -> bool {
 /// stock has run in between and made itself a new filesystem, which is then taken again: the
 /// log is about to write over that filesystem's blocks, and stock must not find a root that
 /// points into them.
-fn take(state: &mut State, first: bool) -> Result<(), Error> {
+fn take(state: &mut State, first: bool) -> Result<(), Error> { #[cfg(feature = "new-switcher")] if package_end() != 0 { return Ok(()); }
     if state.taken {
         return Ok(());
     }
@@ -814,4 +814,11 @@ fn test_report(state: &mut State, json: &mut heapless::String<192>) -> core::fmt
         .and_then(|()| write_end(json)),
         phase => write!(json, "{{\"ok\":1,\"done\":0,\"phase\":\"{}\",\"block\":{},\"page\":{}}}", phase.name(), test.block(), test.page()),
     }
+}
+
+/// Where the maker's package ends on the chip, if one lies there checked: the way back to stock. All of it is left
+/// alone, stock's filesystem root too. 0: there is none.
+#[cfg(feature = "new-switcher")]
+fn package_end() -> u32 {
+    io_local_boot::records::package_end_block()
 }

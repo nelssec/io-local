@@ -55,6 +55,7 @@ const COMMAND_GET_ATTRIBUTES: u8 = 0;
 const COMMAND_ACT: u8 = 2;
 const ATTR_APP: u8 = 0;
 const ATTR_TITLE: u8 = 1;
+const ATTR_SUBTITLE: u8 = 2;
 const ATTR_MESSAGE: u8 = 3;
 const ATTR_POSITIVE: u8 = 6;
 const ATTR_NEGATIVE: u8 = 7;
@@ -100,6 +101,11 @@ pub enum PhoneAlert {
     Removed(u32),
     /// The phone took a button's press, or did not.
     Acted { uid: u32, taken: bool },
+    /// The answer to [`Ancs::ask_sender`]: only the app, the title exactly as the phone writes it
+    /// (what the glasses show has lost its accents and emoji, and a reply must not go to somebody
+    /// else by that) or empty if it did not fit, and a message that is not empty if there is a
+    /// second line. A message has one when it was said to a group.
+    From(PhoneNotification),
 }
 
 /// What the glasses keep, which only they know: which notifications by the phone's number, and
@@ -119,6 +125,8 @@ enum Why {
     New,
     Changed,
     Old,
+    /// Only who it is from: see [`PhoneAlert::From`].
+    Sender,
 }
 
 /// A notification to ask about.
@@ -179,6 +187,8 @@ pub struct Ancs {
     /// A button to press, and the one pressed that the phone has not answered for.
     press: Option<(u32, bool)>,
     pressed: Option<u32>,
+    /// Whose sender is to be asked for, ahead of what else waits.
+    sender: Option<u32>,
     /// Being asked about, how many announcements have gone by meanwhile, and the answer so far.
     current: Option<Ask>,
     waited: u8,
@@ -202,6 +212,7 @@ impl Ancs {
             old: Deque::new(),
             press: None,
             pressed: None,
+            sender: None,
             current: None,
             waited: 0,
             answer: Vec::new(),
@@ -261,6 +272,15 @@ impl Ancs {
         can
     }
 
+    /// Ask who a notification is from, as [`PhoneAlert::From`] then says. False if the phone cannot be asked now.
+    pub fn ask_sender(&mut self, uid: u32) -> bool {
+        let can = self.is_ready() && self.sender.is_none();
+        if can {
+            self.sender = Some(uid);
+        }
+        can
+    }
+
     /// The next request to send to the phone, if it is time for one. Returns its length.
     pub fn next_request(&mut self, out: &mut [u8]) -> usize {
         if self.awaiting.is_some() || out.len() < 23 {
@@ -310,7 +330,8 @@ impl Ancs {
                 if self.current.is_some() {
                     return 0;
                 }
-                let Some(next) = self.queue.pop_front().or_else(|| self.old.pop_back()) else {
+                let sender = self.sender.take().map(|uid| Ask { uid, category: 0, why: Why::Sender });
+                let Some(next) = sender.or_else(|| self.queue.pop_front()).or_else(|| self.old.pop_back()) else {
                     return 0;
                 };
                 self.current = Some(next);
@@ -323,6 +344,12 @@ impl Ancs {
                 out[8] = ATTR_APP;
                 out[9] = ATTR_TITLE;
                 out[10..12].copy_from_slice(&(TITLE_BYTES as u16).to_le_bytes());
+                if next.why == Why::Sender {
+                    // Of the second line only whether there is one.
+                    out[12..15].copy_from_slice(&[ATTR_SUBTITLE, 4, 0]);
+                    self.awaiting = Some(ATT_WRITE_REQ);
+                    return 15;
+                }
                 out[12] = ATTR_MESSAGE;
                 out[13..15].copy_from_slice(&(MESSAGE_BYTES as u16).to_le_bytes());
                 out[15] = ATTR_POSITIVE;
@@ -485,7 +512,7 @@ impl Ancs {
             self.current = None;
             return None;
         }
-        match parse_answer(&self.answer, ask.uid) {
+        match parse_answer(&self.answer, ask.uid, ask.why == Why::Sender) {
             Parsed::More => None,
             Parsed::Wrong => {
                 self.current = None;
@@ -499,6 +526,7 @@ impl Ancs {
                     Why::New => PhoneAlert::New(notification),
                     Why::Changed => PhoneAlert::Changed(notification),
                     Why::Old => PhoneAlert::Old(notification),
+                    Why::Sender => PhoneAlert::From(notification),
                 })
             }
         }
@@ -570,8 +598,9 @@ enum Parsed {
     Done(PhoneNotification),
 }
 
-/// The answer to "app, title, message and buttons of `id`", which may still be arriving.
-fn parse_answer(bytes: &[u8], id: u32) -> Parsed {
+/// The answer to "app, title, message and buttons of `id`", which may still be arriving; or, for
+/// `sender`, to "app, title and second line".
+fn parse_answer(bytes: &[u8], id: u32, sender: bool) -> Parsed {
     if bytes.len() < 5 {
         return Parsed::More;
     }
@@ -580,7 +609,8 @@ fn parse_answer(bytes: &[u8], id: u32) -> Parsed {
     }
     let mut out = PhoneNotification::default();
     let mut at = 5;
-    for wanted in [ATTR_APP, ATTR_TITLE, ATTR_MESSAGE, ATTR_POSITIVE, ATTR_NEGATIVE] {
+    let all: &[u8] = if sender { &[ATTR_APP, ATTR_TITLE, ATTR_SUBTITLE] } else { &[ATTR_APP, ATTR_TITLE, ATTR_MESSAGE, ATTR_POSITIVE, ATTR_NEGATIVE] };
+    for &wanted in all {
         if bytes.len() < at + 3 {
             return Parsed::More;
         }
@@ -595,6 +625,17 @@ fn parse_answer(bytes: &[u8], id: u32) -> Parsed {
         let text = &bytes[at..at + len];
         at += len;
         match wanted {
+            // As long as was asked for, there may be more of it.
+            ATTR_TITLE if sender => {
+                if len < TITLE_BYTES && let Ok(text) = core::str::from_utf8(text) {
+                    let _ = out.title.push_str(text);
+                }
+            }
+            ATTR_SUBTITLE => {
+                if len > 0 {
+                    let _ = out.message.push('+');
+                }
+            }
             ATTR_APP => put(&mut out.app, text),
             ATTR_TITLE => put(&mut out.title, text),
             ATTR_MESSAGE => put(&mut out.message, text),
@@ -1000,6 +1041,46 @@ mod tests {
         }
         got.extend(ancs.on_pdu(&[ATT_WRITE_RSP], &mut [0u8; 4], ALL).1);
         assert!(matches!(got.as_slice(), [PhoneAlert::New(_), PhoneAlert::Acted { uid: 5, taken: true }]), "{got:?}");
+    }
+
+    #[test]
+    fn who_a_message_is_from_is_told_as_the_phone_writes_it() {
+        fn told(ancs: &mut Ancs, uid: u32, app: &str, title: &[u8], second: &[u8]) -> Option<PhoneAlert> {
+            let mut request = [0u8; 32];
+            assert!(ancs.ask_sender(uid));
+            assert_eq!(ancs.next_request(&mut request), 15);
+            assert_eq!(request[..15], [ATT_WRITE_REQ, 0x25, 0, 0, uid as u8, 0, 0, 0, 0, 1, 60, 0, 2, 4, 0][..].iter().copied().collect::<List<u8>>()[..]);
+            assert_eq!(ancs.on_pdu(&[ATT_WRITE_RSP], &mut [0u8; 4], ALL), (0, None));
+            let mut answer = vec![COMMAND_GET_ATTRIBUTES];
+            answer.extend(uid.to_le_bytes());
+            for (id, text) in [(ATTR_APP, app.as_bytes()), (ATTR_TITLE, title), (ATTR_SUBTITLE, second)] {
+                answer.push(id);
+                answer.extend((text.len() as u16).to_le_bytes());
+                answer.extend(text);
+            }
+            let mut said = None;
+            for piece in answer.chunks(20) {
+                assert_eq!(said, None, "told before all of it came");
+                let mut pdu = vec![ATT_NOTIFICATION, 0x28, 0];
+                pdu.extend(piece);
+                said = ancs.on_pdu(&pdu, &mut [0u8; 4], ALL).1;
+            }
+            said
+        }
+        let (mut ancs, _) = ready();
+        let from = |uid, title: &str, group: bool| Some(PhoneAlert::From(PhoneNotification { uid, app: "com.apple.MobileSMS".try_into().unwrap(), title: title.try_into().unwrap(), message: if group { "+" } else { "" }.try_into().unwrap(), ..Default::default() }));
+        let app = "com.apple.MobileSMS";
+        assert_eq!(told(&mut ancs, 5, app, "Zo\u{eb} \u{2764}".as_bytes(), b""), from(5, "Zo\u{eb} \u{2764}", false));
+        assert_eq!(told(&mut ancs, 6, app, b"Sam", b"To y"), from(6, "Sam", true));
+        // As long as was asked for: there may be more, and half a name is nobody's.
+        assert_eq!(told(&mut ancs, 7, app, &[b'a'; 60], b""), from(7, "", false));
+        assert_eq!(told(&mut ancs, 8, app, &[b'S', 0xC3], b""), from(8, "", false));
+        // The one it was asked about has gone: nothing is told, and the next is asked for as ever.
+        assert!(ancs.ask_sender(9) && !ancs.ask_sender(10), "one at a time");
+        let mut request = [0u8; 32];
+        assert_eq!(ancs.next_request(&mut request), 15);
+        assert_eq!(ancs.on_pdu(&[ATT_ERROR_RSP, ATT_WRITE_REQ, 0x25, 0, 0xA2], &mut [0u8; 4], ALL), (0, None));
+        assert_eq!(told(&mut ancs, 5, app, b"Sam", b""), from(5, "Sam", false));
     }
 
     #[test]

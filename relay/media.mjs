@@ -11,7 +11,7 @@ import { loudest } from "./loudness.mjs";
 import { ownVerdict } from "./own.mjs";
 
 const rule = globalThis.GlassesMedia;
-export const { MEDIA, asksMedia, cues, judge, learn } = rule;
+export const { MEDIA, asksMedia, cues, judge, learn, noted } = rule;
 
 /** The lines that are the wearer's life: all but those marked. */
 export const lives = (segments) => (segments.some((line) => line.media) ? segments.filter((line) => !line.media) : segments);
@@ -53,6 +53,8 @@ export function mediaDesk({ file, person, list, load, save, newId, gap, worth, l
     learnt = JSON.parse(fs.readFileSync(file, "utf8")) || {};
   } catch {}
   const verdicts = new Map();
+  // Music and laughter that no words came with: not in the transcript, and still a sign. Kept for an hour, in memory.
+  const wordless = new Map();
   let loose = [];
   const when = (line) => Date.parse(line.at) || 0;
 
@@ -79,7 +81,7 @@ export function mediaDesk({ file, person, list, load, save, newId, gap, worth, l
 
   /** Judges the newest line, or those up to `at`, and marks the lines it is about. One line in the log when the verdict changes. */
   function weigh(id, segments, at) {
-    const lines = hourOf(segments, at);
+    const lines = hourOf(wordless.has(id) ? [...wordless.get(id), ...segments].sort((a, b) => when(a) - when(b)) : segments, at);
     const made = judge(lines.map(asLine), learnt);
     for (const index of made.mark) lines[index].media = true;
     for (const index of made.clear) delete lines[index].media;
@@ -105,6 +107,11 @@ export function mediaDesk({ file, person, list, load, save, newId, gap, worth, l
   return {
     /** For a line about to be saved in `meeting`: whether it is media. */
     weigh: (meeting, at) => weigh(meeting.id, meeting.segments, at),
+    /** A sound of music, laughter or applause with nothing said in it, { at, sound }, in the record `id` or in none. */
+    wordless(id, line) {
+      wordless.set(id, [...(wordless.get(id) || []), { ...line, text: "[music]" }].filter((one) => when(line) - when(one) <= MEDIA.hour));
+      if (wordless.size > 4) wordless.delete(wordless.keys().next().value);
+    },
     /** The same with no day being kept: nothing is kept here either but the last hour's lines, in memory. */
     weighLoose(line) {
       loose = [...loose, line].filter((one) => when(line) - when(one) <= MEDIA.hour);

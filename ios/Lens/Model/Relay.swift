@@ -186,8 +186,11 @@ struct Relay: Sendable {
         return try await send(request, body: body, timeout: 20)
     }
 
-    func ask(_ question: String) async throws -> String {
-        let (request, body) = try json("/api/ask", ["question": question])
+    func ask(_ question: String, talk: [AskTurn]?) async throws -> String {
+        struct Said: Encodable { let question: String; let talk: [AskTurn]? }
+        var request = try request("/api/ask", method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body = try JSONEncoder().encode(Said(question: question, talk: talk))
         let reply: Asked = try await send(request, body: body, timeout: 120)
         // "Remind me to ...": the desktop kept it as a to-do; it goes into Reminders here, the
         // way one caught by the cards does.
@@ -420,7 +423,8 @@ struct Relay: Sendable {
             let title: String
             let due: String?
             let at: String
-            var todo: RelayTodos.Todo? { RemindersBridge.date(at).map { .init(title: title, due: due, at: $0) } }
+            let id: String?
+            var todo: RelayTodos.Todo? { RemindersBridge.date(at).map { .init(title: title, due: due, at: $0, id: id) } }
         }
         struct Reply: Decodable, Sendable {
             let todos: [Row]
@@ -428,6 +432,22 @@ struct Relay: Sendable {
         }
         let reply: Reply = try await send(request("/api/todos"), timeout: 20)
         return (reply.todos.compactMap(\.todo), (reply.done ?? []).compactMap(\.todo))
+    }
+
+    /// Put one on its list, or back on it.
+    func addTodo(_ title: String, due: String?) async throws {
+        struct Reply: Decodable, Sendable {
+            struct Todo: Decodable, Sendable { let title: String }
+            let todo: Todo
+        }
+        let (request, body) = try json("/api/todos", ["title": title, "due": due ?? ""])
+        let _: Reply = try await send(request, body: body, timeout: 20)
+    }
+
+    /// Take one off without its being done. Nothing but an id of the relay's own goes into the address: `/api/todos` alone clears the list.
+    func removeTodo(_ id: String) async throws {
+        guard id.utf8.count == 16, id.allSatisfy(\.isHexDigit) else { throw RelayError.server(404, "") }
+        let _: [String: Int] = try await send(request("/api/todos/\(id)", method: "DELETE"), timeout: 20)
     }
 
     func todoDone(_ title: String) async throws {
@@ -540,15 +560,26 @@ struct Relay: Sendable {
         var hint: String?
         var command: Bool?
         var theirs: Bool?
+        /// The words alone, with the translation still being made: the number to ask for it by.
+        var pending: String?
+        /// How long it took there, in milliseconds.
+        var ms: Took?
+        struct Took: Decodable, Sendable {
+            var heard: Int?
+            var translated: Int?
+        }
     }
 
-    /// `from` is the language spoken ("de", "auto", or "de-en" for a conversation both ways);
-    /// `partial` is a sentence still being said; `say` asks how to say the wearer's own aloud.
-    /// With `from` "auto", `session` names this run of Translate, for which the desktop works out
-    /// and keeps the pair, and `own` says where in the sentence the wearer was speaking.
-    func translate(_ audio: Data, from: String, partial: Bool, say: Bool = false, session: String? = nil,
-                   own: String? = nil) async throws -> Translation {
+    /// A finished sentence is answered twice by a relay that can: its words, for `heard`, and then the
+    /// whole. An older one does not know `early` and answers once.
+    func translate(_ audio: Data, _ how: Translating, heard: @escaping @Sendable (String) -> Void) async throws -> Translation {
+        let (from, partial, say, session, own) = (how.from, how.partial, how.say, how.session, how.own)
         var query = [URLQueryItem(name: "from", value: from)]
+        if !partial {
+            query.append(URLQueryItem(name: "early", value: "1"))
+            if let waited = how.waited { query.append(URLQueryItem(name: "waited", value: "\(waited)")) }
+            if let shown = how.shown { query.append(URLQueryItem(name: "shown", value: "\(shown)")) }
+        }
         if partial { query.append(URLQueryItem(name: "partial", value: "1")) }
         if say { query.append(URLQueryItem(name: "say", value: "1")) }
         if from == "auto", let session {
@@ -560,7 +591,10 @@ struct Relay: Sendable {
         var request = try request("/api/translate", query: query, method: "POST")
         request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
         // A draft is replaced within the second, so one that has not come by then is not waited for.
-        return try await send(request, body: audio, timeout: partial ? 4 : 30)
+        let first: Translation = try await send(request, body: audio, timeout: partial ? 4 : 30)
+        guard let pending = first.pending else { return first }
+        heard(first.heard)
+        return try await send(self.request("/api/translate/rest/\(pending)"), timeout: 30)
     }
 
     /// What the desktop made of one sentence while cards are on. `kind` is "card", "task" or
@@ -571,6 +605,11 @@ struct Relay: Sendable {
         var card: String?
         var kind: String?
         var pending: String?
+        /// With `pending`: the talk it is about is still going on, and ends in so many ms if nobody speaks. There is
+        /// nothing to fetch before.
+        var askIn: Int?
+        /// The ids of the card, `pushes`, `reminders` and `timers`, in that order (`HandedOver`).
+        var ids: [String]?
         /// The sentence went into the all-day transcript, so its audio need not be sent again.
         var kept: Bool?
         var pushes: [String]?
@@ -581,6 +620,15 @@ struct Relay: Sendable {
         var speaker: String?
         /// Left out on purpose: only named voices are wanted and this was not one.
         var ignored: Bool?
+        /// The wake phrase was in it. An older relay says so only in `pushes`.
+        var call: Call?
+
+        struct Call: Decodable, Sendable {
+            /// What was asked, or "" when nothing came after the phrase yet.
+            var question: String
+            /// The line in `pushes` that says the same.
+            var said: String
+        }
     }
 
     /// One finished sentence, for a card if it calls for one. `meeting` is the all-day listening
@@ -598,14 +646,30 @@ struct Relay: Sendable {
         if known { query.append(URLQueryItem(name: "known", value: "1")) }
         query += GlassesAudio.ownItems(own)
         query += await MediaHere.query(audio)
-        var request = try request("/api/proactive", query: query, method: "POST")
-        request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
-        return try await send(request, body: PackedSound.packed(audio), timeout: 20)
+        return try await handed(PackedSound.packed(audio), timeout: 20) { got in
+            var request = try request("/api/proactive", query: query + [got], method: "POST")
+            request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
+            return request
+        }
+    }
+
+    /// A request whose reply hands things over: it says what Lens has had, and only what is new comes out of it.
+    private func handed(_ body: Data? = nil, timeout: TimeInterval, _ request: (URLQueryItem) throws -> URLRequest) async throws -> Proactive {
+        let got = await HandedOver.shared.toSay
+        var reply: Proactive = try await send(request(HandedOver.query(got)), body: body, timeout: timeout)
+        await HandedOver.shared.said(got)
+        await HandedOver.shared.fresh(reply.ids, card: &reply.card, pushes: &reply.pushes, reminders: &reply.reminders, timers: &reply.timers)
+        return reply
     }
 
     /// The rest of a sentence's reply, once the desktop has it. It waits there, not here.
     func proactiveLater(_ id: String) async throws -> Proactive {
-        try await send(request("/api/proactive/later/\(id)"), timeout: 40)
+        try await handed(timeout: 40) { try request("/api/proactive/later/\(id)", query: [$0]) }
+    }
+
+    /// Listening was paused: the desktop makes no card of the talk under way. `id` is any number it gave.
+    func stopTurn(_ id: String) async throws {
+        let _: [String: Bool] = try await send(request("/api/proactive/later/\(id)", method: "DELETE"), timeout: 5)
     }
 
     // MARK: Voices

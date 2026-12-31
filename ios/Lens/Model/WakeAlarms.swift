@@ -294,17 +294,22 @@ final class AlarmNotices: NSObject, UNUserNotificationCenterDelegate, Sendable {
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         let id = notification.request.identifier
-        completionHandler(id.hasPrefix(WakeAlarmList.prefix) || id.hasPrefix("timer-") ? [.banner, .list, .sound] : [])
+        // What starts the reply shortcut is put in the list, or it might start nothing.
+        if id.hasPrefix(ReplyCenter.ringNotice) { return completionHandler([.list]) }
+        completionHandler(id == ReplyCenter.tapNotice || id.hasPrefix(WakeAlarmList.prefix) || id.hasPrefix("timer-") ? [.banner, .list, .sound] : [])
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let action = response.actionIdentifier
         let alarm = response.notification.request.identifier.hasPrefix(WakeAlarmList.prefix)
+        let reply = response.notification.request.identifier == ReplyCenter.tapNotice && action == UNNotificationDefaultActionIdentifier
+        nonisolated(unsafe) let info = response.notification.request.content.userInfo
         // Called on the main thread, and to be answered there once the glasses have been told.
         nonisolated(unsafe) let done = completionHandler
         Task { @MainActor in
             defer { done() }
+            if reply { ReplyCenter.shared.tapped(info) }
             guard alarm else { return }
             switch action {
             case "stop": await WakeAlarms.shared.stopNow()

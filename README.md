@@ -85,26 +85,33 @@ list for the firmware.
 | What | How it works | On the glasses |
 |---|---|---|
 | Dashboard | Shows the time, the weather, the one thing that matters now, and a list of calendar entries and to-dos. More pages are beside it when you turn your head. | Proven |
-| Menu | One row: Navigation, Apps, Teleprompter, Settings, Dashboard, To-dos, Live, Agents, Day. It opens on Dashboard, in the middle. One turn of the head reaches either end. | The menu is proven. The start in the middle and the nine icons are not. |
+| Menu | One row: Navigation, Apps, Teleprompter, Settings, Ask, Dashboard, To-dos, Live, Translate, Agents, Day. It opens on Dashboard, in the middle. One turn of the head reaches either end. | The menu is proven. The start in the middle and the eleven icons are not. |
 | Your own dashboard | You design a home page in Lens and send it to the glasses. They keep up to eight and draw them without the phone. See [creator/FORMAT.md](creator/FORMAT.md). | Not proven |
-| Listening | The glasses listen with their own microphone, all day if you want. | Proven, with a relay |
+| Data cards | Your own dashboard can show up to three values that Lens fetches from an `https` address that you allow. | Not proven |
+| Listening | The glasses listen with their own microphone, all day if you want. A small microphone on the display shows that Lens listens. | Listening is proven, with a relay. The mark is not. |
 | Kept sound | When the phone is away, the glasses keep the sound and send it later. A relay puts it in the transcript of the day. Without a relay, the iPhone turns it into text and keeps the text. | Proven with a relay. Not proven without one. |
-| Ask | Say the wake phrase and a question, or open Ask on the glasses. The answer comes up on the glasses. The phrase is "Hey Claude" with Claude and "Hey Assistant" with another AI. You can change it in Lens. | In use. I have no test record. |
-| Translate | Speech in another language shows in English. What you say in English comes back in that language, with a line that tells you how to say it. | In use. I have no test record. |
-| Notifications | The glasses show the notifications of the iPhone, for the apps that you choose. They keep the last 20, and you can answer with the buttons of a notification. | The banners are in use. The list and the buttons are not proven. |
+| Ask | Open Ask on the glasses and speak. It listens again after each answer, so you can ask further. Hold the crown for a new topic. | In use. I have no test record of the conversation. |
+| Hey Claude | Say the wake phrase and a question. The display lights up with a small box that shows what it heard, and then the answer. The phrase is "Hey Claude" with Claude and "Hey Assistant" with another AI. You can change it in Lens. | The phrase is in use. The box is not proven. |
+| Translate | Speech in another language shows in English. What you say in English comes back in that language, with a line that tells you how to say it. Without a relay, the words show while the person speaks. With one, they show when the sentence is heard, and the translation follows. | In use. The words before the translation are not proven. |
+| Notifications | The glasses show the notifications of the iPhone, for the apps that you choose. They keep the last 20, and you can answer with the buttons of a notification. You can remove one that you read, or clear the list. | The banners are in use. The list and the buttons are not proven. |
+| Replies | In Messages, WhatsApp and Telegram you can choose one of up to three ready replies on the glasses. It waits on the iPhone until you tap it. Lens can send one in Messages without the tap. That is off until you set it up, and it never does this for a group. | Not proven |
 | Teleprompter | You send a script from Lens. The glasses keep up to eight and scroll them without the phone. The crown sets the speed. | Not proven |
+| Teleprompter with your voice | The script follows what you say, "Scrolling" or "Line by line". The iPhone does the listening for this, with Apple's speech recognition. | Not proven |
 | Clock, alarms and timers | The glasses keep the time by themselves and hold four alarms. The iPhone rings too. | Not proven |
 | Mark a moment | Tap the temple two times on the dashboard, or say the wake phrase and "mark that". The moment is kept with its time, so you can find it later. | Not proven |
 | Memory | Ask what was said, and when. The answer names what it comes from. With a relay the store is on your computer. Without one it is on the iPhone. | Proven with a relay. Not proven without one. |
 | Meetings | A meeting gets a write-up: the main point, decisions, tasks with an owner, and open questions. Each line shows where it comes from. | Proven with a relay, in an older form. The new form is not proven. |
-| Reminders | To-dos come from Apple Reminders, from the lists that you choose. You can tick one on the glasses. | Not proven |
-| Directions | The next turn and a small map show while you drive. On foot, an arrow turns with your head. | The arrow is not proven on a walk. |
+| To-dos | They come from Apple Reminders, from the lists that you choose, and from what the relay found in your talk. You can tick one on the glasses, or add one of your ready items. In Lens you can add, finish and remove them. The glasses keep the list over a restart. | Not proven |
+| Directions | Choose driving or walking. The glasses show the next turn, with exits, forks and roundabouts. In a car you can choose between a map, the road ahead, and your speed with the bends. On foot, an arrow turns with your head. No speed limit is shown. | Not proven in the form it has now. The arrow is not proven on a walk. |
+| Map | With no route, Navigation shows the streets around you, with petrol, chargers, hospitals and railway stations. The crown zooms. A press opens a menu, where you find a place by voice and start a route to it. At night the map is darker and has fewer lines. Lens has to be open for the map with no route. | Not proven |
+| Display for your eyes | The brightness follows the light. "Eye fit" lines up the pictures of the two eyes. A notification stays while you keep your head on it. | Not proven |
 | Now playing | A dashboard that you made can show what the iPhone plays and control it. The built-in dashboard does not show it. | Not proven |
 | Mirror | Lens or your computer shows live what the glasses show. It is off until you start it, and it ends by itself. | Not proven |
 | Your own voice | The glasses mark loud speech as yours. "Mark my own voice" adds the bone-conduction pickup. It is off, and it costs battery. | The pickup is not proven. |
 | Agents | The glasses show the coding agents on the desktop, and you can answer them. This needs a relay and Herdr. Without them, Agents is not in the menu. See [Coding agents](relay/README.md#coding-agents). | In use. I have no test record. |
-| Hosted apps | You write a small app in JavaScript. It runs on the iPhone and the glasses draw it. See [examples/hosted/README.md](examples/hosted/README.md). | Not proven |
+| Hosted apps | You write a small app in JavaScript. It runs on the iPhone and the glasses draw it. It can have a form in Lens, and reach your own devices at home or over Tailscale when you allow it. See [examples/hosted/README.md](examples/hosted/README.md). | Not proven |
 | Install from the iPhone | Lens makes the install package on the iPhone. It needs no computer. | Not proven |
+| Maintenance | Lens updates the glasses and shows how they are. "Look at the record area" reads 16 places in their memory and says which are empty. It writes nothing. | The look at the record area is not proven. |
 
 ## What is in the tree
 

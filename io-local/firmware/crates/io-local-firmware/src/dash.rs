@@ -64,6 +64,13 @@ fn with_shelf<R>(writing: bool, work: impl FnOnce(&mut Desk, &mut Shelf<'_>) -> 
 /// The store, for the dashboards and for the teleprompter's scripts, which lie in it too
 /// (`prompter.rs`). It is looked for the first time.
 pub fn with_store<R>(writing: bool, work: impl FnOnce(&mut Shelf<'_>) -> R) -> Result<R, &'static str> {
+    let (mut work, mut done) = (Some(work), None);
+    reach_store(writing, &mut |shelf| done = work.take().map(|work| work(shelf)))?;
+    done.ok_or("the store was not looked at")
+}
+
+/// One copy of this in the firmware, not one for each use of [`with_store`].
+fn reach_store(writing: bool, work: &mut dyn FnMut(&mut Shelf<'_>)) -> Result<(), &'static str> {
     if crate::FAST_OTA_ACTIVE.load(Relaxed) {
         return Err("an update is running");
     }

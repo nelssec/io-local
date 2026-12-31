@@ -433,3 +433,35 @@ fn a_made_dashboard_has_one_small_clock_when_something_it_shows_is_old() {
     choose(Some(&template("music-parts"))).unwrap();
     assert!(!clock(&glasses));
 }
+
+#[test]
+fn a_data_card_says_its_value_when_it_is_old_and_when_it_is_not_set_up() {
+    let mut glasses = Glasses::new();
+    choose(Some(&template("data-parts"))).unwrap();
+    glasses.rest(100);
+    assert_eq!(shown(&glasses), ["Data card 1", "Waiting for Lens", "Data card 2", "Waiting for Lens"]);
+    update_feed(FIELD_DATA_CARDS, "15\u{1f}B\u{fc}ro\u{1f}21.4 C\u{1f}15\u{1f}\u{1f}\u{1f}15\u{1f}Queue\u{1f}".as_bytes());
+    glasses.rest(100);
+    assert_eq!(shown(&glasses), ["Buro", "21.4 C", "Data card 2", "Set up in Lens"]);
+    assert_eq!(board().data_card(2), Some(DataCard { label: "Queue", value: "", old: false }));
+    assert_eq!(board().data_card(3), None);
+    let good = hash(&glasses);
+    // The phone falls silent: the value stays, with its mark, and the page is drawn again for it.
+    uptime(14 * 60_000);
+    glasses.rest(100);
+    assert_eq!(hash(&glasses), good);
+    uptime(15 * 60_000);
+    glasses.rest(100);
+    assert_ne!(hash(&glasses), good);
+    assert!(shown(&glasses).len() > 4 && !frame(&mut glasses).1);
+    // Old already when it came, and more than there is room for.
+    let long = std::format!("0\u{1f}{}\u{1f}{}\u{1f}9999\u{1f}{}\u{1f}{}\u{1f}9999\u{1f}{}\u{1f}{}", "a".repeat(16), "1".repeat(20), "b".repeat(16), "2".repeat(20), "c".repeat(16), "3".repeat(20));
+    assert_eq!(long.len(), DATA_BYTES - 3);
+    update_feed(FIELD_DATA_CARDS, long.as_bytes());
+    assert!(board().data_card(0).unwrap().old && board().data_card(2).unwrap().value.len() == 20);
+    for bad in ["", "x", "1\u{1f}", "\u{1f}\u{1f}\u{1f}\u{1f}"] {
+        update_feed(FIELD_DATA_CARDS, bad.as_bytes());
+        glasses.rest(100);
+        frame(&mut glasses);
+    }
+}

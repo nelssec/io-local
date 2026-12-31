@@ -22,7 +22,8 @@ import build  # noqa: E402
 ROOM = 0x4_0000
 STEPS = [("io-local's start, faults, log, executor; our records", [""]), ("NAND writing, package check, plan check", ["nand"]),
          ("the same, and writing stock back", ["restore"]), ("charger", ["charger"]), ("radio", ["radio"]),
-         ("radio and a new io-local by radio", ["radio", "update"]), ("all of it", ["restore", "radio", "update"])]
+         ("radio and a new io-local by radio", ["radio", "update"]), ("the same, and the other recovery copy by radio", ["radio", "replace"]),
+         ("all of it", ["restore", "radio", "replace"])]
 
 
 def memory(elf):

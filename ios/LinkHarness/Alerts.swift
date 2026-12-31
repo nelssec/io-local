@@ -83,9 +83,10 @@ import Foundation
         await wearer("more", "press")
         var words = await responder.screen()
         try expect(words[1].hasPrefix("NOTIFICATIONS - 2") && words[2].hasPrefix("> Messages - Priya"), "\(words)")
-        await wearer("press", "down")
+        // "Reply" comes first: see `replyTests`.
+        await wearer("press", "down", "down")
         words = await responder.screen()
-        try expect(words.contains("Where are you?") && words.contains("Back  [Clear]"), "\(words)")
+        try expect(words.contains("Where are you?") && words.contains("Back  Reply  [Clear]  Remove from the list"), "\(words)")
         await wearer("press")
         words = await responder.screen()
         try expect(words.contains("Sent to the phone: Clear"), "\(words)")

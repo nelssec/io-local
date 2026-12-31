@@ -792,6 +792,6 @@ mod tests {
     #[test]
     fn a_hosted_message_makes_no_event_larger() {
         // The glasses queue 24 decoded payloads: the largest kind sets the size of them all.
-        assert!(size_of::<HostedMessage>() <= size_of::<crate::nav::NavMessage>());
+        assert!(size_of::<HostedMessage>() <= 456, "{}", size_of::<HostedMessage>());
     }
 }

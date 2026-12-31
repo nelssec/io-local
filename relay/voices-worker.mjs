@@ -3,18 +3,24 @@
 // one voice is told from another by. Both run on the processor, never on the graphics card.
 import { parentPort, workerData } from "node:worker_threads";
 import { createRequire } from "node:module";
+import { clearer } from "./nonspeech.mjs";
 
 const RATE = 16000;
 const WINDOW = 512;
 let vad;
 let extractor;
+// The second look, for a recording the first found no speech in: the same model, sooner satisfied, on a copy without
+// the rumble. Made when it is first needed.
+let harder;
+let detector;
 
 try {
   const sherpa = createRequire(import.meta.url)("sherpa-onnx-node");
-  vad = new sherpa.Vad({
-    sileroVad: { model: workerData.vad, threshold: 0.5, minSilenceDuration: 0.25, minSpeechDuration: 0.25, windowSize: WINDOW, maxSpeechDuration: 20 },
+  detector = (threshold) => new sherpa.Vad({
+    sileroVad: { model: workerData.vad, threshold, minSilenceDuration: 0.25, minSpeechDuration: 0.25, windowSize: WINDOW, maxSpeechDuration: 20 },
     sampleRate: RATE, numThreads: 1, provider: "cpu", debug: false,
   }, 120);
+  vad = detector(0.5);
   extractor = new sherpa.SpeakerEmbeddingExtractor({ model: workerData.speaker, numThreads: workerData.threads, debug: false, provider: "cpu" });
   parentPort.postMessage({ started: true, dim: extractor.dim });
 } catch (error) {
@@ -33,7 +39,7 @@ function samplesOf(wav) {
 }
 
 // Where somebody speaks, as [start, end] in seconds.
-function speech(samples) {
+function speech(vad, samples) {
   vad.reset();
   for (let at = 0; at + WINDOW <= samples.length; at += WINDOW) vad.acceptWaveform(samples.subarray(at, at + WINDOW));
   vad.flush();
@@ -65,7 +71,8 @@ function embed(samples, spans) {
 parentPort.on("message", ({ id, op, wav, groups }) => {
   try {
     const samples = samplesOf(wav);
-    if (op === "speech") parentPort.postMessage({ id, spans: speech(samples) });
+    if (op === "speech") parentPort.postMessage({ id, spans: speech(vad, samples) });
+    else if (op === "again") parentPort.postMessage({ id, spans: speech(harder ??= detector(0.3), clearer(samples)) });
     else parentPort.postMessage({ id, prints: groups.map((spans) => embed(samples, spans)) });
   } catch (error) {
     parentPort.postMessage({ id, error: String(error.message || error).split("\n")[0].slice(0, 300) });

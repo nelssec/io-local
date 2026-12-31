@@ -35,7 +35,7 @@ PENDING = ("program", 0x18_8020, struct.pack("<4I", boot2.OTAV, boot2.PEND, 0xFF
 CUTS = [("after", 0), ("begun", 1), ("begun", 2), ("torn", 3), ("torn", 4), ("torn", 5), ("torn", 6)]
 
 
-def flash(io_local=True, a=True, b=True, tries=0, starts=(0, 0), package=False, start_word=g.NEW_START):
+def flash(io_local=True, a=True, b=True, tries=0, starts=(0, 0), package=False, start_word=g.NEW_START, turn=None):
     out = bytearray(b"\xff" * 0x100_0000)
     out[g.FIRST:g.FIRST + g.SECTOR] = g.first_sector(start_word)
     out[g.SWITCHER:g.SWITCHER + g.SECTOR] = SWITCHER
@@ -52,6 +52,8 @@ def flash(io_local=True, a=True, b=True, tries=0, starts=(0, 0), package=False, 
             out[at + 16 * n:at + 16 * n + 4] = bytes(4)
     if package:
         out[g.PACKAGE:g.PACKAGE + 8] = READY
+    if turn:
+        out[g.TURN:g.TURN + 8] = g.TURNS[turn]
     return out
 
 
@@ -108,6 +110,20 @@ class Switcher(unittest.TestCase):
             self.assertEqual(result.flash[change[1]:change[1] + 4], bytes(4))
             if change[1] == g.FIRST:
                 self.assertLess(max(changed), g.FIRST + 4, "the rest of the maker's first sector stays")
+
+    def test_a_start_given_away_is_used_up_first_and_is_for_one_start(self):
+        for turn, state in itertools.product((g.A, g.B), itertools.product((True, False), (True, "damaged"), (True, "damaged"), (0, 2), ((0, 0), (8, 8)))):
+            with self.subTest(turn=turn, state=state):
+                before = flash(*state, turn=turn)
+                first = g.start(before)
+                if state[1 if turn == g.A else 2] is True:
+                    self.assertEqual((first.went, first.changes), (g.NAMES[turn], [("program", g.TURN, 16)]))
+                    self.assertEqual(first.flash[g.TURN:g.TURN + 16], bytes(16))
+                    before = bytearray(first.flash)
+                    first = g.start(before)
+                self.assertEqual(first.went, expected(*state, False), "and then as ever")
+        self.assertEqual(g.start(flash(turn=g.B), sticks=False).went, "recovery A", "never without using it up")
+        self.assertEqual(g.start(flash(turn=g.B), guard=g.WRITING).went, "recovery A")
 
     def test_works_with_one_flash_chip_too(self):
         self.assertEqual(g.start(flash(), dual=False).went, "io-local")
@@ -209,6 +225,15 @@ class PowerCuts(unittest.TestCase):
                               "recovery B": (io, a, b, tries, (used_a, used_b + 1), package)}
                     self.assertIn(later, (expected(*state), expected(*failed.get(expected(*state), state))))
         self.assertGreater(cuts, 900)
+
+    def test_while_a_start_given_away_is_used_up(self):
+        for turn, io_local, tries in itertools.product((g.A, g.B), (True, False), (0, 2)):
+            for how, seed in CUTS:
+                with self.subTest(turn=turn, io_local=io_local, tries=tries, how=how, seed=seed):
+                    cut = g.start(flash(io_local, tries=tries, turn=turn), cut=(1, how), seed=seed)
+                    self.assertEqual((cut.went, cut.changes[0][1]), ("power cut", g.TURN))
+                    later = settle(self, bytearray(cut.flash)).went
+                    self.assertIn(later, (g.NAMES[turn], expected(io_local, True, True, tries, (0, 0), False)))
 
     def test_again_and_again(self):
         """Cuts at random, start after start: 400 starts, none of them stuck."""

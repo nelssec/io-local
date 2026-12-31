@@ -13,7 +13,7 @@ use io_local_sensors::{feed_charge_watchdog, power, read_fuel_gauge};
 const POWER_PIN: u8 = 0x54;
 const ADDRS: [u8; 2] = [GAUGE_LEFT_MAX17335, GAUGE_RIGHT_MAX17335];
 /// For a job that must not run out of power.
-#[cfg(feature = "restore")]
+#[cfg(any(feature = "restore", feature = "replace"))]
 const ENOUGH: u8 = 50;
 
 struct Care {
@@ -51,7 +51,7 @@ fn powered() -> bool {
 }
 
 /// On the charger and at least half full.
-#[cfg(feature = "restore")]
+#[cfg(any(feature = "restore", feature = "replace"))]
 pub fn fit() -> bool {
     powered() && LEVEL.load(Relaxed) >= ENOUGH
 }

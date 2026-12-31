@@ -5,21 +5,21 @@ import Foundation
 @MainActor func dependableTests(_ session: GlassesSession) async {
     await test("settings saved from a firmware with fewer or more of them are put back as far as both know them") {
         let now = try await session.readSettings()
-        try expect(now.count == 13, "\(now.count)")
+        try expect(now.count == 14, "\(now.count)")
         // Saved from the firmware before the picture could be moved: twelve bytes.
         var old = Data(now.prefix(12))
         old[3] = 2
         old[4] = 77
         old[8] = 41
         guard let up = SavedSettings.restored(old, onto: now) else { throw Failed(message: "nothing to put back") }
-        try expect(up.count == 13 && up.prefix(12) == old && up.last == now.last, "\([UInt8](up))")
+        try expect(up.count == 14 && up.prefix(12) == old && up.suffix(2) == now.suffix(2), "\([UInt8](up))")
         // The glasses take it, and keep their own value for what was never saved.
         try expect(try await session.writeSettings(up) == up, "not taken")
         try expect(SavedSettings.restored(old, onto: try await session.readSettings()) == nil, "written a second time for nothing")
         // Saved from a firmware with two settings these glasses do not have.
-        let new = Data(now.prefix(12)) + [21, 9, 8]
+        let new = Data(now.prefix(12)) + [21, 1, 9, 8]
         guard let down = SavedSettings.restored(new, onto: up) else { throw Failed(message: "nothing to put back") }
-        try expect(down == Data(now.prefix(12)) + [21], "\([UInt8](down))")
+        try expect(down == Data(now.prefix(12)) + [21, 1], "\([UInt8](down))")
         try expect(try await session.writeSettings(down) == down, "not taken")
         // A change made meanwhile does not lose those two; the newer firmware gets them back.
         let saved = SavedSettings.kept(down, over: new)

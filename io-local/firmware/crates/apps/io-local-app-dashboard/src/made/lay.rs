@@ -399,6 +399,29 @@ pub(crate) fn lay(layout: &Layout<'_>, w: &Widget, facts: &Facts<'_>, hot: bool,
                 hits(Hit { top: y0 - 2, bottom: y0 + high + 2, act: Act::Music });
             }
         }
+        Kind::Data => {
+            let card = facts.board.data_card(w.field.wrapping_sub(field::DATA_1) as usize);
+            let (mut label, mut old) = (String::<16>::new(), false);
+            match card.filter(|card| !card.label.is_empty()) {
+                Some(card) => {
+                    fold(card.label, &mut label);
+                    fold(if card.value.is_empty() { "No value yet" } else { card.value }, &mut buf);
+                    old = card.old && !card.value.is_empty();
+                }
+                None => {
+                    let _ = write!(label, "Data card {}", w.field.wrapping_sub(field::DATA_1) + 1);
+                    let _ = buf.push_str(if card.is_some() { "Set up in Lens" } else { "Waiting for Lens" });
+                }
+            }
+            pen.text_cut(&label, x0, y0, 16, small, (wide - if old { 18 } else { 0 }) as f32);
+            if old {
+                // The small clock of what may no longer be true.
+                let (x, y) = ((right - 6) as f32, (y0 + 10) as f32);
+                pen.circle(x, y, 5.0, 1.6, tier::TEXT);
+                pen.line(&[(x, y - 3.0), (x, y), (x + 2.4, y)], 1.4, tier::TEXT);
+            }
+            pen.text_cut(&buf, x0, y0 + 20, size, sized, wide as f32);
+        }
         Kind::Live => {
             for (at, going) in facts.going(w.field == field::LIVE_ALL).iter().take(w.rows as usize).enumerate() {
                 let y = y0 + at as u8 * 20;

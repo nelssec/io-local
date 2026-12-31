@@ -1,7 +1,7 @@
 //! Interactive hit-testing table and subpixel radial IMU pointer for io-local.
 //!
 //! By default [`ImuPointer::enabled`] is `false` — the floating head-tracked pointer is
-//! activated ONLY on Quick Panel or apps that explicitly opt into `AppCapabilities::IMU_POINTER`.
+//! activated ONLY in apps that explicitly opt into `AppCapabilities::IMU_POINTER`.
 //! When active, it filters IMU head orientation through a 2D harmonic spring, applies
 //! gentle magnetic pull toward the hovered [`HitTarget`] center, dims the background
 //! beneath the cursor with a subpixel radial mask (`outer_r = 25.0`, `inner_factor = 0.20`),
@@ -407,7 +407,7 @@ impl<const N: usize> HitTable<N> {
 /// and per-widget hover spring animation support.
 ///
 /// Starts with [`Self::enabled`] = `false` by default and should only be enabled on
-/// Quick Panel or apps that explicitly request `AppCapabilities::IMU_POINTER`.
+/// apps that explicitly request `AppCapabilities::IMU_POINTER`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImuPointer {
     /// Whether the floating IMU pointer is active (`false` by default).
@@ -502,16 +502,8 @@ impl ImuPointer {
     /// Re-center the IMU pointer origin to the wearer's current head pose `(yaw_deg, pitch_deg)`
     /// and snap the cursor cleanly to the viewport center.
     pub fn recenter(&mut self, yaw_deg: f32, pitch_deg: f32) {
-        if yaw_deg.is_finite() {
-            self.yaw_origin_deg = wrap_deg_180(yaw_deg);
-        }
-        if pitch_deg.is_finite() {
-            self.pitch_origin_deg = pitch_deg;
-        }
-        self.raw_pos = (VIEWPORT_CX, VIEWPORT_CY);
+        self.set_anchor_pos(yaw_deg, pitch_deg, VIEWPORT_CX, VIEWPORT_CY);
         self.cursor.snap(VIEWPORT_CX, VIEWPORT_CY);
-        self.deadzone.reset(yaw_deg, pitch_deg);
-        self.deadzone_ticked = false;
     }
 
     /// Re-anchor the IMU origin so the wearer's current head pose `(yaw_deg, pitch_deg)` maps
@@ -519,7 +511,7 @@ impl ImuPointer {
     ///
     /// Preserves the cursor spring's current position so it glides smoothly toward `(screen_x,
     /// screen_y)` while ensuring subsequent `ImuMotion` packets continue seamlessly from that
-    /// anchor instead of snapping the cursor back to an older IMU origin (e.g. after Quick Panel
+    /// anchor instead of snapping the cursor back to an older IMU origin (e.g. after a list
     /// `CrownRotate` focus stepping).
     pub fn set_anchor_pos(
         &mut self,

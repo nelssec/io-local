@@ -23,6 +23,8 @@ final class HostedSandbox: @unchecked Sendable {
         case console(String)
         /// It is over, and why, in words to show; `nil` when the app or Lens closed it.
         case ended(String?)
+        /// What came of an errand: a line in the app's own words, and whether it went well.
+        case answer(String, Bool)
     }
 
     /// One entry of the calendar as an app gets it.
@@ -42,8 +44,12 @@ final class HostedSandbox: @unchecked Sendable {
         var settings = HostedSettings()
         /// Where it may save something of its own.
         var storage: HostedStorage?
+        /// Where what it offers for its form goes.
+        var lists: HostedLists?
         /// The next entries, soonest first; absent when the app may not see the calendar.
         var calendar: (@Sendable (Int) -> [Entry])?
+        /// Leaves a notice with Lens (`HostedNotices.ask`); absent when the app may not.
+        var notice: (@MainActor @Sendable (String) -> String)?
     }
 
     /// The longest an app may work at one go, and while it starts. Waiting for Lens is not counted.
@@ -127,6 +133,14 @@ final class HostedSandbox: @unchecked Sendable {
     func turn(_ steps: Int) { onMain { self.ask(Call(name: "turn", value: Double(steps))) } }
     func press() { onMain { self.ask(Call(name: "press")) } }
 
+    /// Something the form on the phone asks for (`HostedErrand`).
+    func errand(_ what: HostedErrand.What, _ key: String) {
+        onMain { if let json = Self.json(["what": what.rawValue, "key": key]) { self.ask(Call(name: "errand", text: json)) } }
+    }
+
+    /// End it without a word to the app.
+    func drop() { onMain { self.end(nil) } }
+
     /// The owner has filled in something else.
     func settings(_ new: HostedSettings) {
         onMain {
@@ -179,7 +193,7 @@ final class HostedSandbox: @unchecked Sendable {
         secrets.formUnion(grants.settings.secrets)
         let meta: [String: Any] = [
             "id": package.id, "name": package.name, "version": package.version,
-            "network": network != nil, "calendar": grants.calendar != nil, "settings": grants.settings.forApp,
+            "network": network != nil, "calendar": grants.calendar != nil, "notice": grants.notice != nil, "settings": grants.settings.forApp,
         ]
         guard let json = Self.json(meta) else { return end("Lens could not set the app up.") }
         let files = ["/worker.js": HostedPrelude.worker(meta: json), "/main.js": HostedPrelude.withoutImports(package.script)]
@@ -321,6 +335,14 @@ final class HostedSandbox: @unchecked Sendable {
             work(reply) { [secrets] in
                 do { return (try storage.answer(text, secrets: secrets), nil) } catch { return ("!Storage: \(error.localizedDescription).", nil) }
             }
+        case "offer", "status":
+            guard let lists = grants.lists else { return reply("!Lens has no form for this app.") }
+            work(reply) { [secrets, package] in
+                do {
+                    if kind == "offer" { try lists.offer(text, package.fields, secrets: secrets) } else { try lists.say(text, package.sections, secrets: secrets) }
+                    return ("", nil)
+                } catch { return ("!Not taken: \(error.localizedDescription).", nil) }
+            }
         case "calendar":
             guard let calendar = grants.calendar else { return reply("!The app may not see the calendar.") }
             let count = number.isFinite ? Int(min(max(number, 1), 10)) : 1
@@ -364,6 +386,10 @@ final class HostedSandbox: @unchecked Sendable {
             if let id = Int(text) { timers.removeValue(forKey: id)?.work?.cancel() }
             return ""
         case "fetch": return request(text)
+        case "done":
+            report(.answer(String(text.prefix(500)), number == 1))
+            return ""
+        case "notice": return grants.notice.map { $0(text) } ?? "!The app may not leave notices."
         case "close":
             closing = true
             return ""

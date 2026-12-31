@@ -57,7 +57,7 @@ struct ListeningWords: View {
         let setup = PhoneBrain.shared.setup
         guard setup.usesAccount else { return "You can set another one in Settings." }
         return (setup.kept.cards ? "Cards are on, so everything that is heard is sent there. So are your questions, what you have translated, and the text of a meeting you record, when it is over."
-            : "Only what is said after \u{201C}\(WakePhrase.shared.phrase)\u{201D} is sent, what you ask or have translated, and the text of a meeting you record, when it is over.")
+            : "Only what is said after \u{201C}\(WakePhrase.shared.spoken)\u{201D} is sent, what you ask or have translated, and the text of a meeting you record, when it is over.")
                 + " When you ask about the past, passages of earlier talk that is kept on this iPhone are sent with the question. The names and terms you typed in Settings are sent with translations, cards and meetings."
                 + (setup.kept.usesWords == true ? " Once a day, and again when more is added, the text of the day is sent too, to be written up: that is \u{201C}Use what was said\u{201D} in Settings." : "")
     }

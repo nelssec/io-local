@@ -41,9 +41,34 @@ struct HostedIP: Sendable, Hashable {
         return bytes.count == 16 && (bytes[0] & 0xFE == 0xFC || (bytes[0] == 0xFE && bytes[1] & 0xC0 == 0x80))
     }
 
+    /// Tailscale's own: 100.64/10, which mobile carriers use as well, and fd7a:115c:a1e0::/48.
+    var isTailscale: Bool {
+        if bytes.count == 4 { return bytes[0] == 100 && bytes[1] & 0xC0 == 64 }
+        return bytes.count == 16 && bytes.starts(with: [0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0])
+    }
+
+    /// Whether Tailscale is on: a tunnel of this phone then has an address of Tailscale's. One the
+    /// carrier gave out is on the mobile interface, and does not count.
+    static func tailscaleIsOn() -> Bool {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0 else { return false }
+        defer { freeifaddrs(list) }
+        for entry in sequence(first: list, next: { $0?.pointee.ifa_next }) {
+            guard let entry = entry?.pointee, entry.ifa_flags & UInt32(IFF_UP) != 0, String(cString: entry.ifa_name).hasPrefix("utun"), let raw = entry.ifa_addr else { continue }
+            if raw.pointee.sa_family == sa_family_t(AF_INET) {
+                var four = UnsafeRawPointer(raw).loadUnaligned(as: sockaddr_in.self).sin_addr
+                if HostedIP(bytes: withUnsafeBytes(of: &four) { Array($0) }).isTailscale { return true }
+            } else if raw.pointee.sa_family == sa_family_t(AF_INET6) {
+                var six = UnsafeRawPointer(raw).loadUnaligned(as: sockaddr_in6.self).sin6_addr
+                if HostedIP(bytes: withUnsafeBytes(of: &six) { Array($0) }).isTailscale { return true }
+            }
+        }
+        return false
+    }
+
     /// Private, or the phone itself, or nothing at all: no public name should lead here.
     var isInside: Bool {
-        if isPrivate { return true }
+        if isPrivate || isTailscale { return true }
         if bytes.count == 4 { return bytes[0] == 127 || bytes[0] == 0 || (bytes[0] == 169 && bytes[1] == 254) }
         if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xFF, bytes[11] == 0xFF { return HostedIP(bytes: Array(bytes[12...])).isInside }
         return bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] <= 1
@@ -103,6 +128,8 @@ struct HostedHome: Sendable, Hashable {
     let port: UInt16
 
     var ip: HostedIP? { HostedIP(host) }
+    /// It is reached over the owner's own Tailscale, and in no other way.
+    var overTailscale: Bool { ip?.isTailscale ?? host.hasSuffix(".ts.net") }
     /// The host as it stands in an address and in a request.
     var place: String { (host.contains(":") ? "[\(host)]" : host) + (port == (secure ? 443 : 80) ? "" : ":\(port)") }
     var origin: String { (secure ? "https://" : "http://") + place }
@@ -114,7 +141,7 @@ struct HostedHome: Sendable, Hashable {
               var host = parts.host?.lowercased() else { return .failure(.notAnAddress) }
         if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
         if let ip = HostedIP(host) {
-            guard ip.isPrivate else { return .failure(.notAnAddress) }
+            guard ip.isPrivate || ip.isTailscale else { return .failure(.notAnAddress) }
             host = ip.text
         } else {
             guard let name = HostedNet.plainName(host), name != "localhost", !name.hasSuffix(".localhost") else { return .failure(.notAnAddress) }
@@ -133,18 +160,26 @@ struct HostedHome: Sendable, Hashable {
     /// is taken as http.
     static func read(_ typed: String) throws -> HostedHome {
         func bad(_ words: String) -> HostedPackage.Problem { .init(words: words) }
-        let typed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let none = "That is not an address: type one like http://192.168.1.20:8123, http://homeassistant.local:8123 or your device's Tailscale address."
+        // Copied text can bring letters nobody sees: the address looks right, and could not be put right.
+        let unseen: Set<Unicode.GeneralCategory> = [.format, .control]
+        var typed = String(String.UnicodeScalarView(typed.unicodeScalars.filter { !unseen.contains($0.properties.generalCategory) && $0 != "\u{FFFC}" })).trimmingCharacters(in: .whitespacesAndNewlines)
+        // An IPv6 address by itself, without the brackets that belong round it.
+        if HostedIP(typed)?.bytes.count == 16 { typed = "[\(typed)]" }
         guard typed.utf8.count <= 300, typed.utf8.allSatisfy({ (33...126).contains($0) }),
-              let parts = URLComponents(string: typed.contains("://") ? typed : "http://" + typed) else { throw bad("That is not an address. Type one like http://192.168.1.20:8123.") }
-        guard ["", "/"].contains(parts.percentEncodedPath), parts.query == nil, parts.fragment == nil else { throw bad("Only the address, with nothing after it. Type one like http://192.168.1.20:8123.") }
+              let parts = URLComponents(string: typed.contains("://") ? typed : "http://" + typed) else { throw bad(none) }
+        guard ["", "/"].contains(parts.percentEncodedPath), parts.query == nil, parts.fragment == nil else { throw bad("Type only the address, with nothing after it, like http://192.168.1.20:8123.") }
         switch door(parts) {
         case .success(let home): return home
-        case .failure(.never(let host)): throw bad("Lens always refuses \(host).")
+        case .failure(.never(let host)): throw bad("Lens always refuses \(host), because it is on the list of hosts that no app may reach.")
         case .failure:
-            if let host = parts.host, let ip = HostedIP(host.trimmingCharacters(in: ["[", "]"])), !ip.isPrivate { throw bad("\(ip.text) is not an address on a home network.") }
-            throw bad("That is not an address. Type one like http://192.168.1.20:8123.")
+            if let host = parts.host, let ip = HostedIP(host.trimmingCharacters(in: ["[", "]"])), !ip.isPrivate, !ip.isTailscale { throw bad("\(ip.text) is not on your home network or your Tailscale, and this field takes no other address.") }
+            throw bad(none)
         }
     }
+
+    /// Whether a manifest's `networkHosts` names something at home, or on somebody's Tailscale.
+    static func isHome(_ raw: String) -> Bool { (try? read(raw)).map { $0.ip != nil || isHomeName($0.host) || $0.overTailscale } ?? false }
 }
 
 /// How apps' requests leave the phone. Only the tests put anything else in here.
@@ -152,20 +187,25 @@ struct HostedWires: @unchecked Sendable {
     /// Stands in for the internet.
     var classes: [AnyClass]?
     var resolve: @Sendable (String) async -> [HostedIP] = HostedIP.resolve
+    /// Whether Tailscale is on, and the kind of interface a way over it has to take: a tunnel's.
+    var tailscaleIsOn: @Sendable () -> Bool = HostedIP.tailscaleIsOn
+    var tunnel = NWInterface.InterfaceType.other
     var dial: @Sendable (HostedIP, UInt16) -> NWEndpoint = { ip, port in
         .hostPort(host: NWEndpoint.Host(ip.text + (ip.zone.isEmpty ? "" : "%" + ip.zone)), port: NWEndpoint.Port(rawValue: port)!)
     }
 }
 
 enum HostedHomeTrouble: LocalizedError, Equatable {
-    case away(String), iOSRefuses, late, unreadable, tooLarge
+    case away(String), unknown(String), iOSRefuses, late, unreadable, tooLarge, tailscaleOff
     /// The certificate is not one this phone trusts for that name; its fingerprint.
     case untrusted(String)
 
     var errorDescription: String? {
         switch self {
         case .away(let place): "\(place) does not answer"
+        case .unknown(let host): "this iPhone finds no device named \(host) on the network it is on"
         case .iOSRefuses: "iOS does not let Lens onto your home network. Allow it in Settings, Privacy & Security, Local Network"
+        case .tailscaleOff: "Tailscale is off on this iPhone"
         case .late: "the device took too long"
         case .unreadable: "the device's answer cannot be read"
         case .tooLarge: "the answer is over 1 MB"
@@ -187,6 +227,7 @@ final class HostedHomeCall: @unchecked Sendable {
     private let endpoint: NWEndpoint
     private let pin: String
     private let request: Data?
+    private let tunnel: NWInterface.InterfaceType
     private var reader: HostedAnswerReader
     private var connection: NWConnection?
     private var done: CheckedContinuation<HostedFetch.Answer?, any Error>?
@@ -197,8 +238,8 @@ final class HostedHomeCall: @unchecked Sendable {
     private var last: DispatchWorkItem?
 
     /// Without a `request`, it only sees whether the device answers, and hangs up.
-    init(_ home: HostedHome, at endpoint: NWEndpoint, pin: String, request: Data?, head: Bool = false) {
-        (self.home, self.endpoint, self.pin, self.request) = (home, endpoint, pin, request)
+    init(_ home: HostedHome, at endpoint: NWEndpoint, pin: String, request: Data?, head: Bool = false, tunnel: NWInterface.InterfaceType = .other) {
+        (self.home, self.endpoint, self.pin, self.request, self.tunnel) = (home, endpoint, pin, request, tunnel)
         reader = HostedAnswerReader(head: head)
     }
 
@@ -222,8 +263,13 @@ final class HostedHomeCall: @unchecked Sendable {
     private func begin(_ seconds: Double) {
         let setup: NWParameters = home.secure ? NWParameters(tls: tls()) : .tcp
         setup.preferNoProxies = true
-        // Over the mobile network such an address is the carrier's, not one at home.
-        setup.prohibitedInterfaceTypes = [.cellular]
+        if home.overTailscale {
+            // Elsewhere the same numbers are the carrier's, and a stranger's machine could answer.
+            setup.requiredInterfaceType = tunnel
+        } else {
+            // Over the mobile network such an address is the carrier's, not one at home.
+            setup.prohibitedInterfaceTypes = [.cellular]
+        }
         let connection = NWConnection(to: endpoint, using: setup)
         self.connection = connection
         connection.stateUpdateHandler = { [weak self] in self?.changed($0) }
@@ -247,12 +293,17 @@ final class HostedHomeCall: @unchecked Sendable {
     /// Why there is no connection.
     private var trouble: HostedHomeTrouble {
         if let untrusted { return .untrusted(untrusted) }
+        if home.overTailscale, noTunnel { return .tailscaleOff }
         return connection?.currentPath?.unsatisfiedReason == .localNetworkDenied ? .iOSRefuses : .away(home.place)
     }
+
+    private var noTunnel: Bool { connection?.currentPath.map { $0.status != .satisfied || !$0.usesInterfaceType(tunnel) } ?? true }
 
     private func changed(_ state: NWConnection.State) {
         switch state {
         case .ready:
+            // Looked at once more before a byte of the request goes out.
+            if home.overTailscale, noTunnel { return end(.failure(HostedHomeTrouble.tailscaleOff)) }
             connected = true
             guard let request else { return end(.success(nil)) }
             arm(Self.quietSeconds)
@@ -263,6 +314,7 @@ final class HostedHomeCall: @unchecked Sendable {
         case .waiting(let error):
             // While iOS asks its question, or has yet to find a way, waiting is right; a door that
             // is shut stays shut.
+            if home.overTailscale, noTunnel { return end(.failure(HostedHomeTrouble.tailscaleOff)) }
             if untrusted != nil || error == .posix(.ECONNREFUSED) { end(.failure(trouble)) }
             if case .tls = error { end(.failure(trouble)) }
         case .failed: end(.failure(connected ? HostedHomeTrouble.unreadable : trouble))

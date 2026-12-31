@@ -34,6 +34,8 @@ pub struct Notice {
     /// The phone's number for it, while `linked`.
     uid: u32,
     linked: bool,
+    /// It is from an app whose messages can be answered (see `crate::reply`).
+    pub(crate) answered: bool,
     /// Which entry this is, whatever its place in the list. Never 0.
     pub(crate) serial: u16,
     /// Goes up when it changes.
@@ -185,7 +187,17 @@ impl Board {
 
     /// The phone has it no longer.
     pub fn notice_gone(&mut self, uid: u32) {
-        if let Some(at) = self.history.notices.iter().position(|kept| kept.uid() == Some(uid)) {
+        self.drop_notice(|kept| kept.uid() == Some(uid));
+    }
+
+    /// The wearer is done with the entry of this [`Notice::serial`]. The phone keeps its own, and
+    /// what it says of it from now on is not followed.
+    pub(crate) fn remove_notice(&mut self, serial: u16) {
+        self.drop_notice(|kept| kept.serial == serial);
+    }
+
+    fn drop_notice(&mut self, which: impl Fn(&Notice) -> bool) {
+        if let Some(at) = self.history.notices.iter().position(which) {
             self.history.notices.remove(at);
             if at < self.history.unread as usize {
                 self.history.unread -= 1;
@@ -210,6 +222,10 @@ impl Board {
         }
         self.history.acted = (0, 0);
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn notice_of(&mut self, uid: u32) -> Option<&mut Notice> {
+        self.history.notices.iter_mut().find(|kept| kept.uid() == Some(uid))
     }
 
     /// Whether the entry with this number is kept, and whether any has none.

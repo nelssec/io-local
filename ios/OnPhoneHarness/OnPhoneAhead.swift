@@ -359,6 +359,23 @@ private struct Words: PhoneTranslating {
         let round = PhoneStreets.streets([place(0, 400), place(-200, 400), place(-900, 400)], beside: path, near: turn)
         try expect(round.count == 1 && round[0].allSatisfy { PhoneStreets.distance($0, turn.at) < PhoneStreets.keep + 15 }, "\(round)")
     }
+
+    await test("streets: with no route, short ways to each side of the wearer, and each street is kept once") {
+        let foot = PhoneStreets.waysAround(start, heading: 90, riding: false).map { PhoneStreets.metres($0, from: start) }
+        try expect(foot.count == 4 && abs(foot[0].east - 300) < 2 && abs(foot[1].north + 300) < 2 && abs(foot[2].north - 300) < 2 && abs(foot[3].east + 300) < 2, "\(foot)")
+        try same(PhoneStreets.waysAround(start, heading: 90, riding: true).count, 3, "riding, not back")
+        // Along the street to a corner and up; then the same street and down at the corner.
+        var known: [[Spot]] = []
+        for line in [[start, place(100, 0), place(100, 300)], [start, place(100, 0), place(100, -300)], [start, place(100, 0), place(100, 200)]] {
+            known += PhoneStreets.streets(line, beside: known, near: start, within: PhoneStreets.keepAround)
+        }
+        try same(known.count, 2, "the third has nothing new")
+        let second = PhoneStreets.metres(known[1], around: start)
+        try expect(second.allSatisfy { abs($0[0] - 100) <= 2 } && abs(second[0][1]) <= 20 && abs(second[second.count - 1][1] + 300) <= 2, "\(second)")
+        // A way that leads far round is cut off.
+        let far = PhoneStreets.streets([start, place(-2000, 0)], beside: [], near: start, within: PhoneStreets.keepAround)
+        try expect(far.count == 1 && far[0].allSatisfy { PhoneStreets.distance($0, start) < 470 }, "\(far)")
+    }
 }
 
 // MARK: Backup

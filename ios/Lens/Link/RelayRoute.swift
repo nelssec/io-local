@@ -179,8 +179,8 @@ final class RelayRoute: @unchecked Sendable {
             lock.withLock { leaveHome() }.forEach { $0() }
             return .away
         }
-        let place = await current()
-        return place == failed ? nil : place
+        let now = await current()
+        return now == failed ? nil : now
     }
 
     func url(_ place: Place) -> URL? { lock.withLock { place == .home ? pair.home : pair.away } }

@@ -1,10 +1,10 @@
 # Dashboards for the glasses: the format
 
-Versions 1 and 2, 29 December 2026. A dashboard is a home page and, if wanted, a left and a right page. A person makes it with
+Versions 1 to 3, 29 December 2026. A dashboard is a home page and, if wanted, a left and a right page. A person makes it with
 `creator.html`, in Lens or in a browser. The glasses draw it from a few hundred bytes.
 
-**State.** The firmware reads versions 1 and 2 (`io-local-layout`). Version 2 adds what the phone plays (section 3, "Music").
-Lens takes both versions too (`ios/Lens/Link/DashboardFiles.swift`).
+**State.** The firmware reads versions 1 to 3 (`io-local-layout`). Version 2 adds what the phone plays (section 3, "Music").
+Version 3 adds data cards (section 3, "Data cards"). Lens takes all three too (`ios/Lens/Link/DashboardFiles.swift`).
 
 `layout.mjs` is the reference. If this text and that file disagree, the file is right and this text has a mistake.
 
@@ -14,7 +14,7 @@ Lens takes both versions too (`ios/Lens/Link/DashboardFiles.swift`).
 | `src/` | The page: `page.html`, `style.css`, `glass.js` (the picture), `editor.js`, `font.mjs` (made, see section 5) |
 | `templates/` | The nine templates, as files a person could open |
 | `build.mjs` | Puts `creator.html` together, and the same file into `ios/Lens/Resources/`. Never edit those two |
-| `test/` | `node --test creator/test/`. `golden.json` has the bytes and checksum of each template, and of `music-parts`, a layout with music in every way |
+| `test/` | `node --test creator/test/`. `golden.json` has the bytes and checksum of each template, of `music-parts`, a layout with music in every way, and of `data-parts`, one with data cards |
 | `tools/browser.mjs` | Uses the page in a headless Chromium and takes pictures |
 | `tools/glyphs/` | Makes `src/font.mjs` from the glasses' font with the firmware's own rasteriser |
 
@@ -88,6 +88,7 @@ Every widget is clipped to its box. "Line" is 20, 24 or 28 pixels for size 16, 1
 | `notes` | 16 | 160 | line x (`rows` + 1 with `show_text`) | `rows` 1-5 (3), `size` 19, `show_text`, `skip_next`, `within` 0-255 (0), `tier`, `press` item | Notifications, a row each |
 | `note` | 17 | 160 | 52 | `show_text`, `within` 0-255 (0), `tier`, `press` item | The newest notification, large |
 | `music` | 18 | 160 | line x `lines` | `size` 19, `lines` 1-2 (2), `player`, `tier`, `press` item | Version 2. What the phone plays |
+| `data` | 19 | 96 | 20 + line | `field` data (needed), `size` 19, `tier` | Version 3. A data card: its label, and one value under it |
 
 - Size 16 and `live` cannot be `quiet`: small quiet words vanish in daylight.
 - `style: times`, `skip_next` on a `list`: only for `today` and `agenda`. `press: tick`: only for `today` and `todos`.
@@ -126,6 +127,16 @@ Every widget is clipped to its box. "Line" is 20, 24 or 28 pixels for size 16, 1
 - The place in the song is not a field: it would mean a new picture every second.
 - **The glasses ask the phone for music only while a dashboard in use has something of it.** One without it costs nothing.
 
+### Data cards
+
+- Version 3. There are three, `data.1` to `data.3`. You set up each one in Lens, with a label and an `https` address, and
+  Lens fetches one value from there (`ios/Lens/Link/DataCards.swift`), every five minutes at most.
+- The file and the glasses know only which of the three it is. The address is never in the file, so a dashboard that you share
+  does not have it.
+- The label is at size 16, at most 16 letters. The value is under it, at most 20.
+- An old value gets a small clock at the right of the label.
+- Never a hole: "Set up in Lens" for a card with nothing in it, "No value yet" before the first value.
+
 ## 4. Fields and conditions
 
 Text may mix words and `{field}`. **If one field in a text is not known, the whole text is not drawn.** Times are written
@@ -149,6 +160,7 @@ false.
 | today 100, agenda 101, todos 102, agents 103 | list | Only for `list` |
 | live.all 110, live.agents 111 | live | Only for `live` |
 | music.title 120, music.artist 121, music.state 122, music.app 123, music.playing 124, music.album 125 | text, text, text, text, flag, text | Version 2. Missing when nothing plays. `music.state`: "Playing", "Paused". `music.playing` is 1 while it plays, and 0 while paused |
+| data.1 130, data.2 131, data.3 132 | data | Version 3. Only for `data`. Not in a text, and not in a condition |
 
 A condition is one test, or two joined by `and`: `field <= n`, `> n`, `>= n`, `== n`, `field missing`, `field present`.
 `n` is 0 to 65535. A time is in minutes after midnight. A comparison with a value that is not known is false. Examples:
@@ -192,7 +204,7 @@ Open Font License 1.1.
 
 Little-endian. In this order: header, pages, widgets, conditions, strings. The length must fit exactly.
 
-**Header, 32 bytes:** `44 4C` ("DL"); version 1 or 2; 0; number of pages, widgets, conditions, strings (1 byte each); bytes of
+**Header, 32 bytes:** `44 4C` ("DL"); version 1, 2 or 3; 0; number of pages, widgets, conditions, strings (1 byte each); bytes of
 all strings (u16); 0 (u16); name, 20 bytes, filled with 0.
 
 **Page, 4 bytes:** which (home 0, left 1, right 2), first widget, number of widgets (not 0), 0. Pages come in that order and
@@ -224,7 +236,8 @@ bytes over the link and into storage; it is not part of the layout.
 
 **Versions.** An id is never used again for something else. A new id, or a new meaning, is a new version. The glasses refuse
 a version they do not know. A packer writes the lowest version that can hold the layout. Bytes that say version 1 and hold
-an id of version 2 (kind 18, fields 120 to 125) are refused.
+an id of version 2 (kind 18, fields 120 to 125) are refused, and so are bytes that say 1 or 2 and hold an id of version 3
+(kind 19, fields 130 to 132).
 
 ## 7. The check
 
@@ -297,6 +310,7 @@ through the message `lens`, and each message has an answer:
 | share / import | name, text / - | - / text, or null |
 | send | name, bytes (base64) | `{shown, message}`; both empty when the sheet was closed |
 | preview | bytes (base64), page (0 home, 1 left, 2 right) | `{shown, message}` |
+| data | card (1 to 3) | Opens the set-up of that data card |
 | tap | | A small tap in the hand |
 
 Lens calls `lensOpen(text)` for a file opened from outside, `lensLive(on)` when a preview can begin or is to stop, and `lensDay(day)` with today's data. The day stays in the page's

@@ -1,7 +1,7 @@
 import Foundation
 
 /// The settings the glasses keep themselves, which the wearer also changes in the glasses' own
-/// Settings list: Look Around, Motion, Crown, Hold to open and Extra memory.
+/// Settings list: Look Around, Motion, Crown, Hold to open, Extra memory and Eye fit.
 ///
 /// They are saved on the glasses and nowhere else. Lens asks for them, changes one at a time and
 /// shows what the glasses answer; it never keeps a copy and never sends one by itself, so a
@@ -17,6 +17,30 @@ struct OwnSettings: Sendable, Equatable {
     var extraMemory: Bool
     /// How that stands, in the glasses' number (`Keep::note` in `psram_keep.rs`).
     var memoryNote: Int
+    /// How the two eyes' pictures are lined up; nil when the firmware has no such setting.
+    var eyes: Eyes?
+
+    /// Zero, as it comes, is the picture as it always was.
+    struct Eyes: Sendable, Equatable {
+        /// Rows each eye's picture is moved down, up when below zero.
+        var left = 0
+        var right = 0
+        /// How far the two are moved together, apart when below zero, in steps of two pixels.
+        var closer = 0
+
+        /// The most of each, either way (`EyeFit::MOST`).
+        static let most = 8
+
+        var within: Eyes {
+            let within = { (value: Int) in min(Self.most, max(-Self.most, value)) }
+            return Eyes(left: within(left), right: within(right), closer: within(closer))
+        }
+
+        /// As the glasses say it: "2 down", "3 apart", "0".
+        static func words(_ value: Int, less: String, more: String) -> String {
+            value == 0 ? "0" : "\(abs(value)) \(value < 0 ? less : more)"
+        }
+    }
 
     enum Memory: Sendable, Equatable {
         case off, ready
@@ -64,7 +88,7 @@ struct OwnSettings: Sendable, Equatable {
     }
 
     enum Change: Sendable, Equatable {
-        case lookAround(Bool), fullMotion(Bool), crown(Int), holdToOpen(Bool), extraMemory(Bool)
+        case lookAround(Bool), fullMotion(Bool), crown(Int), holdToOpen(Bool), extraMemory(Bool), eyes(Eyes)
     }
 
     func with(_ change: Change) -> OwnSettings {
@@ -75,6 +99,7 @@ struct OwnSettings: Sendable, Equatable {
         case .crown(let level): changed.crown = min(2, max(0, level))
         case .holdToOpen(let on): changed.holdToOpen = on
         case .extraMemory(let on): changed.extraMemory = on
+        case .eyes(let eyes): changed.eyes = eyes.within
         }
         return changed
     }
@@ -96,6 +121,10 @@ struct OwnSettings: Sendable, Equatable {
         case .crown(let level): values[2] = UInt8(min(2, max(0, level)))
         case .holdToOpen(let on): values[3] = on ? 1 : 0
         case .extraMemory(let on): values[4] = on ? 1 : 0
+        case .eyes(let eyes):
+            // Added by the second revision, each counted from the least.
+            let eyes = eyes.within
+            return Data([1, tag, 2] + values + [0] + [eyes.left, eyes.right, eyes.closer].map { UInt8($0 + Eyes.most) })
         case nil: break
         }
         // The last byte is the glasses' to fill in.
@@ -113,6 +142,9 @@ struct OwnSettings: Sendable, Equatable {
         holdToOpen = bytes[6] == 1
         extraMemory = bytes[7] == 1
         memoryNote = Int(bytes[8])
+        if bytes.count >= 12, bytes[9...11].allSatisfy({ $0 <= Eyes.most * 2 }) {
+            eyes = Eyes(left: Int(bytes[9]) - Eyes.most, right: Int(bytes[10]) - Eyes.most, closer: Int(bytes[11]) - Eyes.most)
+        }
     }
 }
 

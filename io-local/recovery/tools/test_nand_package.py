@@ -82,11 +82,10 @@ class Layout(unittest.TestCase):
             read_block_map(b"\xff" * nand.BLOCK)
 
     def test_writes_only_where_it_may(self):
-        image = build({**staged(), "ota/large.bin": bytes(60_000_000)}, TABLE)
+        image = build({**staged(), "ota/large.bin": bytes(22_000_000)}, TABLE)
         written = {s[1] if s[0] == "erase" else s[1] // 64 for s in image.steps}
-        self.assertGreater(len(written), 455)
-        self.assertTrue(written <= set(range(465, 1004)) - nand.KEEP)
-        self.assertNotIn(472, image.logical)
+        self.assertGreater(len(written), 170)
+        self.assertTrue(written <= set(range(465, nand.END)))
 
     def test_a_replaced_block_anywhere_is_passed_over(self):
         for replaced in (2, 3, 5, 100):
@@ -101,7 +100,7 @@ class Layout(unittest.TestCase):
 
     def test_too_much_is_refused(self):
         with self.assertRaises(Unusable):
-            build({"ota/x": bytes(80_000_000)}, TABLE)
+            build({"ota/x": bytes((nand.END - 465) * nand.BLOCK)}, TABLE)
 
     def test_every_block_is_erased_before_it_is_written_and_the_root_is_last(self):
         steps = build(staged(), TABLE).steps

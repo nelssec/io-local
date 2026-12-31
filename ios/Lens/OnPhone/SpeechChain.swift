@@ -53,7 +53,7 @@ final class SpeechChain: SpeechEngine, @unchecked Sendable {
     private let lock = NSLock()
 
     // All of these with the lock held.
-    private var gate = SilenceGate()
+    private var gate: SilenceGate
     /// Less than a step of sound, waiting for the rest.
     private var left: [Int16] = []
     private var open: AsyncStream<[Int16]>.Continuation?
@@ -69,7 +69,8 @@ final class SpeechChain: SpeechEngine, @unchecked Sendable {
 
     var counts: Counts { lock.withLock { counted } }
 
-    init(_ recogniser: any Recogniser, limits: Limits = Limits()) {
+    init(_ recogniser: any Recogniser, limits: Limits = Limits(), gate: SilenceGate = SilenceGate()) {
+        self.gate = gate
         self.recogniser = recogniser
         self.limits = limits
     }

@@ -31,9 +31,15 @@ import { keepPhoneLog } from "./phone-log.mjs";
 import { releaseWords } from "./release-words.mjs";
 import { ownMarks, ownSaid, ownShare, ownTeaches, ownVerdict, ownWho, owned } from "./own.mjs";
 import { Marks, markHint, markLine, markSaid, markedAt, passage, withMarked } from "./marks.mjs";
-import { asksMedia, heardOf, lives, mediaDesk, mediaStamp, sharedOut } from "./media.mjs";
+import { asksMedia, heardOf, lives, mediaDesk, mediaStamp, noted, sharedOut } from "./media.mjs";
+import { SECOND_MIN, heardWords, onlyClicks, saysSomething } from "./nonspeech.mjs";
 import { unpacked } from "./adpcm.mjs";
 import { alreadyKept, clipName, inTurn } from "./once.mjs";
+import { CONTEXT_GAP, TURN, inOrder, linesBefore, together, turnDesk } from "./turns.mjs";
+import { workQueue } from "./work-queue.mjs";
+import { gone, handover } from "./handover.mjs";
+import { heardFirst } from "./live-first.mjs";
+import { liveTiming, msOf, timingWords } from "./live-timing.mjs";
 import { alreadyPassed, byTime, conversationAt, recordedAt, sessionAt, unwrittenFrom } from "./late.mjs";
 
 const PORT = Number(process.env.GLASSES_RELAY_PORT || 8460);
@@ -587,7 +593,8 @@ function ffmpeg(source, wav) {
 
 // Whisper shares a graphics card with other things, so recordings go through one at a time. Someone reading a
 // translation as it is spoken is waiting on it, so with `ahead` a recording goes in front of those without:
-// 2 for a finished sentence, 1 for a sentence so far. Among equals, first come is first heard.
+// 2 for a finished sentence, 1 for a sentence so far. What is said now may be a question to the assistant, so it goes in
+// front of a meeting's pieces, and those in front of sound that comes late. Among equals, first come is first heard.
 const speechWaiting = [];
 let speechBusy = false;
 function transcribeWho(audio, options) {
@@ -755,16 +762,31 @@ async function transcribeNow(audio, { quietBelow = -Infinity, language = "auto",
   let turns = [];
   let printing = null;
   let timing = "";
+  // Speech was only found by listening harder (nonspeech.mjs): what Whisper writes then has to be sure of itself.
+  let doubt = false;
+  if (!ears.ready && onlyClicks(sound)) {
+    console.log(`voices: nothing but clicks in ${seconds.toFixed(1)}s, not transcribed`);
+    return nothing;
+  }
   if (ears.ready) {
     const began = performance.now();
     spans = await ears.speech(sound);
     timing = ` vad=${Math.round(performance.now() - began)}ms`;
+    if (who && spans && lasting(spans) < SPEECH_MIN && ears.again && !onlyClicks(sound)) {
+      const again = await ears.again(sound);
+      doubt = Boolean(again) && lasting(again) >= SECOND_MIN;
+      if (doubt) {
+        spans = again;
+        console.log(`voices: speech in ${lasting(spans).toFixed(1)}s of ${seconds.toFixed(1)}s at a second look`);
+      }
+    }
     if (spans && lasting(spans) < SPEECH_MIN) {
       // How long and how long it took, never what it was.
       console.log(`voices: no speech in ${seconds.toFixed(1)}s, not transcribed${timing}`);
       return nothing;
     }
-    if (spans && who) {
+    // Nobody is told by a voice that the noise nearly hides, and none is learnt from it.
+    if (spans && who && !doubt) {
       // A sentence is one voice: all its speech together. A piece is looked at a turn at a time.
       turns = who === "piece" ? turnsIn(spans) : [spans];
       const from = performance.now();
@@ -799,7 +821,9 @@ async function transcribeNow(audio, { quietBelow = -Infinity, language = "auto",
     const terms = english ? "" : [listed, earlier.slice(-400)].filter(Boolean).join(". ");
     return whisper({
       // A piece is asked for with times, so each stretch of words can be given to the voice that said it.
-      response_format: who === "piece" && printing ? "verbose_json" : "json", language: spokenIn,
+      // How sure Whisper is of each stretch comes with it too, which costs nothing without the rest.
+      response_format: who ? "verbose_json" : "json", language: spokenIn,
+      ...(who ? { no_language_probabilities: "true" } : {}), ...(who && !(who === "piece" && printing) ? { token_timestamps: "false" } : {}),
       ...(english ? { translate: "true" } : {}), ...(terms ? { prompt: terms } : {}), ...(once ? { temperature_inc: "0" } : {}),
     });
   };
@@ -821,15 +845,24 @@ async function transcribeNow(audio, { quietBelow = -Infinity, language = "auto",
   // Marathi has come out in Devanagari. So when the language has just changed they are left out.
   const changed = spokenIn && language !== "auto" && spokenIn !== language;
   const reply = await hear(listenFor, changed ? "" : context);
+  // Music, laughter or applause that Whisper wrote down is not kept as words, and still counts for the rule about television.
+  let music = false;
   const took = Math.round(performance.now() - asked);
+  if (who) {
+    const words = heardWords(reply, { speech: spans && lasting(spans), doubt }, noted);
+    // Why something was left out, and of how much sound; never what it was.
+    if (words.why) console.log(`voices: ${seconds.toFixed(1)}s of sound left out, ${words.why}${doubt ? " at a second look" : ""}`);
+    music = words.noted && Boolean(tidy(reply.text));
+    Object.assign(reply, { text: words.text, segments: words.segments });
+  }
   const text = tidy(reply.text);
-  if (!text || onlyTheList(text, phrase)) return { ...nothing, took };
+  if (!text || onlyTheList(text, phrase)) return { ...nothing, took, music };
   if (!printing) {
     const share = own ? ownShare(own) : null;
     // Whose voice it is was asked and cannot be told: the marks alone can still say it was the wearer.
     const parts = [{ text, who: own && who ? ownWho(ownVerdict(share), null, voices.wearer()) : null, ...(own ? { own: share } : {}) }];
     if (own) console.log(`own speech by loudness: ${who || "sound"} ${seconds.toFixed(1)}s no voiceprints, marked/frames(share):voiceprint>verdict ${ownSaid([{ own: share, who: null }])} learnt=no`);
-    return { text, parts, language: spokenIn, took };
+    return { text, parts, language: spokenIn, took, music };
   }
   const prints = (await printing.catch(() => null)) || new Map();
   // Each sentence the wearer's voice might have been learnt from: "yes", or why not.
@@ -875,7 +908,7 @@ async function transcribeNow(audio, { quietBelow = -Infinity, language = "auto",
     ? `${turn.who.name}(${turn.who.score.toFixed(2)}${turn.who.next === null ? "" : "/" + turn.who.next.toFixed(2)})`
     : turn.short ? "short" : `?${turn.nearest === null ? "" : "(" + turn.nearest.toFixed(2) + ")"}`)).join(" ");
   console.log(`voices: ${who} ${seconds.toFixed(1)}s speech=${lasting(spans).toFixed(1)}s${timing} who=${heard}`);
-  return { text, parts: settled };
+  return { text, parts: settled, music };
 }
 
 // --- the language model -------------------------------------------------------------------------------------------------
@@ -883,12 +916,20 @@ async function transcribeNow(audio, { quietBelow = -Infinity, language = "auto",
 // Most prompts are shared with the phone, and are in ../shared/prompts/prompts.json. Those here are for what only
 // the relay does: meetings, memory, briefings and coding agents.
 const SPEAKER_NOTE = prompt("speaker");
+const NOISE_NOTE = prompt("noise");
 const HUD_RULES = prompt("hud");
 
 // What went wrong with a call to the model, as something the phone can show.
 function modelError(error) {
   const said = ai.failure(error);
-  return said ? httpError(said.status, said.message) : error;
+  return said ? Object.assign(httpError(said.status, said.message), { cause: error }) : error;
+}
+
+// Whether asking the same again is no use: the model will not have it, or what it was about has been deleted. Anything else
+// (too busy, out of reach, too slow, no key yet) is worth another try.
+function hopeless(error) {
+  const { kind, status } = error.cause || error;
+  return ["request", "length", "blocked"].includes(kind) || [400, 413, 422].includes(status) || (status === 404 && error.message === "No such meeting.");
 }
 
 // `quickly` has a model that would otherwise think first answer straight away.
@@ -937,7 +978,7 @@ const SPAN_SCHEMA = record({ ...MEMORY_PARTS, days: list_(record({ day: text_, h
 const MEMORY_RULES =
   "You keep the memory of one person's days for them, from what a wearable microphone heard, turned to text by " +
   "speech recognition: expect misheard words, and television, music and passing chatter mixed in. " +
-  SPEAKER_NOTE + " Write only what the text supports. Never invent a name, number, date, task or decision; " +
+  SPEAKER_NOTE + " " + NOISE_NOTE + " Write only what the text supports. Never invent a name, number, date, task or decision; " +
   "leave a list empty when there is nothing for it. People are named only when a name was actually said or a " +
   "line is marked with it, and a task is given to a person only when the text or the mark on the line makes " +
   "clear whose it is. Fields: 'headline' is the day in at most " +
@@ -1153,7 +1194,8 @@ function addMark(mark) {
 }
 
 // --- cards that come up by themselves ----------------------------------------------------------------------
-// The phone sends each sentence it hears as it ends. Most need nothing. When one is a question with an answer,
+// The phone sends each sentence it hears as it ends. Sentences said close together are put to the model as one turn, with
+// the lines before it (turns.mjs), and wait their turn there (work-queue.mjs). Most need nothing. When one is a question with an answer,
 // a wrong fact, a job someone takes on, or a decision a figure would help with, the wearer gets one short card,
 // unasked. What kind a card is, and how long it may be, is in cards.mjs.
 
@@ -1173,9 +1215,16 @@ async function quick(system, user, maxTokens) {
   return made.stop === "refusal" ? { text: "", cached: 0 } : { text: made.text, cached: made.cached };
 }
 
-const saidSoFar = (lines) => cardMaterial({
-  shown: overheard.cards.map((card) => card.text), looking: overheard.looking, lines: lines.map(said),
-});
+// `fresh` are the ids of the lines that are new; the others came before them. A line that is plainly the wearer's by its
+// loudness says so also where no voice has been named.
+const saidSoFar = ({ lines, fresh }) => {
+  const label = (line) => (!line.voice && line.mine ? `Me (the wearer): ${line.text}` : said(line));
+  const isNew = (line) => fresh.includes(line.id);
+  return cardMaterial({
+    shown: overheard.cards.map((card) => card.text), looking: overheard.looking, fresh: fresh.length,
+    lines: [...lines.filter((line) => !isNew(line)), ...lines.filter(isNew)].map(label),
+  });
+};
 
 // What Claude wrote, as a card the lens can show: "" for none or for one already shown, and never over length.
 // One that runs long is put to Claude once more to shorten, and cut at a pause if that does not do it.
@@ -1197,55 +1246,98 @@ async function asCard(written) {
   return { card: text, kind: cardKind(text) };
 }
 
-// The card for the last of `lines`, or what to look up to make one. Sentences are taken one after another, in
-// the order heard, so each is judged knowing the cards the ones before it were given.
-let cardQueue = Promise.resolve();
-function proactiveCard(lines) {
-  const job = cardQueue.then(async () => {
-    const began = Date.now();
-    const { text, cached } = await quick(CARD_RULES + profile() + knownTerms(), saidSoFar(lines), 120);
-    const lookup = lookupIn(text);
-    // With nothing to look it up with, a card that needs it is no card: it would be a guess.
-    if (lookup && !ai.canSearch("cards")) {
-      console.log(`proactive nothing in ${Date.now() - began}ms (it needed a web search) cached=${cached}`);
-      return { card: "", kind: "" };
-    }
-    if (lookup) {
-      console.log(`proactive lookup asked in ${Date.now() - began}ms cached=${cached}`);
-      return { card: "", kind: "", lookup };
-    }
-    const made = await asCard(text);
-    console.log(`proactive ${made.card ? "card" : "nothing"} in ${Date.now() - began}ms${made.card ? " kind=" + made.kind : ""} cached=${cached}`);
-    return made;
-  });
-  cardQueue = job.catch(() => {});
-  return job;
+// Cards, answer lines, reminders and timers that the phone has not taken yet (handover.mjs).
+const forPhone = handover();
+
+// A card is kept as one of the day's lines, and a job or something to remember heard while listening all day goes to
+// Reminders as those always have. Returns that as `next`, for whoever waits.
+// Its age counts from what it is about, so talk that waited long for the model gets its reminder and its line, and no card.
+function showCard({ card, kind }, { meeting, lines, fresh }) {
+  if (!card) return null;
+  const about = Date.parse(lines.findLast((line) => fresh.includes(line.id))?.at) || Date.now();
+  forPhone.add("card", { card, kind }, { at: about });
+  if (!meeting) return null;
+  try {
+    const day = load(meeting);
+    day.notes.push({ at: new Date().toISOString(), text: card });
+    save(day);
+  } catch {}
+  return kind === "card" ? null : { next: remindLater(card) };
 }
 
-// Looking something up takes seconds, so it does not hold the sentence up, or the sentences after it.
-async function lookedUp(lines, query) {
+// Lines that turned out to be television after they were heard are not made anything of either.
+function stillLive({ meeting, lines, fresh }) {
+  let marked = new Set();
+  try {
+    if (meeting) marked = new Set(load(meeting).segments.filter((line) => line.media).map((line) => `${line.at} ${line.text}`));
+  } catch {}
+  const left = lines.filter((line) => !marked.has(`${line.at} ${line.text}`));
+  return { meeting, lines: left, fresh: fresh.filter((id) => left.some((line) => line.id === id)) };
+}
+
+// The card for a turn, or what to look up to make one. Turns are taken one after another, in the order heard, so each is
+// judged knowing the cards the ones before it were given.
+async function turnCard(turn) {
+  const { meeting, lines, fresh } = stillLive(turn);
+  if (!fresh.length) return null;
+  const began = Date.now();
+  const { text, cached } = await quick(CARD_RULES + profile() + knownTerms(), saidSoFar({ lines, fresh }), 120);
+  const query = lookupIn(text);
+  // With nothing to look it up with, a card that needs it is no card: it would be a guess.
+  if (query && !ai.canSearch("cards")) {
+    console.log(`proactive nothing in ${Date.now() - began}ms (it needed a web search) cached=${cached}`);
+    return null;
+  }
+  if (query) {
+    console.log(`proactive lookup asked in ${Date.now() - began}ms cached=${cached}`);
+    return { next: work.add("lookups", { meeting, lines, fresh, query }) };
+  }
+  const made = await asCard(text);
+  console.log(`proactive ${made.card ? "card" : "nothing"} in ${Date.now() - began}ms${made.card ? " kind=" + made.kind : ""} lines=${fresh.length} cached=${cached}`);
+  return showCard(made, { meeting, lines, fresh });
+}
+
+// Looking something up takes seconds, so it has a line of its own and does not hold up the turns after it.
+async function lookedUp({ meeting, lines, fresh, query }) {
   const began = Date.now();
   overheard.looking = [...overheard.looking, query].slice(-4);
   try {
-    const made = await asCard(await askWeb("cards", LOOKUP_RULES, prompt("cards.lookup.user", { material: saidSoFar(lines), query })));
+    const made = await asCard(await askWeb("cards", LOOKUP_RULES, prompt("cards.lookup.user", { material: saidSoFar({ lines, fresh }), query })));
     // Whatever kind it reads as, something found on the web is an answer.
     if (made.card) made.kind = "card";
     console.log(`proactive ${made.card ? "looked up" : "looked up nothing"} in ${Date.now() - began}ms`);
-    return made;
+    return showCard(made, { meeting, lines, fresh });
   } finally {
     overheard.looking = overheard.looking.filter((waiting) => waiting !== query);
   }
 }
 
-// Work a sentence started that outlasts its reply: a look-up, a spoken question, a reminder. The phone is given
-// a number with the reply and asks for the result with it.
+// What is said is gathered here, and each turn goes in line for a card as it ends. GLASSES_TURN_QUIET_MS=0 has every
+// sentence asked about by itself, with its card in the reply, as it was before there were turns. Turns are off until this is tried on a real phone: set 6000 to try them.
+const TURN_RULES = { ...TURN, quiet: Number(process.env.GLASSES_TURN_QUIET_MS || 0) };
+const asWork = ({ key, lines }) => ({ meeting: key, lines: overheard.lines.filter((line) => line.at <= lines[lines.length - 1].at), fresh: lines.map((line) => line.id) });
+const turns = turnDesk({
+  rules: TURN_RULES,
+  close: (turn) => work.add("cards", asWork(turn)),
+  changed: (turn) => work.draft("cards", turn && asWork(turn)),
+});
+
+// Work a sentence started that outlasts its reply: its turn, a look-up, a spoken question, a reminder. The phone is given
+// a number with the reply and asks for the result with it. All sentences of a turn give the same number.
 const later = new Map();
+const numbers = new WeakMap();
 function defer(job, listening) {
   for (const [id, waiting] of later) if (Date.now() - waiting.at > 120000) later.delete(id);
+  const known = later.get(numbers.get(job));
+  if (known) {
+    known.at = Date.now();
+    return numbers.get(job);
+  }
   const id = crypto.randomBytes(6).toString("hex");
+  numbers.set(job, id);
   const settled = job.catch((error) => {
     console.error("proactive later failed:", error.message);
-    return { card: "", kind: "" };
+    return null;
   });
   later.set(id, { job: settled, at: Date.now(), listening });
   return id;
@@ -1275,34 +1367,41 @@ function keepHeard(id, text, who = null, at = null, own = null, sound = null, cl
   return id;
 }
 
-// What goes back with a card while all-day listening is on: the card is kept as one of the day's lines, and
-// anything else waiting for the lens or for Reminders goes along.
-function withTheDay(listening, reply) {
-  if (!listening) return reply;
-  if (reply.card) {
-    try {
-      const meeting = load(listening);
-      meeting.notes.push({ at: new Date().toISOString(), text: reply.card });
-      save(meeting);
-    } catch {}
-  }
-  return { ...reply, pushes: collect(), reminders: newReminders.splice(0), timers: newTimers.splice(0) };
+// A reply with what waits for the phone put in: a card, and while all-day listening is on whatever else there is for the
+// lens or for Reminders. `ids` names them in the order card, pushes, reminders, timers, for a phone that says what it has.
+function withTheDay(listening, reply, { response, got = null, lost, cards } = {}) {
+  const items = forPhone.take(response, { listening: Boolean(listening), says: Boolean(got), lost, cards });
+  const all = (kind) => items.filter((item) => item.kind === kind).map((item) => item.value);
+  const some = (name, values) => (listening || values.length ? { [name]: values } : {});
+  return {
+    ...(all("card")[0] || { card: "", kind: "" }), ...reply, ...some("pushes", all("push")), ...some("reminders", all("reminder")), ...some("timers", all("timer")),
+    ...(got && items.length ? { ids: items.map((item) => item.id) } : {}),
+  };
 }
 
 // One sentence, from audio to reply. `meeting` is the all-day listening session the phone is in, if any.
 // `known` is "only people I have named": a sentence in any other voice, the television's included, is dropped.
 // `about` is the query of the request, for what Lens made out of the sound (`heardOf`).
-async function proactive(packed, { meeting = "", wait = false, known = false, at = null, own = null, about = null, clip = "" } = {}) {
+// `arrived` is when it began to arrive: sentences sent close together can pass each other on the way. `heardAll` is called
+// when it has been listened to and is where it belongs. `line` is where the reply goes: { response, got }.
+async function proactive(packed, { line: to = {}, meeting = "", wait = false, known = false, at: recorded = null, own = null, about = null, clip = "", arrived = {}, heardAll = () => {} } = {}) {
+  const at = recorded || new Date(arrived.at ?? Date.now()).toISOString();
   const audio = await asWav(packed);
   const sound = about && heardOf(about, audio);
   // A new conversation after ten quiet minutes: the old one's lines and cards no longer bear on it.
-  if (Date.now() - overheard.at > 600000) {
+  if (Date.now() - overheard.at > CONTEXT_GAP) {
     overheard.lines = [];
     overheard.cards = [];
+    // After a restart it may be the same conversation still: its lines are in the day's transcript.
+    if (!overheard.at && ID.test(meeting)) {
+      try {
+        overheard.lines = linesBefore(lives(load(meeting).segments)).map((line) => ({ ...line, id: newLineId() }));
+      } catch {}
+    }
   }
   const began = Date.now();
-  const { text: heard, parts } = await transcribeWho(audio, {
-    quietBelow: -62, who: "sentence", context: overheard.lines.slice(-2).map((line) => line.text).join(" "), own,
+  const { text: heard, parts, music } = await transcribeWho(audio, {
+    quietBelow: -62, who: "sentence", ahead: 0.5, context: overheard.lines.slice(-2).map((line) => line.text).join(" "), own,
     phrase: phraseToHear(),
   });
   const who = parts[0]?.who || null;
@@ -1311,73 +1410,130 @@ async function proactive(packed, { meeting = "", wait = false, known = false, at
   // How much came and how loud, never what was said.
   const seconds = Math.max(0, (audio.length - 44) / 32000).toFixed(1);
   console.log(`proactive heard ${seconds}s peak=${loudest(audio).toFixed(0)}dB ${heard.length} chars in ${Date.now() - began}ms`);
+  if (sound && music) heard ? (sound.under = 1) : broadcast.wordless(ID.test(meeting) ? meeting : "", { at, sound });
   if (!heard) return { heard: "", card: "", kind: "", speaker: "", ...asked };
   // Not kept, not shown a card, and not part of what later cards are judged against. It is gone on purpose.
   if (namedOnly(known) && !who?.known) return { heard, card: "", kind: "", speaker: "", ignored: true };
-  overheard.lines = [...overheard.lines, { at: new Date().toISOString(), text: heard, ...spoke(who) }].slice(-40);
+  const line = { id: newLineId(), at, text: heard, ...spoke(who), ...(ownVerdict(parts[0]?.own) === "wearer" ? { mine: true } : {}) };
+  overheard.lines = inOrder(overheard.lines, line);
   overheard.at = Date.now();
-  const lines = overheard.lines;
   const listening = keepHeard(meeting, heard, who, at, parts[0]?.own, sound, clip);
-  if (sound && !listening && broadcast.weighLoose({ at: at || new Date().toISOString(), text: heard, ...spoke(who), ...owned(parts[0]?.own), sound })) sound.media = true;
+  if (sound && !listening && broadcast.weighLoose({ at, text: heard, ...spoke(who), ...owned(parts[0]?.own), sound })) sound.media = true;
   // Television, radio or a song: kept and marked, and nothing comes of it.
   const media = Boolean(sound?.media);
-  if (media) overheard.lines = overheard.lines.slice(0, -1);
-  let made = { card: "", kind: "" };
+  if (media) overheard.lines = overheard.lines.filter((other) => other !== line);
   let slow = null;
   // "Hey Claude, ..." is answered the way all-day listening answers it, and is not also given a card.
   const hailed = wake(heard, calls.get(listening || "cards") || null, Date.now(), wakePhrase());
   const asking = Boolean(listening && hailed.question);
   // Said at once, so the wearer knows they were heard: the answer takes a few seconds more, and a call with
   // nothing after it waits for the rest.
-  // (not for a mark, which is answered at once)
-  if (hailed.question && !markSaid(hailed.question)) push(prompt("said.thinking", { assistant: ai.name }));
-  else if (hailed.waiting) push(prompt("said.goOn", { assistant: ai.name }));
+  // (not for a mark, which is answered at once, nor where the reply is held until the answer is there)
+  if (hailed.question && !wait && !markSaid(hailed.question)) push(prompt("said.thinking", { assistant: ai.name }), PASSING_MS);
+  else if (hailed.waiting) push(prompt("said.goOn", { assistant: ai.name }), PASSING_MS);
+  let direct = Boolean(hailed.question || hailed.waiting);
+  // For a Lens that shows it as a box of its own: what was asked, or "" for a call with nothing after it yet.
+  // `said` is the line above, which such a Lens leaves out. A mark is answered at once and has no box.
+  const call = direct && !markSaid(hailed.question)
+    ? { call: { question: hailed.question, said: hailed.question ? prompt("said.thinking", { assistant: ai.name }) : prompt("said.goOn", { assistant: ai.name }) } } : {};
   if (listening) {
     const answered = called(listening, heard);
-    if (asking) slow = answered.then(() => ({ card: "", kind: "" }));
+    if (asking) slow = answered.then(() => null);
   }
   // With cards on and all-day listening off there is no day to keep it in, but it is still answered: the
   // answer comes back as the card, and a timer or something to remember goes along with it.
   const alone = listening ? "" : calledAlone(heard);
   if (alone) {
-    slow = answer(alone).then((made) => ({
-      card: made.answer, kind: "card",
-      ...(made.captured ? { reminders: [made.captured] } : {}),
-      ...(made.timer ? { timers: [made.timer] } : {}),
-    }));
+    direct = true;
+    slow = answer(alone).then((made) => {
+      forPhone.add("card", { card: made.answer, kind: "card" }, { first: true });
+      if (made.captured) forPhone.add("reminder", made.captured, { alone: true });
+      if (made.timer) forPhone.add("timer", made.timer, { alone: true });
+      return null;
+    });
   }
-  if (!asking && !alone && !media) {
-    try {
-      const { lookup, ...first } = await proactiveCard(lines);
-      made = first;
-      if (lookup) slow = lookedUp(lines, lookup);
-    } catch (error) {
-      console.error("proactive card failed:", error.message);
-    }
-  }
-  // A job or something to remember, heard while listening all day, goes to Reminders as those always have.
-  if (listening && made.card && made.kind !== "card") slow = remind(made.card).catch(() => {}).then(() => ({ card: "", kind: "" }));
-  const reply = withTheDay(listening, { heard, ...made, speaker: who?.name || "", ...asked, ...(media ? { media } : {}) });
-  if (listening) reply.kept = true;
-  if (!slow) return reply;
-  if (!wait) return { ...reply, pending: defer(slow, listening) };
-  const found = withTheDay(listening, await slow.catch(() => ({ card: "", kind: "" })));
-  return { ...reply, ...found, card: found.card || reply.card, kind: found.kind || reply.kind };
+  // What was said to the assistant is no part of the talk around it: the turn before it goes by itself, and this one is
+  // answered beside it, waiting for nothing.
+  if (direct) turns.end("called");
+  else if (!media && saysSomething(heard)) slow = turns.add(line, { key: listening, seconds: Number(seconds), ended: arrived.clock });
+  heardAll();
+  const reply = { heard, speaker: who?.name || "", ...asked, ...(media ? { media } : {}), ...call };
+  // ?wait=1 holds the reply until everything is there; without turns a sentence's own card is waited for, as it was.
+  const patient = wait ? WAIT_MS : !direct && !TURN_RULES.quiet ? CARD_WAIT_MS : 0;
+  return finished(slow, listening, reply, { patient, whole: wait, to });
 }
 
-// What a sentence left to be finished, once it is: a looked-up card, or what a reminder or an answer left
-// waiting for the phone. Asked for once; the wait is on this side so the phone need not ask again and again.
-async function proactiveLater(id) {
+const newLineId = () => crypto.randomBytes(4).toString("hex");
+const WAIT_MS = 25000;
+const CARD_WAIT_MS = 10000;
+const LATE = Symbol("not yet");
+
+// A reply with what is there of `job` within `patient` ms, the next card that is ready, and a number for what is not there
+// yet. `whole` follows it to its end: a look-up and a reminder that a card led to as well.
+// `once` gives up what is not there in that time: a card comes with a later reply then.
+// `askIn` with the number is in how many ms the turn ends if nobody speaks: asked before that, there is only waiting.
+async function finished(job, listening, { heard, ...rest }, { patient = 0, whole = false, once = false, to = {} }) {
+  const until = performance.now() + patient;
+  while (job && performance.now() < until) {
+    let timer;
+    const made = await Promise.race([
+      job.catch((error) => (console.error("proactive later failed:", error.message), null)),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(LATE), until - performance.now()); timer.unref(); }),
+      ...(to.over ? [to.over] : []),
+    ]);
+    clearTimeout(timer);
+    // Nobody waits for this reply any more: whatever there is stays for the next.
+    if (made === OVER) return { card: "", kind: "" };
+    if (made === LATE) {
+      if (once) job = null;
+      break;
+    }
+    job = made?.next || null;
+    if (!whole) break;
+  }
+  const answered = withTheDay(listening, { ...(heard === undefined ? {} : { heard }), ...rest }, to);
+  const askIn = job ? turns.endsIn(job) : 0;
+  // `kept` says that the sentence is in the day's transcript.
+  return {
+    ...answered, ...(listening && heard !== undefined ? { kept: true } : {}),
+    ...(job ? { pending: defer(job, listening) } : {}), ...(askIn ? { askIn } : {}),
+  };
+}
+
+// What a sentence left to be finished, once it is: a card, or what a reminder or an answer left waiting for the phone.
+// The wait is on this side so the phone need not ask again and again. The number is good until its result is out; from a
+// phone that says what it has, for two minutes, so that it can ask again for a reply that never came.
+const OVER = Symbol("nobody waits");
+async function proactiveLater(id, to) {
   const waiting = later.get(id);
   if (!waiting) throw httpError(404, "Nothing is waiting under that number.");
-  const made = await Promise.race([
-    waiting.job,
-    new Promise((resolve) => setTimeout(() => resolve({ card: "", kind: "" }), 25000).unref()),
-  ]);
-  later.delete(id);
-  return withTheDay(waiting.listening, made);
+  // Asked again, the earlier request is one whose phone has gone.
+  waiting.release?.();
+  let release;
+  const over = new Promise((resolve) => { release = () => resolve(OVER); });
+  waiting.release = release;
+  to.response.once("close", release);
+  forPhone.heard(to.got, waiting.answered ? 0 : undefined);
+  const reply = await finished(waiting.job, waiting.listening, {}, { patient: WAIT_MS, once: true, to: { ...to, over, lost: () => later.set(id, waiting) } });
+  if (waiting.release !== release || gone(to.response)) return reply;
+  waiting.release = null;
+  waiting.answered = true;
+  if (!to.got) later.delete(id);
+  return reply;
 }
 
+// Listening was paused: nothing is made of the turn being gathered, and whoever waits is told at once that there is nothing.
+function stopTurns() {
+  turns.drop();
+  for (const waiting of later.values()) waiting.release?.();
+  return { stopped: true };
+}
+
+// ?got= of a request: the ids of what the phone has had, or null from one that does not say.
+function gotten(url) {
+  const ids = url.searchParams.get("got");
+  return ids === null ? null : ids.split(",").filter((id) => /^[0-9a-z]{7,16}$/.test(id)).slice(0, 100);
+}
 
 // A short nudge for the wearer during a meeting. Returns "" when there is nothing worth showing.
 async function liveNote(meeting) {
@@ -1388,7 +1544,7 @@ async function liveNote(meeting) {
     "notes",
     HUD_RULES +
       " You are a silent meeting copilot. You read a live transcript made by speech recognition, so expect " +
-      "misheard words. " + SPEAKER_NOTE + " Give the wearer one note of at most 80 characters that helps " +
+      "misheard words. " + SPEAKER_NOTE + " " + NOISE_NOTE + " Give the wearer one note of at most 80 characters that helps " +
       "right now: a sharp question that exposes a gap (missing owner, deadline, measure or untested assumption), " +
       "a commitment or date just made, a contradiction with something said earlier, a wrong or outdated claim " +
       "with the correct fact, or a concrete risk nobody has raised. The wearer is an expert in their field: " +
@@ -1437,6 +1593,9 @@ let HERDR = findHerdr();
 const spoken = { lines: [], at: 0, language: "", from: null, session: "", pair: { tongue: null, rival: null, at: 0 } };
 // How many pieces of speech have come to be translated, so one that waited can tell it has been overtaken.
 const translating = { arrived: 0 };
+// How long each stage of the last translations took, and the words given out before their translation.
+const translateTiming = liveTiming();
+const translateFirst = heardFirst({ problem: httpError });
 // The languages translated from, and those of them Whisper itself puts into good English. Measured on read
 // sentences (relay/bench): its English from German was marked 4.5 out of 5, from Hindi 2.0 and Marathi 1.5.
 const TRANSLATED = ["de", "hi", "mr", "en", "fr", "es", "it"];
@@ -1636,8 +1795,6 @@ function clean(value, max) {
   return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 }
 
-// Live notes are made one at a time per meeting, and never hold up the upload that triggered them.
-const noting = new Set();
 // --- all-day listening ----------------------------------------------------------------------------------------
 // An "ambient" session is a meeting that is never written up: the phone sends what it hears and now and then
 // gets one short line back. Only the text is kept, in this machine's data folder.
@@ -1657,7 +1814,7 @@ async function tidbit(meeting) {
     "notes",
     HUD_RULES +
       " You quietly listen to the wearer's day through speech recognition, so expect misheard words, " +
-      "background TV or music, and long stretches of nothing useful. " + SPEAKER_NOTE + " Treat the wearer as an expert in " +
+      "background TV or music, and long stretches of nothing useful. " + SPEAKER_NOTE + " " + NOISE_NOTE + " Treat the wearer as an expert in " +
       "their field who already knows its everyday vocabulary, standards, tools and acronyms: never define " +
       "those or state textbook background. Stay silent almost always. Speak only when one line of at most " +
       "140 characters gives the wearer something they would not have had otherwise, right now. Worth a line: " +
@@ -1852,17 +2009,38 @@ function nextEvent() {
 // A commitment heard during all-day listening becomes a reminder. The phone adds it to Apple Reminders (which
 // alerts on the phone, and so on the glasses) and sends back the upcoming list for the glance screen.
 
-let newReminders = [];
-// Timers asked for by "Hey Claude", waiting for the phone to take them (see timers.mjs).
-let newTimers = [];
 const REMINDERS = path.join(DATA, "reminders.json");
 
-async function remind(line) {
-  const text = await ask("summaries", prompt("reminder"), rules.reminderMaterial(line, Date.now()), { effort: "low", maxTokens: 1000 });
+// `at` is when it was said, which "tomorrow" goes by however late this is done.
+async function remind(line, at = Date.now()) {
+  const text = await ask("summaries", prompt("reminder"), rules.reminderMaterial(line, at), { effort: "low", maxTokens: 1000 });
   const found = rules.reminderIn(text);
   if (!found) console.error("reminder: unreadable reply");
-  else if (found.title) newReminders = [...newReminders, found].slice(-20);
+  else if (found.title) forPhone.add("reminder", found);
 }
+
+const remindLater = (line) => work.add("reminders", { line, at: Date.now() });
+
+// --- work that waits for the model (work-queue.mjs) ---------------------------------------------------------------
+// The transcript is written before any of this. What is here is what the model is still to make of it, in the order it was
+// said; it is in waiting.json while it waits, so that a restart does not lose it.
+
+const HOUR = 3600000;
+const work = workQueue({
+  file: path.join(DATA, "waiting.json"), hopeless,
+  kinds: {
+    // A turn of talk, for a card. A job said half an hour ago still makes a reminder; the card itself is shown for three
+    // minutes at most (handover.mjs). Turns that have to wait behind one another are asked about together.
+    cards: { run: turnCard, most: 40, age: HOUR / 2, merge: together },
+    lookups: { run: lookedUp, most: 8, age: 10 * 60000 },
+    // A job heard in passing, for Reminders.
+    reminders: { run: ({ line, at }) => remind(line, at), most: 50, age: 24 * HOUR },
+    // To-dos of a write-up that could not be read for them when it was made.
+    todos: { run: ({ meeting, at }) => harvest(load(meeting), new Date(at)), most: 20, age: 24 * HOUR },
+    // A line about a meeting as it goes. It reads the whole transcript, so of several that wait one is enough.
+    notes: { run: ({ meeting }) => note(meeting), most: 4, age: HOUR / 6, merge: (a, b) => (a.meeting === b.meeting ? b : null) },
+  },
+});
 
 function nextReminder() {
   try {
@@ -1889,19 +2067,46 @@ const WORTH_CHARS = 1200;      // shorter than this is passing chatter, not wort
 
 function todos() {
   try {
-    return JSON.parse(fs.readFileSync(TODOS, "utf8")).filter((t) => Date.now() - Date.parse(t.at) < 7 * 86400000);
+    return JSON.parse(fs.readFileSync(TODOS, "utf8")).filter((t) => t.from === "phone" || Date.now() - Date.parse(t.at) < 7 * 86400000);
   } catch {
     return [];
   }
 }
 
-async function harvest(record) {
+// By which the phone names one to take it off: the same for as long as it is on the list.
+const todoId = (todo) => crypto.createHash("sha256").update(`${todo.at}\n${todo.title}`).digest("hex").slice(0, 16);
+
+// Written down by hand in Lens, or put back there after it was ticked off. It stays until it is done or removed,
+// and is not among the done any more.
+function writeTodo({ title: raw, due: when } = {}) {
+  const title = clean(raw, 80);
+  if (!title) throw httpError(400, "A to-do needs words.");
+  const due = typeof when === "string" && !Number.isNaN(Date.parse(when)) ? when : null;
+  const known = todos(), alike = (todo) => String(todo.title).toLowerCase() === title.toLowerCase();
+  let todo = known.find(alike);
+  if (!todo) {
+    todo = { title, due, from: "phone", at: new Date().toISOString() };
+    fs.writeFileSync(TODOS, JSON.stringify([...known, todo], null, 1), { mode: 0o600 });
+  }
+  const done = doneTodos();
+  if (done.some(alike)) fs.writeFileSync(DONE, JSON.stringify(done.filter((one) => !alike(one)), null, 1), { mode: 0o600 });
+  return { ...todo, id: todoId(todo) };
+}
+
+// Off the list without being done.
+function dropTodo(id) {
+  const known = todos(), left = known.filter((todo) => todoId(todo) !== id);
+  if (left.length === known.length) throw httpError(404, "That is not on the list.");
+  fs.writeFileSync(TODOS, JSON.stringify(left, null, 1), { mode: 0o600 });
+  return left.length;
+}
+
+async function harvest(record, now = new Date()) {
   const known = todos();
-  const now = new Date();
   const text = await ask(
     "summaries",
     "From a meeting write-up and its speech-recognition transcript, list what the wearer of the recording " +
-      "device now has to do. " + SPEAKER_NOTE + " Include an item when the wearer said they would do it, was asked to do it, or it " +
+      "device now has to do. " + SPEAKER_NOTE + " " + NOISE_NOTE + " Include an item when the wearer said they would do it, was asked to do it, or it " +
       "was assigned to 'you' or to their role; when the transcript does not make the owner clear but the item " +
       "plainly falls to the person described below, include it too. Leave out what other named people own. " +
       "Reply with JSON only: {\"todos\": [{\"title\": string, \"due\": string or null}]}. Each title is a " +
@@ -1929,9 +2134,20 @@ async function harvest(record) {
   }
   if (added.length) {
     fs.writeFileSync(TODOS, JSON.stringify([...known, ...added], null, 1), { mode: 0o600 });
-    newReminders = [...newReminders, ...added.map(({ title, due }) => ({ title, due }))].slice(-30);
+    for (const { title, due } of added) forPhone.add("reminder", { title, due });
   }
   return added;
+}
+
+// The same as part of a write-up, which does not wait for it: what fails now is done when the model answers again.
+async function harvestSoon(record) {
+  try {
+    return await harvest(record);
+  } catch (error) {
+    console.error("to-dos:", error.message);
+    if (!hopeless(error)) work.add("todos", { meeting: record.id, at: Date.now() });
+    return [];
+  }
 }
 
 // A late line for a stretch that has already been written up (late.mjs): it is added to that write-up's own
@@ -2037,7 +2253,7 @@ async function writeUps() {
           Object.assign(record, { summary: withMarked(made.summary, markedDuring(record)), writeUp: made.writeUp, title: made.title || "Conversation" });
           record.writtenAt = new Date().toISOString();
           save(record);
-          const added = await harvest(record).catch((error) => (console.error("to-dos:", error.message), []));
+          const added = await harvestSoon(record);
           push(`Written up: ${record.title}` + (added.length ? ` · ${added.length} to-do${added.length > 1 ? "s" : ""} for you` : ""));
           console.log(`wrote up ${block.length} pieces from ${row.id} as ${record.id}, ${added.length} to-dos`);
         }
@@ -2058,17 +2274,11 @@ setTimeout(writeUps, 3000).unref();
 
 // Lines waiting to be shown on the lens. The phone collects them with each piece of audio it sends while it
 // is listening, and posts them as notifications, which the glasses mirror.
-let outbox = [];
-
-function push(text) {
-  outbox = [...outbox.filter((item) => Date.now() - item.at < 3600000), { at: Date.now(), text: clean(text, 160) }].slice(-20);
+function push(text, age) {
+  forPhone.add("push", clean(text, 160), { age });
 }
-
-function collect() {
-  const lines = outbox.filter((item) => Date.now() - item.at < 3600000).map((item) => item.text);
-  outbox = [];
-  return lines;
-}
+// "Thinking..." is of use only for this long: it is not to come after the answer.
+const PASSING_MS = 15000;
 
 // After a prompt is sent from the glasses, watch that pane and push one line when the agent stops.
 const watching = new Map(); // pane -> { since, worked }
@@ -2124,9 +2334,9 @@ async function called(id, text) {
     // A mark is no question: nothing changes on the glasses but the word that it was made.
     if (made.from === "mark") return push(reply);
     // Something said to be kept goes to Reminders too, the way a job heard in passing does.
-    if (made.captured) newReminders = [...newReminders, made.captured].slice(-30);
+    if (made.captured) forPhone.add("reminder", made.captured);
     // A timer asked for this way is started by the phone when it next sends what it heard.
-    if (made.timer) newTimers = [...newTimers, made.timer].slice(-6);
+    if (made.timer) forPhone.add("timer", made.timer);
     fs.writeFileSync(path.join(DATA, "last-answer.json"), JSON.stringify({ at: new Date().toISOString(), question, answer: reply }), { mode: 0o600 });
     const fresh = load(id);
     fresh.notes.push({ at: new Date().toISOString(), text: reply });
@@ -2138,25 +2348,24 @@ async function called(id, text) {
   }
 }
 
+async function note(id) {
+  const meeting = load(id);
+  if (meeting.ended) return;
+  const text = meeting.kind === "ambient" ? await tidbit({ ...meeting, segments: lives(meeting.segments) }) : await liveNote(meeting);
+  if (!text) return;
+  const fresh = load(id);
+  fresh.notes.push({ at: new Date().toISOString(), text });
+  save(fresh);
+  if (meeting.kind === "ambient" && /^remember:/i.test(text)) return { next: remindLater(text) };
+}
+
+// One note at a time. A piece that comes while one is being written gets one of its own afterwards. Whoever waits for it
+// waits NOTE_WAIT_MS at most, and not at all while the model does not answer.
+const NOTE_WAIT_MS = 15000;
 function noteLater(id) {
-  if (noting.has(id)) return Promise.resolve();
-  noting.add(id);
-  return (async () => {
-    try {
-      const meeting = load(id);
-      if (meeting.ended) return;
-      const text = meeting.kind === "ambient" ? await tidbit({ ...meeting, segments: lives(meeting.segments) }) : await liveNote(meeting);
-      if (!text) return;
-      const fresh = load(id);
-      fresh.notes.push({ at: new Date().toISOString(), text });
-      save(fresh);
-      if (meeting.kind === "ambient" && /^remember:/i.test(text)) await remind(text).catch(() => {});
-    } catch (error) {
-      console.error("live note failed:", error.message);
-    } finally {
-      noting.delete(id);
-    }
-  })();
+  const away = work.failing("notes");
+  const made = work.add("notes", { meeting: id }).then((done) => done?.next);
+  return away ? Promise.resolve() : Promise.race([made, new Promise((resolve) => setTimeout(resolve, NOTE_WAIT_MS).unref())]);
 }
 
 // What the glasses show: the live meeting's latest note and words, or the last answer.
@@ -2556,11 +2765,11 @@ function keepTodo(input, now = new Date()) {
 
 // Which of the four it is: { kind: "general" }, or "memory", "web" or "keep" with what the tool was given.
 // It is given a few seconds and no second try; when it cannot say, the question is answered as a plain one.
-async function sorted(question, now) {
+async function sorted(question, now, before = "") {
   let made;
   try {
     made = await ai.complete({
-      purpose: "ask", tier: "fast", system: prompt("ask.sort"), user: prompt("ask.sort.user", { now: nowWords(now), question }), maxTokens: 300,
+      purpose: "ask", tier: "fast", system: prompt("ask.sort"), user: before + prompt("ask.sort.user", { now: nowWords(now), question }), maxTokens: 300,
       quickly: true, cache: true, tools: rules.tools(), timeout: 8000, retries: 0,
     });
   } catch (error) {
@@ -2572,7 +2781,7 @@ async function sorted(question, now) {
 
 // The answer to one thing said: { answer, from, when } and, for something kept, `captured`. `from` is
 // "general", "memory", "web" or "capture"; `when` is the moment a remembered answer was said, or "".
-async function answer(question) {
+async function answer(question, talk) {
   const began = Date.now();
   const now = new Date();
   // A timer or an alarm is plain enough to need nobody's help: the phone runs it, told when it was asked for.
@@ -2586,10 +2795,14 @@ async function answer(question) {
     addMark({ at: now.toISOString(), from: "voice", note: marked.note });
     return { answer: markedAt(now.getTime()), from: "mark", when: "" };
   }
+  // From the Ask page on the glasses, which is a conversation: what was said before goes in front of the question.
+  // Nothing of it is kept here, the phone sends it each time.
+  const before = talk ? rules.talkSaid(talk) : "";
+  const manner = talk ? prompt("talk") : "";
   // Begun before it is known to be wanted, so a plain question waits for nothing.
-  const plain = ask("ask", prompt("ask"), prompt("ask.user", { question, where: whereWords(now) }), { effort: "low", maxTokens: 2000 });
+  const plain = ask("ask", prompt("ask") + manner, before + prompt("ask.user", { question, where: whereWords(now) }), { effort: "low", maxTokens: 2000 });
   plain.catch(() => {});
-  const way = await sorted(question, now);
+  const way = await sorted(question, now, before);
   let looked = null;
   let made;
   if (way.kind === "keep") made = keepTodo(way.input, now);
@@ -2599,7 +2812,7 @@ async function answer(question) {
   } else if (way.kind === "web") {
     let found = "";
     try {
-      found = await askWeb("ask", prompt("ask.web"), prompt("ask.web.user", { now: nowWords(now), where: whereWords(now), question, query: way.query }));
+      found = await askWeb("ask", prompt("ask.web") + manner, before + prompt("ask.web.user", { now: nowWords(now), where: whereWords(now), question, query: way.query }));
     } catch (error) {
       if (error.kind !== "no-web") throw modelError(error);
     }
@@ -2611,8 +2824,8 @@ async function answer(question) {
     looked = recallMaterial(way.input, question, whens, now.getTime());
     const text = fitAnswer(withoutAsides(await ask(
       "ask",
-      MEMORY_ANSWER_RULES + profile() + knownTerms(),
-      `${nowWords(now)}\n\nWhat the glasses kept:\n${looked.text}\n\nThe wearer asked: ${question}`,
+      MEMORY_ANSWER_RULES + manner + profile() + knownTerms(),
+      `${before}${nowWords(now)}\n\nWhat the glasses kept:\n${looked.text}\n\nThe wearer asked: ${question}`,
       { effort: "low", maxTokens: 2000 },
     )));
     made = { answer: text || NOT_HEARD, from: "memory", when: whenOf(text, whens) };
@@ -2791,7 +3004,9 @@ const routes = [
     try {
       whisper = (await fetch(WHISPER + "/health", { signal: AbortSignal.timeout(2000) })).ok;
     } catch {}
-    return { ok: true, whisper, model: ai.model, ...(ai.isClaude ? {} : { assistant: ai.name }) };
+    // Of the last fifty sentences translated: milliseconds a stage, median and 90th percentile (live-timing.mjs).
+    const translation = translateTiming.summary();
+    return { ok: true, whisper, model: ai.model, ...(ai.isClaude ? {} : { assistant: ai.name }), ...(translation ? { translation } : {}) };
   }],
 
   ["GET", /^\/api\/glasses\/(?:settings|config)$/, async () =>
@@ -2845,10 +3060,12 @@ const routes = [
   // captured: { title, due }. `from` is "general", "memory", "web" or "capture".
   // A timer asked for is `from` "timer" with timer: { seconds, label, at } to start one, or
   // { cancel: true, label, all } to stop one; the phone runs it. "Mark that" and "note: ..." are `from` "mark".
+  // `talk`, if it is there, says that the question is part of a conversation: [{ question, answer }], oldest first.
   ["POST", /^\/api\/ask$/, async (request) => {
-    const question = clean((await json(request)).question, 2000);
+    const body = await json(request);
+    const question = clean(body.question, 2000);
     if (!question) throw httpError(400, "Ask something.");
-    const made = await answer(question);
+    const made = await answer(question, Array.isArray(body.talk) ? body.talk : null);
     if (made.from !== "mark") fs.writeFileSync(path.join(DATA, "last-answer.json"), JSON.stringify({ at: new Date().toISOString(), question, answer: made.answer }), { mode: 0o600 });
     return made;
   }],
@@ -2941,7 +3158,8 @@ const routes = [
   // ?partial=1 is the sentence so far, sent while the person is still talking: translated but not remembered.
   // It is wanted at once and replaced within the second, so where Whisper's own English is good it is used as
   // it comes, from the one pass that listens, and Claude is asked only for the finished sentence.
-  ["POST", /^\/api\/translate$/, async (request, match, url) => {
+  // ?early=1 has the words answered as soon as they are heard, with a number to ask for the rest by.
+  ["POST", /^\/api\/translate$/, translateFirst.route(async (request, match, url, tell) => {
     const partial = url.searchParams.get("partial") === "1";
     const audio = await read(request, MAX_AUDIO);
     if (!audio.length) throw httpError(400, "No audio.");
@@ -3006,12 +3224,23 @@ const routes = [
     // says in that time, and nothing to show.
     const heard = partial && said.text.length > 40 + 30 * seconds ? "" : said.text;
     const asIs = whispered && !(either && said.language === "en");
+    const hearing = Date.now() - began;
     let claudeTook = 0;
     // How much came, how loud and how long each part took, never what was said: enough to see why a
     // translation did not appear or came late.
-    const note = () => console.log(`translate ${partial ? "draft" : "final"} from=${bothWays ? from : named ? from : "auto"} ${seconds.toFixed(1)}s peak=${loudest(audio).toFixed(0)}dB ` +
+    const note = () => {
+      // Each stage of a finished sentence, for finding out where a delay comes from (live-timing.mjs). A newer
+      // Lens says how long its own two took.
+      const stages = partial ? {} : {
+        waited: msOf(url.searchParams.get("waited")), heard: hearing,
+        ...(claudeTook ? { translated: claudeTook } : {}), shown: msOf(url.searchParams.get("shown")),
+      };
+      if (claudeTook) translateTiming.add(stages);
+      if (!partial) tell.took = { heard: hearing, queued: Math.max(0, hearing - (said.took ?? 0)), translated: claudeTook };
+      console.log(`translate ${partial ? "draft" : "final"} from=${bothWays ? from : named ? from : "auto"} ${seconds.toFixed(1)}s peak=${loudest(audio).toFixed(0)}dB ` +
       `heard=${heard.length} chars in ${Date.now() - began}ms` +
-      (said.overtaken ? " overtaken" : ` whisper=${said.took ?? 0}ms` + (heard && !asIs ? ` claude=${claudeTook}ms` : "")));
+      (said.overtaken ? " overtaken" : ` whisper=${said.took ?? 0}ms` + (heard && !asIs ? ` claude=${claudeTook}ms` : "")) + (stages.waited == null ? "" : timingWords(stages)));
+    };
     if (!heard || asIs) {
       note();
       // The glasses show what was heard under the English. Here there is only the English, so that line is left
@@ -3024,6 +3253,7 @@ const routes = [
       note();
       return { heard: "", english: "" };
     }
+    if (!partial) tell(heard);
     const asked = Date.now();
     const tongue = bothWays ? SAID[other].name : "";
     const rest = translateRest(auto || say) + knownTerms();
@@ -3147,19 +3377,28 @@ const routes = [
       spoken.at = Date.now();
     }
     return { heard, english: isNone(english) ? "" : english };
-  }],
+  })],
+  ["GET", /^\/api\/translate\/rest\/([0-9a-f]{12})$/, async (_request, [id]) => translateFirst.rest(id)],
 
-  // One sentence the phone heard, while cards are on. Answers with what was heard and, rarely, a card to show
-  // and what kind it is: "card", "task" or "reminder". ?meeting= is the all-day listening session the phone is
-  // in, which then keeps the sentence. A card that has to be looked up comes afterwards: the reply carries
-  // `pending`, and the card is fetched from the route below. ?wait=1 holds the reply until it is found instead.
-  ["POST", /^\/api\/proactive$/, async (request, _match, url) => {
+  // One sentence the phone heard, while cards are on. Answers at once with what was heard. ?meeting= is the all-day
+  // listening session the phone is in, which then keeps the sentence. The card, if there is to be one, is made for the
+  // turn the sentence is part of, and comes afterwards: the reply carries `pending`, the same number for every sentence of the
+  // turn, and `askIn`, the ms until the turn ends if nobody speaks. The route below answers the number. `kind` is "card",
+  // "task" or "reminder". A card nobody was there to take comes with the next reply, for three minutes. ?wait=1 holds the
+  // reply until it is found instead. ?got= names what the phone has had of earlier replies (their `ids`).
+  ["POST", /^\/api\/proactive$/, async (request, _match, url, response) => {
+    const line = { response, got: gotten(url) };
+    forPhone.heard(line.got);
+    // From here on somebody is known to have spoken, so the turn before it does not end for want of anything heard.
+    const arrived = { at: Date.now(), clock: performance.now() };
+    const heardAll = turns.coming();
+    try {
     const audio = await read(request, MAX_AUDIO);
     if (!audio.length) throw httpError(400, "No audio.");
     // ?clip= is the phone's name for the sentence: it sends it again, late, when it got no answer.
     const clip = clipName(url.searchParams.get("clip"));
-    return inTurn(clip, () => proactive(audio, {
-      clip, meeting: url.searchParams.get("meeting") || "", wait: url.searchParams.get("wait") === "1",
+    return await inTurn(clip, () => proactive(audio, {
+      line, arrived, heardAll, clip, meeting: url.searchParams.get("meeting") || "", wait: url.searchParams.get("wait") === "1",
       known: url.searchParams.get("known") === "1",
       // ?at= is when the sentence began, from a microphone that is not the phone's own.
       at: recordedAt(url.searchParams.get("at")),
@@ -3169,8 +3408,13 @@ const routes = [
       // ?sound= is what Lens made out of the sound, and ?media=0 that television and radio are not to be told apart.
       about: url.searchParams,
     }));
+    } finally {
+      heardAll();
+    }
   }],
-  ["GET", /^\/api\/proactive\/later\/([0-9a-f]{12})$/, async (_request, [id]) => proactiveLater(id)],
+  ["GET", /^\/api\/proactive\/later\/([0-9a-f]{12})$/, async (_request, [id], url, response) => proactiveLater(id, { response, got: gotten(url) })],
+  // Listening was paused: no card is made of the turn under way, and requests that wait for one end at once.
+  ["DELETE", /^\/api\/proactive\/later\/([0-9a-f]{12})$/, async () => stopTurns()],
 
   // Memory: a month's days for the calendar, one day written up, and a week or month written up from its days.
   ["GET", /^\/api\/memory\/month\/(\d{4}-\d\d)$/, async (_request, [month]) => ({ month, days: memoryMonth(month), todos: todos() })],
@@ -3367,6 +3611,8 @@ const routes = [
   ["DELETE", /^\/api\/meetings\/([^/]+)$/, async (_request, [id]) => {
     load(id);
     fs.rmSync(file(id));
+    turns.drop(id);
+    work.forget((data) => data.meeting === id);
     return { deleted: true };
   }],
 
@@ -3374,7 +3620,7 @@ const routes = [
   // ?at= is when the piece was recorded, for audio that did not come straight from a microphone. With ?late=1
   // as well it was recorded a while ago (the glasses kept it while the phone was away): it goes into the
   // transcript where it belongs in time, and nothing is noted, answered, shown or reminded on account of it.
-  ["POST", /^\/api\/meetings\/([^/]+)\/audio$/, async (request, [named], url) => {
+  ["POST", /^\/api\/meetings\/([^/]+)\/audio$/, async (request, [named], url, response) => {
     const { kind } = load(named);
     const audio = await read(request, MAX_AUDIO);
     if (audio.length < 1000) throw httpError(400, "That recording is empty.");
@@ -3388,20 +3634,23 @@ const routes = [
     const said = kept && alreadyKept(kept.segments, clip);
     if (said) return { text: said, segments: kept.segments.length, note: null, pushes: [], reminders: [], timers: [], ...(late ? { late: true, session: kept.id } : {}) };
     const heard = await transcribeWho(audio, {
-      who: "piece", own: ownMarks(url.searchParams.get("own"), url.searchParams.get("bone")), phrase: kind === "ambient" && !late ? phraseToHear() : "",
+      who: "piece", ahead: late ? 0 : 0.2, own: ownMarks(url.searchParams.get("own"), url.searchParams.get("bone")), phrase: kind === "ambient" && !late ? phraseToHear() : "",
     });
     // A late piece belongs to the all-day session that was running when it was recorded.
     const id = late ? sessionAt(recorded, list(), named) : named;
     const meeting = load(id);
+    const listening = !late && meeting.kind === "ambient" && !meeting.ended;
     // "Only people I have named", for all-day listening alone: a meeting the wearer chose to record is kept whole.
     const filtering = meeting.kind === "ambient" && namedOnly(url.searchParams.get("known") === "1");
     const parts = filtering ? heard.parts.filter((part) => part.who?.known) : heard.parts;
     const text = parts.map((part) => part.text).join(" ");
+    const asking = listening && Boolean(wake(text, calls.get(id) || null, Date.now(), wakePhrase()).question);
     if (text) {
       // One line for each stretch a voice said; all of them carry the piece's number, in the order spoken.
       const at = recorded || new Date().toISOString();
       const number = Number.isFinite(seq) ? seq : meeting.segments.length;
       const sounds = sharedOut(meeting.kind === "ambient" ? heardOf(url.searchParams, await asWav(audio)) : null, parts);
+      if (heard.music) for (const one of sounds) if (one.sound) one.sound.under = 1;
       const lines = parts.map((part, index) => ({
         seq: number, at, text: part.text, ...spoke(part.who), ...owned(part.own), ...(late ? { late: true } : {}), ...sounds[index], ...(clip ? { clip } : {}),
       }));
@@ -3413,16 +3662,17 @@ const routes = [
       save(meeting);
       if (passed) reopen(id, at, lines);
       if (!late && !media && !meeting.ended && url.searchParams.get("notes") !== "0") {
-        // All-day listening waits for its line, so it reaches the phone with this piece and not the next one.
+        // All-day listening waits for its line, so it reaches the phone with this piece and not the next one. Not when the
+        // wearer asked something in it: the answer does not wait for a line about the talk.
         const pending = noteLater(id);
-        if (meeting.kind === "ambient") await pending;
+        if (meeting.kind === "ambient" && !asking) await pending;
       }
     }
-    if (!late && meeting.kind === "ambient" && !meeting.ended) await called(id, text);
+    if (listening) await called(id, text);
     // What is waiting for the lens or for Reminders stays waiting for a piece that is of the moment.
+    const { pushes, reminders, timers } = late ? { pushes: [], reminders: [], timers: [] } : withTheDay(id, {}, { response, cards: false });
     return {
-      text, segments: meeting.segments.length, note: late ? null : load(id).notes.at(-1) || null,
-      pushes: late ? [] : collect(), reminders: late ? [] : newReminders.splice(0), timers: late ? [] : newTimers.splice(0),
+      text, segments: meeting.segments.length, note: late ? null : load(id).notes.at(-1) || null, pushes, reminders, timers,
       ...(meeting.kind === "ambient" && url.searchParams.get("known") === "1" ? { ignored: filtering && Boolean(heard.text) && !text } : {}),
       ...(late ? { late: true, session: id } : {}),
     };
@@ -3441,7 +3691,7 @@ const routes = [
     if (made.title && fresh.title === "Meeting") fresh.title = made.title;
     fresh.writtenAt = new Date().toISOString();
     save(fresh);
-    await harvest(fresh).catch((error) => console.error("to-dos:", error.message));
+    await harvestSoon(fresh);
     return fresh;
   }],
 
@@ -3449,7 +3699,9 @@ const routes = [
   ["POST", /^\/api\/meetings\/([^/]+)\/media$/, async (request, [id]) => broadcast.correct(id, await json(request))],
 
   // With what was ticked off lately, so that the phone can complete the same in Apple Reminders.
-  ["GET", /^\/api\/todos$/, async () => ({ todos: todos(), done: doneTodos() })],
+  ["GET", /^\/api\/todos$/, async () => ({ todos: todos().map((todo) => ({ ...todo, id: todoId(todo) })), done: doneTodos() })],
+  ["POST", /^\/api\/todos$/, async (request) => ({ todo: writeTodo(await json(request)) })],
+  ["DELETE", /^\/api\/todos\/([0-9a-f]{16})$/, async (_request, [id]) => ({ left: dropTodo(id) })],
 
   // Read a meeting's write-up again for to-dos, for one that was written up before something was fixed.
   ["POST", /^\/api\/meetings\/([^/]+)\/todos$/, async (_request, [id]) => ({ added: await harvest(load(id)) })],
@@ -3545,7 +3797,7 @@ const server = http.createServer(async (request, response) => {
       const match = pattern.exec(url.pathname);
       if (!match) continue;
       if (method !== request.method) continue;
-      return send(response, 200, await handler(request, match.slice(1), url));
+      return send(response, 200, await handler(request, match.slice(1), url, response));
     }
     send(response, 404, { error: "Not found." });
   } catch (error) {
@@ -3560,3 +3812,4 @@ server.requestTimeout = 10 * 60 * 1000;
 server.listen(PORT, "127.0.0.1", () => console.log(`glasses relay on http://127.0.0.1:${PORT}`));
 prune();
 setInterval(prune, 6 * 3600000).unref();
+work.start();

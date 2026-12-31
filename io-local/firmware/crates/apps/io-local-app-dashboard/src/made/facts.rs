@@ -3,6 +3,7 @@
 
 use core::fmt::Write;
 
+use heapless::string::StringView;
 use heapless::{String, Vec};
 use io_local_app_sdk::SystemSnapshot;
 use io_local_layout::{Known, Layout, Piece, Widget, field};
@@ -17,6 +18,10 @@ pub(crate) const WORDS: usize = 240;
 
 /// `text` in the letters the glasses' small font has: accents dropped, other letters left out.
 pub(crate) fn fold<const N: usize>(text: &str, out: &mut String<N>) {
+    fold_into(text, out.as_mut_view());
+}
+
+fn fold_into(text: &str, out: &mut StringView) {
     /// Plain letters for U+00C0 to U+017F, in order. A space is a letter with none.
     const PLAIN: &[u8; 192] = b"AAAAAA CEEEEIIIIDNOOOOO OUUUUY  aaaaaa ceeeeiiiidnooooo ouuuuy yAaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGg\
 GgGgHhHhIiIiIiIiIi  JjKk LlLlLl  LlNnNnNn   OoOoOo  RrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZz ";

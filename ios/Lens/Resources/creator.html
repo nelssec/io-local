@@ -169,10 +169,10 @@ canvas.thumb{width:108px;height:44px;border-radius:6px;background:#000;flex:none
 // and the one check both go through. FORMAT.md says the same in words. No dependencies: the creator
 // page has this file inside it, and the tests run it in Node.
 
-const VERSION = 2;
-/// What version 2 brought: the music widget and the fields about music. Without them a layout is
-/// written as version 1, which older glasses take as well.
-const newer = (id, kind) => (kind ? id >= 18 : id >= 120);
+const VERSION = 3;
+/// The version that brought a kind of widget or a field: 2 the music, 3 the data cards. A layout is
+/// written as the lowest that has all of it, which older glasses take as well.
+const since = (id, kind) => (id >= (kind ? 19 : 130) ? 3 : id >= (kind ? 18 : 120) ? 2 : 1);
 const SCREEN = { w: 540, h: 220 };
 /// Where a widget may be. The display is dim and soft outside it.
 const SAFE = { l: 56, t: 12, r: 484, b: 212 };
@@ -206,6 +206,9 @@ const FIELDS = {
   "notification.app": [93, "text"], "notification.from": [94, "text"], "notification.age": [95, "text"], "notification.age_min": [96, "number"],
   "live.all": [110, "live"], "live.agents": [111, "live"],
   "music.title": [120, "text"], "music.artist": [121, "text"], "music.state": [122, "text"], "music.app": [123, "text"], "music.playing": [124, "flag"], "music.album": [125, "text"],
+  // The data cards set up in Lens: a label and a value the phone fetched. The file and the glasses know
+  // only which of the three it is, never where the value is from. Only for the widget `data`.
+  "data.1": [130, "data"], "data.2": [131, "data"], "data.3": [132, "data"],
 };
 /// The icons, by the glasses' own numbers plus one. `sky` is the weather's icon, whatever it is.
 const ICONS = { sun: 1, moon: 2, partly: 3, cloud: 4, rain: 5, snow: 6, calendar: 7, timer: 8, bell: 9, mic: 10, pause: 11, battery: 12, linklost: 13, todo: 14, spark: 15, left: 16, right: 17, sky: 64 };
@@ -238,6 +241,7 @@ const KINDS = {
   weather: { id: 15, w: 64, h: 24, props: { words: yes, tier, align } },
   notes: { id: 16, w: 160, h: (w) => LINE[w.size] * (w.rows + (w.show_text ? 1 : 0)), props: { ...rows(3, 5), size, show_text: yes, skip_next: yes, within: { int: [0, 255], default: 0 }, tier, press: { oneOf: ["item"], default: null } } },
   music: { id: 18, w: 160, h: (w) => LINE[w.size] * w.lines, props: { size, lines: { int: [1, 2], default: 2 }, player: yes, tier, press: { oneOf: ["item"], default: null } } },
+  data: { id: 19, w: 96, h: (w) => 20 + LINE[w.size], props: { field: { field: ["data"], needed: true }, size, tier } },
   note: { id: 17, w: 160, h: 52, props: { show_text: yes, within: { int: [0, 255], default: 0 }, tier, press: { oneOf: ["item"], default: null } } },
 };
 const FLAGS = { date: 1, words: 2, skip_next: 4, show_text: 8, player: 16 };
@@ -306,7 +310,7 @@ function parseCondition(text) {
     const m = /^([a-z._]+) +(?:(<=|>=|>|==) *(\d{1,5})|(missing|present))$/.exec(t);
     if (!m || !own(FIELDS, m[1])) throw Error(`"${t.slice(0, 40)}" is not a test`);
     const type = FIELDS[m[1]][1];
-    if (type === "list" || type === "live" || (m[2] && !["number", "time", "flag"].includes(type))) throw Error(`"${m[1]}" cannot be tested so`);
+    if (type === "list" || type === "live" || type === "data" || (m[2] && !["number", "time", "flag"].includes(type))) throw Error(`"${m[1]}" cannot be tested so`);
     const value = m[2] ? Number(m[3]) : 0;
     if (value > 65535) throw Error("the number is too large");
     return { field: m[1], op: m[2] || m[4], value };
@@ -421,8 +425,8 @@ function normalize(doc) {
   }
   const fields = (text) => parseTemplate(text).flatMap((p) => p.field ?? []);
   const asks = [...Object.values(pages).flat().flatMap((w) => (w.text ? fields(w.text) : [])), ...Object.values(when).flatMap((c) => parseCondition(c).map((t) => t.field))];
-  const isNew = Object.values(pages).flat().some((w) => newer(KINDS[w.kind].id, true)) || asks.some((f) => newer(FIELDS[f][0]));
-  return { format: isNew ? VERSION : 1, name: doc.name, pages, when };
+  const format = Math.max(1, ...Object.values(pages).flat().map((w) => since(KINDS[w.kind].id, true)), ...asks.map((f) => since(FIELDS[f][0])));
+  return { format, name: doc.name, pages, when };
 }
 
 /// The file's text: a widget a line, so two versions can be compared by eye.
@@ -543,7 +547,7 @@ function unpack(bytes) {
   if (bytes.length > LIMITS.bytes) no("too large");
   if (bytes.length < 32 || bytes[0] !== 0x44 || bytes[1] !== 0x4c) no("not a layout");
   if (bytes[2] < 1 || bytes[2] > VERSION) no("another version");
-  const known = (id, kind) => { if (bytes[2] < 2 && newer(id, kind)) no("something of a later version"); };
+  const known = (id, kind) => { if (bytes[2] < since(id, kind)) no("something of a later version"); };
   const u16 = (at) => bytes[at] | bytes[at + 1] << 8, [pages, widgets, conds, strings] = bytes.subarray(4, 8), textBytes = u16(8);
   if (bytes[3] || bytes[10] || bytes[11]) no("a spare byte is set");
   if (pages < 1 || pages > 3 || widgets > LIMITS.widgets || conds > LIMITS.conditions || strings > LIMITS.strings) no("too many parts");
@@ -785,7 +789,7 @@ const DAYS = [
   { id: "walk", name: "Walking a route", now: hm(9, 41), events: EV, todos: TODOS.slice(0, 2), wx: ["sun", 61, "sunny"], live: [], agents: [], nav: { way: "left", distance: "350 ft", road: "Left onto Old Market St", trip: "0.4 mi, 8 min, there at 9:49" }, bat: 72, card: "", phone: 1 },
   { id: "nowx", name: "No weather", now: hm(9, 41), events: EV.slice(0, 1), todos: TODOS.slice(0, 2), wx: null, live: [], agents: [], bat: 77, card: "", phone: 1 },
   { id: "away", name: "Phone not connected", now: hm(10, 8), events: [], todos: [], wx: null, live: [], agents: [], notes: NOTES.slice(1, 3), unread: 1, bat: 52, card: "", phone: 0 },
-].map((s) => ready({ phoneBat: 73, notes: [], unread: 0, ...(s.wx ? { sunset: hm(18, 31), place: "Springfield" } : {}), ...s }));
+].map((s) => ready({ data: [["Office", "21.4 C"], ["Exchange rate", "1.0842", 1], null], phoneBat: 73, notes: [], unread: 0, ...(s.wx ? { sunset: hm(18, 31), place: "Springfield" } : {}), ...s }));
 /// Works out of a day what the glasses work out for themselves.
 function ready(s) {
   s.date ??= "Tue 14 Oct"; s.left = s.events.filter((e) => e.t > s.now); s.next = s.left[0]; s.wait = s.next ? s.next.t - s.now : Infinity; s.soon = s.wait <= 10;
@@ -798,6 +802,7 @@ function dayFrom(o) {
   return ready({
     id: "mine", name: "My day right now", now: n(o.now, 0, 1439, 0), date: t(o.date, 16) || "Today", phone: 1, bat: n(o.bat, 0, 100), sunset: n(o.sunset, 0, 1439), place: t(o.place, 32) || undefined, rain: /^\d{12}$/.test(o.rain) && /[1-9]/.test(o.rain) ? o.rain : undefined, phoneBat: o.phoneBat == null ? undefined : n(o.phoneBat, 0, 100), card: t(o.card, 240), wx, live: [], agents: l(o.agents, 8).map((a) => ({ title: t(a.title), state: t(a.state, 12) || "working" })),
     events: l(o.events, 6).map((e) => ({ t: n(e.t, 0, 1439, 0), end: n(e.end, 0, 1439, 0), title: t(e.title) })).sort((a, b) => a.t - b.t), todos: l(o.todos, 12).map((q) => ({ title: t(q.title), due: t(q.due, 16), late: q.late ? 1 : 0 })),
+    data: [0, 1, 2].map((i) => { const c = Array.isArray(o.data) ? o.data[i] : null; return c && typeof c === "object" ? [t(c.label, 16), t(c.value, 20), c.old ? 1 : 0] : null; }),
     rem: o.rem && typeof o.rem === "object" ? { title: t(o.rem.title), due: t(o.rem.due, 16), late: o.rem.late ? 1 : 0 } : undefined,
   });
 }
@@ -922,6 +927,11 @@ function drawWidget(g, w, s, ui, hot) {
       if (app) g.text(app, R, last, 16, TEXT, "right"); const [t, cut] = g.cut(one && m.artist ? `${m.title} - ${m.artist}` : m.title, w.size, one ? room : bw - 24); r.cut = cut; g.text(t, x0 + 24, y0, w.size, tone);
       if (!one) g.text(g.cut(m.artist, 16, room)[0], x0 + 24, last, 16, small); if (w.press) r.rows.push({ y0: y0 - 2, y1: y0 + bh + 2, title: m.title, act: "open" }); break;
     }
+    case "data": {
+      // The label, a small clock at the right when the value is old, and the value under it.
+      const c = s.data?.[FIELDS[w.field][0] - 130], [label, value, old] = c ?? [`Data card ${w.field.slice(5)}`, "Set up in Lens", 0]; const [a, c1] = g.cut(label, 16, bw - (old ? 18 : 0)), [b, c2] = g.cut(value || "No value yet", w.size, bw);
+      g.text(a, x0, y0, 16, small); if (old) { const x = R - 6, y = y0 + 10; g.arc(x, y, 5, 0, 360, 1.6, TEXT); g.poly([[x, y - 3], [x, y], [x + 2.4, y]], 1.4, TEXT); } g.text(b, x0, y0 + 20, w.size, w.size === 16 ? small : l); r.cut = c1 || c2; break;
+    }
     case "live": (w.from === "live.agents" ? s.live.filter((q) => q.agent) : s.live).slice(0, w.rows).forEach((q, i) => { const y = y0 + i * 20, tone = q.agent && hot ? PEAK : Math.max(TONE[w.tier], TEXT); g.icon(q.icon, x0 + 8, y + 10, 16, tone); const [t, cut] = g.cut(q.words, 16, bw - 22); if (cut) r.cut = true; g.text(t, x0 + 22, y, 16, tone); if (w.press) r.rows.push({ y0: y - 1, y1: y + 21, title: q.words, act: "open" }); }); break;
     case "dayline": {
       if (!s.phone) break; const X = (m) => Math.round(x0 + (bw - 1) * Math.min(1, Math.max(0, (m - 420) / 840))), y = y0 + 13, n = X(s.now);
@@ -963,21 +973,21 @@ const crownRows = (rec) => rec.flatMap((r) => r.rows.map((q) => ({ ...q, w: r.w 
 
 // ---------------------------------------------------------------- what the editor offers
 const WORDS = { "{date}": "Date", "{next.title}": "Next event: title", "{next.start}": "Next event: time", "{next.due}": "Next event: time, or minutes left", "{next.start} {next.title}": "Next event: time and title", "then {then.start} {then.title}": "The event after that", "{reminder}": "Next reminder", "{todos.line}": "How many to-dos", "{sky}": "Weather in words", "{agent.needs}": "Agent that needs me", "{agent.what}": "What the agent asks", "{agents.line}": "Agents at work", "{card}": "Last card", "{notifications.line}": "Notifications: how many are new", "{notification.app} - {notification.from}": "Newest notification: app and sender", "{notification.age}": "Newest notification: how long ago", "{music.title}": "Music: title", "{music.artist}": "Music: artist", "{music.title} - {music.artist}": "Music: title and artist", "{battery}%": "Glasses battery", "{phone.battery}%": "Phone battery", "{nav.road}": "Route: next road", "{nav.trip}": "Route: distance and arrival" };
-const FIELD_NAMES = { time: "Time", date: "Date", weekday: "Day of the week", "next.title": "Next event's title", "next.start": "Next event's time", "next.in_min": "Minutes to the next event", "next.in": "Next event in words", "next.due": "Next event: time or minutes", "next.leave": "When to leave", "then.title": "Later event's title", "then.start": "Later event's time", "events.left": "Events left today", "todos.count": "Number of to-dos", "todos.line": "To-dos in words", reminder: "Reminder", temp: "Temperature", sky: "Weather in words", "rain.in_min": "Minutes to rain", sunset: "Sunset", place: "Town", "agents.waiting": "Agents waiting", "agents.line": "Agents in words", "agent.needs": "Agent that needs me", "agent.what": "What it asks", battery: "Glasses battery", "phone.battery": "Phone battery", "notifications.count": "Notifications kept", "notifications.new": "New notifications", "notifications.line": "New notifications in words", "notification.app": "Newest notification: app", "notification.from": "Newest notification: sender", "notification.age": "Newest notification: how long ago", "notification.age_min": "Minutes since the newest notification", card: "Last card", "nav.distance": "Distance to the turn", "nav.road": "Next road", "nav.trip": "Trip", "timer.in_min": "Timer: minutes left", "timer.name": "Timer: name", "music.title": "Music: title", "music.artist": "Music: artist", "music.album": "Music: album", "music.app": "Music: app that plays", "music.state": "Music: playing or paused", "music.playing": "Music: 1 while it plays", today: "Events and to-dos", agenda: "Events", todos: "To-dos", agents: "Agents", "live.all": "Everything", "live.agents": "Agents only" };
+const FIELD_NAMES = { time: "Time", date: "Date", weekday: "Day of the week", "next.title": "Next event's title", "next.start": "Next event's time", "next.in_min": "Minutes to the next event", "next.in": "Next event in words", "next.due": "Next event: time or minutes", "next.leave": "When to leave", "then.title": "Later event's title", "then.start": "Later event's time", "events.left": "Events left today", "todos.count": "Number of to-dos", "todos.line": "To-dos in words", reminder: "Reminder", temp: "Temperature", sky: "Weather in words", "rain.in_min": "Minutes to rain", sunset: "Sunset", place: "Town", "agents.waiting": "Agents waiting", "agents.line": "Agents in words", "agent.needs": "Agent that needs me", "agent.what": "What it asks", battery: "Glasses battery", "phone.battery": "Phone battery", "notifications.count": "Notifications kept", "notifications.new": "New notifications", "notifications.line": "New notifications in words", "notification.app": "Newest notification: app", "notification.from": "Newest notification: sender", "notification.age": "Newest notification: how long ago", "notification.age_min": "Minutes since the newest notification", card: "Last card", "nav.distance": "Distance to the turn", "nav.road": "Next road", "nav.trip": "Trip", "timer.in_min": "Timer: minutes left", "timer.name": "Timer: name", "music.title": "Music: title", "music.artist": "Music: artist", "music.album": "Music: album", "music.app": "Music: app that plays", "music.state": "Music: playing or paused", "music.playing": "Music: 1 while it plays", today: "Events and to-dos", agenda: "Events", todos: "To-dos", agents: "Agents", "data.1": "Data card 1", "data.2": "Data card 2", "data.3": "Data card 3", "live.all": "Everything", "live.agents": "Agents only" };
 const SHOW = { soon: "An event is 10 minutes away or less", far: "The next event is further away than that", event: "An event is left today", noevent: "No event is left today", todo: "There are to-dos", agent: "An agent needs me", noagent: "No agent needs me", late: "The reminder is late", route: "A route is running", noroute: "No route is running", notes: "There are notifications", nonotes: "There are no notifications", newnotes: "A notification is new", fresh: "The newest notification is 30 minutes old or less", music: "Something is playing", track: "Something is playing or paused", nomusic: "Nothing is playing or paused", morning: "Before noon", evening: "After 6 in the evening", lowbat: "The battery is under 20%" };
 const PRESS_NAMES = { tick: "Tick off the to-do", item: "Open it", "open:agents": "Open Agents", "open:cards": "Open Cards", "open:reminders": "Open Reminders", "open:agenda": "Open the agenda", "open:navigation": "Open the route", "open:notifications": "Open Notifications" };
 const ICON_NAMES = { sky: "The weather now", sun: "Sun", moon: "Moon", partly: "Partly cloudy", cloud: "Cloud", rain: "Rain", snow: "Snow", calendar: "Calendar", timer: "Timer", bell: "Bell", pause: "Pause", battery: "Battery", todo: "Tick", spark: "Spark", left: "Arrow left", right: "Arrow right" };
-const KIND_NAMES = { text: "Text", clock: "Clock", number: "Large number", countdown: "Countdown", icon: "Icon", line: "Line", bar: "Bar", ring: "Ring", list: "List", live: "Happening now", dayline: "Day line", rain: "Rain in the next hour", turn: "Next turn", focus: "Next event", weather: "Weather", music: "Now playing", notes: "Notification rows", note: "Newest notification" };
+const KIND_NAMES = { text: "Text", clock: "Clock", number: "Large number", countdown: "Countdown", icon: "Icon", line: "Line", bar: "Bar", ring: "Ring", list: "List", live: "Happening now", dayline: "Day line", rain: "Rain in the next hour", turn: "Next turn", focus: "Next event", weather: "Weather", music: "Now playing", data: "Data card", notes: "Notification rows", note: "Newest notification" };
 const mk = (kind, box, o = {}) => ({ id: 0, ...filled({ kind, box, ...o }), when: null });
 const PALETTE = [
   ["Time", [["Clock", "clock", [120, 40]], ["Clock and date", "clock", [188, 24], { date: true }], ["Date", "text", [104, 24], { text: "{date}", tier: "quiet" }], ["Day line", "dayline", [428, 44]]]],
   ["Your day", [["Next event", "focus", [264, 52]], ["Countdown", "countdown", [168, 56], { field: "next.in_min", far: "next.start" }], ["Events", "list", [428, 72], { from: "agenda", rows: 3 }], ["Agenda with times", "list", [428, 96], { from: "agenda", rows: 4, style: "times" }], ["To-dos", "list", [428, 72], { from: "todos", rows: 3, press: "tick" }], ["Events and to-dos", "list", [428, 96], { from: "today", rows: 4, press: "tick" }], ["Reminder", "text", [264, 24], { text: "{reminder}", icon: "bell" }]]],
   ["Notifications", [["Newest notification", "note", [428, 52], { press: "item" }], ["Notification rows", "notes", [428, 72], { rows: 3, press: "item" }], ["How many are new", "text", [90, 20], { text: "{notifications.line}", size: 16, icon: "bell" }]]],
-  ["Around you", [["Weather", "weather", [160, 24], { words: true }], ["Rain", "rain", [168, 40]], ["Now playing", "music", [300, 48], { press: "item" }], ["Now playing, one line", "music", [428, 24], { lines: 1, press: "item" }], ["Happening now", "live", [152, 60], { from: "live.all", rows: 3 }], ["Agents", "list", [428, 72], { from: "agents", rows: 3, press: "item" }], ["Next turn", "turn", [280, 88]], ["Last card", "text", [428, 48], { text: "{card}", lines: 2 }], ["Battery", "text", [72, 20], { text: "{battery}%", size: 16, icon: "battery" }], ["Battery ring", "ring", [64, 64], { field: "battery" }], ["Battery bar", "bar", [120, 8], { field: "battery" }]]],
+  ["Around you", [["Weather", "weather", [160, 24], { words: true }], ["Rain", "rain", [168, 40]], ["Now playing", "music", [300, 48], { press: "item" }], ["Now playing, one line", "music", [428, 24], { lines: 1, press: "item" }], ["Happening now", "live", [152, 60], { from: "live.all", rows: 3 }], ["Agents", "list", [428, 72], { from: "agents", rows: 3, press: "item" }], ["Next turn", "turn", [280, 88]], ["Last card", "text", [428, 48], { text: "{card}", lines: 2 }], ["Data card", "data", [200, 44], { field: "data.1" }], ["Battery", "text", [72, 20], { text: "{battery}%", size: 16, icon: "battery" }], ["Battery ring", "ring", [64, 64], { field: "battery" }], ["Battery bar", "bar", [120, 8], { field: "battery" }]]],
   ["Plain", [["My own words", "text", [160, 24], { text: "Hello" }], ["Line", "line", [428, 2]], ["Icon", "icon", [24, 24], { icon: "bell" }], ["Large number", "number", [120, 40], { field: "temp" }]]],
 ];
 const PAGES = { left: "Left", home: "Home", right: "Right" }, LEFT = SAFE.l, FULL = SAFE.r - SAFE.l;
-const nameOf = (w) => (w.kind === "text" ? WORDS[w.text] ?? `"${w.text}"` : w.kind === "list" ? FIELD_NAMES[w.from] : w.kind === "clock" && w.date ? "Clock and date" : ["ring", "bar", "number"].includes(w.kind) ? `${KIND_NAMES[w.kind]}: ${FIELD_NAMES[w.field].toLowerCase()}` : KIND_NAMES[w.kind]);
+const nameOf = (w) => (w.kind === "text" ? WORDS[w.text] ?? `"${w.text}"` : w.kind === "list" ? FIELD_NAMES[w.from] : w.kind === "data" ? FIELD_NAMES[w.field] : w.kind === "clock" && w.date ? "Clock and date" : ["ring", "bar", "number"].includes(w.kind) ? `${KIND_NAMES[w.kind]}: ${FIELD_NAMES[w.field].toLowerCase()}` : KIND_NAMES[w.kind]);
 
 // ---------------------------------------------------------------- state, undo, file
 // In here a widget has every property, an `id`, and in `when` the condition itself, not its name.
@@ -1229,6 +1239,7 @@ function inspector() {
   if (props.show_text) { tick("show_text", "Hide the text, show only the app and sender", !w.show_text, (on) => set("show_text", !on)); box.append(el("p", { class: "note", id: "why" }, "Leave this on if somebody else may see your glasses or your phone's screen.")); }
   if (props.player) tick("player", "Show which app plays");
   if (w.kind === "music") box.append(el("p", { class: "note" }, "What your iPhone plays, from any app. The iPhone tells the glasses itself, and may ask first whether to pair with them. Opening it gives play, pause and next with the crown."));
+  if (w.kind === "data") { box.append(el("p", { class: "note" }, "One value your phone fetches from an address you allow, every 5 minutes at most. The address stays in Lens. It is not in this dashboard, so a shared file does not have it.")); if (lens) box.append(row("", el("button", { onclick: () => ask({ do: "data", card: FIELDS[w.field][0] - 129 }).catch((e) => tell("Could not open it", words(e))) }, "Set up this card"))); else box.append(el("p", { class: "note" }, "Set it up in Lens.")); }
   if (w.kind === "notes") tick("skip_next", "Leave out the newest one");
   if (props.within) box.append(row("Not older than", num("Not older than", w.within, 0, 255, (v) => (w.within = v)), el("span", { class: "note" }, w.within ? "minutes" : "minutes. 0: any age")));
   if (props.date) tick("date", "Date beside it"); if (props.words) tick("words", w.kind === "focus" ? "Its time in words, not numerals" : "Words when there is room"); if (props.far) tick("far", "The time while it is far off", w.far, (on) => set("far", on ? "next.start" : null));

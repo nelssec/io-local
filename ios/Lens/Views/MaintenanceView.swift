@@ -33,6 +33,9 @@ struct MaintenanceView: View {
     @State private var held: HeldRecord.State?
     @State private var heldSeen: HeldRecord.Seen?
     @State private var heldNote: String?
+    @State private var recordArea: RecordArea.Seen?
+    @State private var recordAreaNote: String?
+    @State private var recordAreaBusy = false
     @State private var ownVoice: WearerMark.State?
     @State private var ownVoiceNote: String?
     @State private var ownVoiceBusy = false
@@ -446,6 +449,20 @@ struct MaintenanceView: View {
             } footer: {
                 Text("Ship mode is each battery cutting itself off, for when the glasses are empty, so that it is not drained further; only a charger brings them back, and they then start as from cold. It is not switched on for an empty battery yet. This tries it once with the charger connected, where it cannot leave the glasses dead, and is taken up within ten seconds while Lens is listening.")
             }
+
+            Section {
+                Button(RecordArea.title) { lookAtRecordArea() }
+                    .disabled(recordAreaBusy || !link.connected)
+                if let recordArea {
+                    Text(recordArea.meaning)
+                    Text(recordArea.rows.joined(separator: "\n")).font(.footnote.monospaced()).foregroundStyle(Theme.dim)
+                }
+                if let recordAreaNote {
+                    Text(recordAreaNote).font(.footnote).foregroundStyle(.orange)
+                }
+            } footer: {
+                Text(RecordArea.explained)
+            }
         }
         .onBackdrop()
         .navigationTitle("Maintenance")
@@ -453,6 +470,15 @@ struct MaintenanceView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await check() }
         .onChange(of: link.firmware) { _, _ in settle() }
+    }
+
+    private func lookAtRecordArea() {
+        recordAreaBusy = true
+        (recordArea, recordAreaNote) = (nil, nil)
+        Task {
+            defer { recordAreaBusy = false }
+            do { recordArea = try await link.recordArea() } catch { recordAreaNote = error.localizedDescription }
+        }
     }
 
     /// GitHub is asked for firmware only at this press, as long as this Lens brings its own.

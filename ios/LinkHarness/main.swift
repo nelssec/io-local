@@ -97,6 +97,7 @@ actor FakeDesktop: GlassesBackend {
     /// Moments marked on the glasses that got here.
     var marks: [(id: String, at: Date)] = []
     var marksFail = false
+    var dataCards: DataCards.Wire?
     func setAsking(_ pane: String, _ needs: AgentNeeds?) { asking[pane] = needs }
     func setRefusal(_ text: String?) { refusal = text }
 
@@ -116,13 +117,25 @@ actor FakeDesktop: GlassesBackend {
         (1...70).map { "\(pane) line \($0)" }.joined(separator: "\n") + "\n\u{2502} a long line " + String(repeating: "word ", count: 20)
     }
     func agentPrompt(pane: String, text: String) async throws { calls.append("prompt:\(pane):\(text)") }
-    func ask(_ question: String) async throws -> String {
+    /// The conversation that came with the last question, what is answered, and what is said instead of an answer.
+    var turns: [AskTurn] = []
+    var answer = "Two things: standup at 10 and the roadmap review at 4."
+    var askFails: String?
+    /// The question is taken and nothing comes of it.
+    var mute = false
+    func setAnswer(_ text: String, fails: String? = nil, mute: Bool = false) { (answer, askFails, self.mute) = (text, fails, mute) }
+    func ask(_ question: String, after turns: [AskTurn]) async throws -> String {
         calls.append("ask:\(question)")
-        return "Two things: standup at 10 and the roadmap review at 4."
+        self.turns = turns
+        if mute { try await Task.sleep(for: .seconds(60)) }
+        if let askFails { throw RNLink.Failure(askFails) }
+        return answer
     }
 }
 
 extension FakeDesktop {
+    func set(cards: DataCards.Wire?) { dataCards = cards }
+    func cards() async -> DataCards.Wire? { dataCards }
     func setMarksFail(_ value: Bool) { marksFail = value }
     func mark(id: String, at: Date) async throws {
         if marksFail { throw RNLink.Failure("The disk is full.") }
@@ -132,7 +145,7 @@ extension FakeDesktop {
 
 actor FakeMicrophone: GlassesVoice {
     private var waiting: CheckedContinuation<String, any Error>?
-    private var line: (@Sendable (String, String) -> Void)?
+    private var line: (@Sendable (TranslatedLine) -> Void)?
     var said = ""
     var refuses = false
 
@@ -140,15 +153,36 @@ actor FakeMicrophone: GlassesVoice {
     func setRefuses(_ value: Bool) { refuses = value }
     var listening: Bool { waiting != nil }
     var translatingNow: Bool { line != nil }
+    /// Whether all-day listening is on and the glasses' microphone open.
+    var hears = false
+    func setHears(_ value: Bool) { hears = value }
+    func listens() -> Bool { hears }
+    /// How often it was asked to listen; and the glasses' microphone does not open by itself.
+    var begun = 0
+    var slow = false
+    func setSlow(_ value: Bool) { slow = value }
+    private var told: (@Sendable (Hearing) -> Void)?
 
-    func listen() async throws -> String {
-        if refuses { throw RNLink.Failure("Open Lens on your phone to use its microphone.") }
+    func listen(_ told: @escaping @Sendable (Hearing) -> Void) async throws -> String {
+        begun += 1
+        if refuses { throw SpokenPrompt.closed(nil) }
+        // As in Lens: there is one microphone.
+        if line != nil || waiting != nil { throw RNLink.Failure("The microphone is taken.") }
+        self.told = told
+        if !slow { told(.open) }
         return try await withCheckedThrowingContinuation { waiting = $0 }
+    }
+    func open() { told?(.open) }
+    /// Eight seconds in which nobody says anything.
+    func nobody() {
+        waiting?.resume(throwing: SpokenPrompt.Nobody())
+        waiting = nil
     }
     /// The speaker pauses: listening ends by itself.
     func pause() { stopNow() }
     func stop() async { stopNow() }
     private func stopNow() {
+        if waiting != nil { told?(.over) }
         waiting?.resume(returning: said)
         waiting = nil
     }
@@ -156,7 +190,7 @@ actor FakeMicrophone: GlassesVoice {
         waiting?.resume(throwing: CancellationError())
         waiting = nil
     }
-    func startTranslating(line: @escaping @Sendable (String, String) -> Void) async throws { self.line = line }
+    func startTranslating(line: @escaping @Sendable (TranslatedLine) -> Void) async throws { self.line = line }
     func stopTranslating() async { line = nil }
     /// As Lens does: note what was asked, and tell the bridge when the pause now ends.
     var pauses: [Int] = []
@@ -166,10 +200,18 @@ actor FakeMicrophone: GlassesVoice {
         pauses.append(minutes)
         paused?(minutes)
     }
-    func hear(_ heard: String, _ english: String) { line?(heard, english) }
+    func hear(_ heard: String, _ english: String) { line?(TranslatedLine(heard: heard, english: english)) }
+    func show(_ next: TranslatedLine?) { if let next { line?(next) } }
 }
 
 struct Failed: Error { let message: String }
+
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = false
+    func set() { lock.withLock { on = true } }
+    var isSet: Bool { lock.withLock { on } }
+}
 
 /// What Lens wrote in the phone's log.
 final class Notes: @unchecked Sendable {
@@ -191,8 +233,10 @@ let desktop = FakeDesktop()
 let microphone = FakeMicrophone()
 let phone = Data([0x02, 0x00, 0x00, 0x00, 0x00, 0x02])
 let session = GlassesSession(transport: responder, phone: phone, timeout: .seconds(5))
+let talk = AskTalk()
 let bridge = GlassesBridge(session: session, backend: desktop, voice: microphone, noteTime: .milliseconds(400), sendAfter: nil,
-                           answerSettle: .milliseconds(300))
+                           answerSettle: .milliseconds(300), talk: talk, talkAfter: .milliseconds(700), answerTime: .seconds(3), mapPage: { mapPages.add(["left", "open", "press", "driving", "end", "go"][$0] + ($1 > 1 ? " look \($1)" : "")) },
+                           findPlaces: { wanted in NearText.list(wanted, [("Shell", 640), ("Chevron Broadway and Main", 1900), ("Costco Gas", 5200)], imperial: true) })
 var passed = 0
 
 func log(_ text: String) { FileHandle.standardError.write(Data((text + "\n").utf8)) }
@@ -318,8 +362,8 @@ await test("signs in, sets the clock and fills the dashboard") {
 }
 
 await test("Agents is in the glasses' menu once the relay says that it has them, and not while the menu is open") {
-    let without = "Navigation,Apps,Teleprompter,Settings,Dashboard,To-dos,Live,Day"
-    let with = "Navigation,Apps,Teleprompter,Settings,Dashboard,To-dos,Live,Agents,Day"
+    let without = "Navigation,Apps,Teleprompter,Settings,Ask,Dashboard,To-dos,Live,Translate,Day"
+    let with = "Navigation,Apps,Teleprompter,Settings,Ask,Dashboard,To-dos,Live,Translate,Agents,Day"
     func menu(_ row: String, _ what: String) async throws {
         try await shows(what) { $0[0].contains(" menu=\(row) on=Dashboard") }
     }
@@ -454,9 +498,9 @@ await test("a spoken question is sent without a second press, unless the crown i
     await wearer("press")
     try await shows("listening") { $0[1] == "SPEAK - ASK" }
     await microphone.pause()
-    try await shows("notice") { $0.contains("And the day after?") && $0.last == "Sending in a moment - turn to cancel" }
+    try await shows("notice") { $0.contains("And the day after?") && $0.last == "Turn: discard" }
     try await called("sent by itself", ["ask:And the day after?"])
-    try await shows("answer") { $0.count >= 4 && $0[2] == "And the day after?" && $0.last != "Sending in a moment - turn to cancel" }
+    try await shows("answer") { $0[2] == "And the day after?" && $0.contains("Two things: standup at 10 and the roadmap review at 4.") }
 
     await microphone.setSaid("Never mind this one.")
     await wearer("press")
@@ -464,19 +508,22 @@ await test("a spoken question is sent without a second press, unless the crown i
     await microphone.pause()
     try await shows("draft") { $0.contains("Never mind this one.") }
     await wearer("down")
-    try await shows("cancelled") { !$0.contains("Never mind this one.") && $0.last != "Sending in a moment - turn to cancel" }
+    try await shows("cancelled") { !$0.contains("Never mind this one.") && $0.last != "Turn: discard" }
     try await Task.sleep(for: .milliseconds(1200))
     try await called("nothing sent", [])
     await bridge.setSendAfter(nil)
 }
 
-await test("when the phone cannot listen the glasses say why") {
+await test("when nothing can be heard the glasses say why") {
     await microphone.setRefuses(true)
     await wearer("press")
-    try await shows("reason") { $0.last == "Open Lens on your phone to use its microphone." }
+    try await shows("reason") { $0.contains("The glasses' microphone did not start. Press to try again.") }
     try await shows("not stuck listening") { $0[1] == "ASK" }
     await microphone.setRefuses(false)
 }
+
+await askPageTests()
+await livePageTests()
 
 await test("translation is switched on and off from the glasses") {
     // Out of Ask: one turn asks, the second leaves.
@@ -488,6 +535,19 @@ await test("translation is switched on and off from the glasses") {
     try await shows("on") { $0[1] == "TRANSLATE - listening" }
     await microphone.hear("Wo ist der Bahnhof?", "Where is the station?")
     try await shows("line") { Array($0[2...3]) == ["Where is the station?", "Wo ist der Bahnhof?"] }
+    // The next sentence shows beneath while it is being said, the last translation staying to be read; then its own
+    // comes above. Neither line moves.
+    var page = LivePage()
+    await microphone.show(page.words("Und wann", of: 2, whole: false))
+    try await shows("being said") { Array($0[2...4]) == ["Where is the station?", "", "Und wann"] }
+    await microphone.show(page.words("Und wann f\u{E4}hrt der Zug?", of: 2, whole: true))
+    try await shows("said") { Array($0[2...4]) == ["Where is the station?", "", "Und wann f\u{E4}hrt der Zug?"] }
+    let arrived = Flag()
+    var last = page.finish(heard: "Und wann f\u{E4}hrt der Zug?", english: "And when does the train go?", of: 2)
+    last?.onGlasses = { arrived.set() }
+    await microphone.show(last)
+    try await shows("translated") { Array($0[2...4]) == ["And when does the train go?", "", "Und wann f\u{E4}hrt der Zug?"] }
+    try expect(arrived.isSet, "not told that the glasses have it")
     // A jolt the glasses take for a tap on the temple asks to stop too, so one ask is not enough.
     await wearer("press")
     try await Task.sleep(for: .milliseconds(300))
@@ -514,14 +574,16 @@ await test("a desktop that cannot be reached is reported on the glasses") {
 
 await test("settings change only what Lens owns, and firmware and battery can be read") {
     var settings = try await session.readSettings()
-    try expect(settings.count == 13, "settings length \(settings.count)")
+    try expect(settings.count == 14, "settings length \(settings.count)")
     let before = settings
     settings[settings.startIndex + 8] = 35
     settings[settings.startIndex + 10] = 0
+    // Automatic brightness off.
+    settings[settings.startIndex + 13] = 1
     let after = try await session.writeSettings(settings)
     try expect(after == settings, "the glasses reported \(Array(after)) after writing \(Array(settings))")
     try expect(try await session.readSettings() == settings, "read back differs")
-    for index in [2, 3, 4, 5, 6, 7, 9, 11] {
+    for index in [2, 3, 4, 5, 6, 7, 9, 11, 12] {
         try expect(after[after.startIndex + index] == before[before.startIndex + index], "byte \(index) changed")
     }
     let status = try await session.status()
@@ -568,6 +630,9 @@ await test("a running route reaches the glasses whole, follows the car, and is t
     bridge.post(.nav(.off))
     try await shows("back to the dashboard") { !$0[0].contains("Driving") }
 }
+
+await idleMapTests()
+await navMoreTests()
 
 await test("today's meetings, the rain and sunset reach the glasses in their own clock's terms") {
     // The glasses' clock is set from this machine's, as it is from the phone's. Again here: the stand-in's own
@@ -1093,6 +1158,46 @@ await test("what the glasses do not take is left out for good, and the link goes
     try await session.put(.status, "")
 }
 
+await test("with no relay the glasses still have their microphone mark, for as long as Lens listens") {
+    var feed = await desktop.feed
+    let before = feed
+    // What `PhoneDay.glance` gives: nothing of a recording.
+    (feed.recording, feed.ambient, feed.title, feed.started) = (nil, nil, nil, nil)
+    await desktop.setFeed(feed)
+    await wearer("open")
+    try await shows("nothing listens") { !$0[1].contains("LISTENING") && !$0[1].contains("REC") }
+    await microphone.setHears(true)
+    bridge.post(.refresh)
+    try await shows("listening") { $0[1].hasSuffix("LISTENING") }
+    await microphone.setHears(false)
+    bridge.post(.refresh)
+    try await shows("not any more") { !$0[1].contains("LISTENING") }
+    await desktop.setFeed(before)
+    bridge.post(.fetch)
+    try await shows("as before") { $0[1].contains("REC 1") }
+}
+
+await test("Hey Claude: a box that says Listening, the question over Thinking, and the answer in their place") {
+    await wearer("open")
+    bridge.post(.live(kind: .called, text: "Listening..."))
+    try await shows("listening") { $0[0].hasSuffix(" banner=Ask|Listening...") }
+    bridge.post(.live(kind: .asked, text: "how far is the moon?"))
+    try await shows("asked") { $0[0].hasSuffix(" banner=Ask|how far is the moon? / Thinking...") }
+    bridge.post(.live(kind: .card, text: "384,400 km."))
+    try await shows("answered") { $0[0].hasSuffix(" banner=Card|384,400 km.") }
+    await wearer("press")
+    try await shows("put away") { !$0[0].contains("banner=") }
+    // A false alarm: gone by itself. A question of any length is one line on the link.
+    bridge.post(.live(kind: .called, text: "Listening..."))
+    try await shows("listening") { $0[0].contains("banner=Ask|") }
+    await responder.command("T 9000")
+    try await shows("gone") { !$0[0].contains("banner=") }
+    bridge.post(.live(kind: .asked, text: String(repeating: "how far ", count: 40)))
+    try await shows("cut, and still thinking") { $0[0].contains("banner=Ask|how far") && $0[0].hasSuffix(" / Thinking...") }
+    await wearer("press")
+    try await shows("put away") { !$0[0].contains("banner=") }
+}
+
 await test("a relay that is away is reported once, and the top line says listening only while nothing is lost") {
     var feed = await desktop.feed
     let before = feed
@@ -1513,6 +1618,26 @@ struct FlakyDesk: BackupDesk {
 
 await phoneBackupTests(session)
 
+await test("the look at the record area: one reading question, and only a whole answer about all sixteen places counts") {
+    try expect(RecordArea.ask.k == 22 && RecordArea.ask.j == #"{"d":0,"o":13893632,"n":16}"#, "asks \(RecordArea.ask.k) \(RecordArea.ask.j)")
+    func answer(_ data: Data, kind: Int = 22, ok: Int = 1, at: Int = 13_893_632, n: Int = 16, sum: UInt32? = nil) -> GlassesBackup.Answer {
+        GlassesBackup.Answer(kind: kind, json: Data(#"{"ok":\#(ok),"d":0,"o":\#(at),"n":\#(n),"c":\#(sum ?? HostedZip.crc32([UInt8](data)))}"#.utf8), data: data)
+    }
+    let blank = Data(repeating: 1, count: 16)
+    var used = blank
+    used[4] = 0
+    guard let empty = RecordArea.seen(answer(blank)), let one = RecordArea.seen(answer(used)) else { throw Failed(message: "a good answer was not read") }
+    try expect(empty.full == 0 && empty.rows.count == 16 && empty.rows.allSatisfy { $0.hasSuffix(": empty") } && empty.meaning.hasPrefix("All 16"), "\(empty)")
+    try expect(one.full == 1 && one.rows[4] == "0xD44000: not empty" && one.rows[15] == "0xD4F000: empty" && one.meaning.contains("must not use"), "\(one)")
+    try expect(one.line.contains("1111011111111111") && !one.line.contains("\n"), one.line)
+    var odd = blank
+    odd[3] = 7
+    for (what, bad) in [("another kind", answer(blank, kind: 23)), ("a refusal", answer(blank, ok: 0)), ("another place", answer(blank, at: 0)), ("fewer places", answer(blank, n: 15)),
+                        ("fewer bytes", answer(blank.dropLast())), ("a damaged one", answer(used, sum: HostedZip.crc32([UInt8](blank)))), ("no yes or no", answer(odd)), ("no JSON", .init(kind: 22, json: Data(), data: blank))] {
+        try expect(RecordArea.seen(bad) == nil, "\(what) was taken")
+    }
+}
+
 if let address = ProcessInfo.processInfo.environment["LENS_BACKUP_DESK"], let base = URL(string: address) {
     await test("a backup of the glasses' storage reaches the desktop whole, through a dropped link and a desktop that goes away") {
         let troubles = Troubles()
@@ -1560,6 +1685,11 @@ if let address = ProcessInfo.processInfo.environment["LENS_BACKUP_DESK"], let ba
         let taken = try JSONDecoder().decode([String: Int].self, from: await ask("api/glasses-log", log))
         try expect(log.count == 15000 && taken["bytes"] == log.count, "read \(log.count) bytes, the desktop took \(taken)")
         try expect(!(try await wanted()), "still wanted after it came")
+    }
+
+    await test("the glasses' own answer about the record area is read, and the made-up glasses have nothing there") {
+        let seen = try await RecordArea.look(session)
+        try expect(seen.empty == Array(repeating: true, count: 16), seen.line)
     }
 
     await test("glasses that do not answer storage questions end the backup with a reason, not a wait") {
@@ -1766,17 +1896,52 @@ await test("the glasses' own settings are read, set one at a time and read back,
         let back = try await session.ownSettings()
         try expect(answer == expected && back == expected, "after \(change): \(answer), then \(back)")
     }
+    // How the eyes are lined up goes with them, no further than there is room, and other changes leave it.
+    try expect(first.eyes == .init(), "the eyes as they come: \(String(describing: first.eyes))")
+    for eyes in [OwnSettings.Eyes(left: 3, right: -8, closer: 1), .init(left: 90, right: 0, closer: -90)] {
+        expected = expected.with(.eyes(eyes))
+        try expect(try await session.ownSettings(.eyes(eyes)) == expected, "\(eyes)")
+    }
+    try expect(expected.eyes == .init(left: 8, right: 0, closer: -8), "\(String(describing: expected.eyes))")
+    try expect(try await session.ownSettings(.crown(0)) == expected, "another change moved the eyes")
     // What Lens puts back at a connection is another record, and leaves these alone.
     _ = try await session.writeSettings(try await session.readSettings())
     try expect(try await session.ownSettings() == expected, "the settings record changed them")
 
-    // Changed on the glasses: the app menu, one step back from the Dashboard (Settings), the third row, a press.
-    await wearer("home", "press", "up", "press", "down", "down", "press")
+    // Changed on the glasses: the app menu, two steps back from the Dashboard (Settings), the third row, a press.
+    await wearer("home", "press", "up", "up", "press", "down", "down", "press")
     expected.lookAround = true
     try expect(try await session.ownSettings() == expected, "not what the wearer chose: \(try await session.ownSettings())")
-    for change in [OwnSettings.Change.fullMotion(true), .crown(1), .holdToOpen(false), .extraMemory(true)] { _ = try await session.ownSettings(change) }
+    for change in [OwnSettings.Change.fullMotion(true), .crown(1), .holdToOpen(false), .extraMemory(true), .eyes(.init())] { _ = try await session.ownSettings(change) }
     try expect(try await session.ownSettings() == first, "not put back")
     await wearer("home")
+}
+
+await test("a brightness chosen on the glasses is told to the phone unasked, and Auto is its end") {
+    var settings = [UInt8](try await session.readSettings())
+    let first = Data(settings)
+    settings[4] = 240
+    _ = try await session.writeSettings(Data(settings))
+    let news = Task { () -> [UInt8] in
+        var levels: [UInt8] = []
+        for await raw in session.settingsNews {
+            // Not what an earlier test changed.
+            let level = [UInt8](raw)[4]
+            if !levels.isEmpty || level == 255 { levels.append(level) }
+            if levels.count == 3 { break }
+        }
+        return levels
+    }
+    // Settings opens on the row last chosen, the third (the test before). From there to the first, opened,
+    // and two steps up: the brightest, then Auto; and one down.
+    await wearer("home", "press", "up", "up", "press", "up", "up", "press", "down", "down", "up")
+    // What never comes is a failure, not a wait without end.
+    let limit = Task { try await Task.sleep(for: .seconds(5)); news.cancel() }
+    let levels = await news.value
+    limit.cancel()
+    try expect(levels == [255, 210, 195], "\(levels)")
+    _ = try await session.writeSettings(first)
+    await wearer("press", "home")
 }
 
 await test("glasses without their own settings on the link do not answer, and Lens hides the section") {
@@ -1792,6 +1957,10 @@ await test("glasses without their own settings on the link do not answer, and Le
         shown.unknown()
     }
     try expect(!shown.offered(connected: true) && !shown.offered(connected: false), "shown for an older firmware")
+    // The firmware before had no eyes to line up; and what is said of them.
+    try expect(OwnSettings(Data([1, 7, 1, 1, 1, 1, 0, 1, 1]))?.eyes == nil, "eyes out of nothing")
+    let said = [0, 2, -3].map { OwnSettings.Eyes.words($0, less: "up", more: "down") }
+    try expect(said == ["0", "2 down", "3 up"], "\(said)")
     // What the glasses say of the extra memory, in words.
     let says = { (on: UInt8, note: UInt8) in OwnSettings(Data([1, 7, 1, 1, 1, 1, 0, on, note])) }
     try expect(says(0, 1)?.memory == .off && says(0, 3)?.memory == .cutShort && says(1, 0)?.memory == .notNow && says(1, 4)?.memory == .testing, "the plain states")
@@ -2123,12 +2292,6 @@ await test("the compass is checked against twenty straight walks, and looking as
 }
 
 await test("on foot the route carries the bearing to walk and the glasses turn their arrow to it; in a car it does not") {
-    // Walking or riding, from the speed alone.
-    var foot = NavMap.OnFoot()
-    try expect(foot.walking(speed: 0, time: 0) && foot.walking(speed: 1.4, time: 10) && foot.walking(speed: -1, time: 11), "standing and walking")
-    try expect(!foot.walking(speed: 3.5, time: 20), "a run or a bicycle")
-    try expect(!foot.walking(speed: 12, time: 30) && !foot.walking(speed: 0, time: 60), "a car, and the car at the lights")
-    try expect(!foot.walking(speed: 1.2, time: 200) && foot.walking(speed: 1.2, time: 211), "on foot again three minutes after the car")
     // The bearing to walk: along the route when on it, back towards it when beside it, round a corner a little early.
     let start = NavMap.Place(lat: 47, lon: -122)
     func place(east: Double, north: Double) -> NavMap.Place {
@@ -2159,6 +2322,12 @@ await test("on foot the route carries the bearing to walk and the glasses turn t
                               then: long, destination: long, imperial: true, walking: 359)
     try expect(fullest.utf8.count <= 240 && fullest.hasSuffix(GlassesWire.separator + "359"), "\(fullest.utf8.count) bytes")
 
+    for bearing in [nil, 359.0] {
+        let full = NavMap.text(toTurn: 99_999_999, instruction: long, remaining: 99_999_999, seconds: 9_999_999, arrival: long,
+                               then: long, destination: long, imperial: true, walking: bearing, travel: "d999 km/h", soon: true)
+        try expect(full.utf8.count <= 240 && full.hasSuffix(GlassesWire.separator + "d999 km/h" + GlassesWire.separator + "1"), "\(full.utf8.count) bytes")
+    }
+
     // The glasses' compass is set up and counts from true north (the stand-in faces north: 11 or 12 true).
     let mine = CompassKept(centre: [-44, -213, 19], radius: 492, forward: [1000, 0, 0])
     let set = try await CompassSetup.send(session, mine.json.dropLast() + ",\"decl\":135,\"trim\":-20}")
@@ -2174,16 +2343,21 @@ await test("on foot the route carries the bearing to walk and the glasses turn t
 
 await alertTests()
 await hostedTests()
+await hostedNoticeTests()
+await hostedFormTests()
+await hostedTailscaleTests()
 await dashboardTests()
 await glassesDashboardTests()
 await prompterTests()
 await mirrorTests()
 await markTests()
+await dataCardTests()
 await relayAddressTests()
 await relayRouteTests()
 await brainModeTests()
 await consentTests()
 await relayCallTests()
+await laterAskTests()
 await pieceTests()
 await dependableTests(session)
 await keptSoundTests()
@@ -2206,6 +2380,8 @@ await test("a new connection tells the glasses again whether there are agents to
 }
 
 running.cancel()
+await todoBoardTests()
 await dayListTests()
+await replyTests()
 log("\(passed) passed")
 exit(0)

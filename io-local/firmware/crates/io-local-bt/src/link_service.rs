@@ -144,7 +144,8 @@ pub enum BleAppEvent {
     /// Companion completed Fast Rust BLE OTA transfer & RAM verification; ready to flash & reboot.
     FastOtaCommitReady { size: u32, crc32: u32 },
     /// Ready-made UTF-8 dashboard value received on APP_UPDATE kind=5. `index`, `count` and `rev`
-    /// place a list row and are zero for a plain field (see [`crate::dashboard_wire`]).
+    /// place a list row and are zero for a plain field, but for `index` where
+    /// [`crate::dashboard_wire::takes_interim`] says so.
     DashboardSync {
         field: u8,
         index: u8,
@@ -1073,6 +1074,7 @@ impl LinkService {
                             _ => None,
                         }
                     }
+                    Some(field) if crate::dashboard_wire::takes_interim(field) => Some((small("interim").unwrap_or(0), 0, 0)),
                     Some(_) => Some((0, 0, 0)),
                     None => None,
                 };
@@ -1586,6 +1588,21 @@ mod tests {
                 value: Vec::from_slice(b"Send the deck\x1fTue 3:00 PM").unwrap(),
             })
         );
+    }
+
+    #[test]
+    fn a_translation_says_how_far_along_it_is_and_no_other_field_does() {
+        let along = |meta: &[u8]| match sync(meta, b"Wo ist") {
+            (Some(BleAppEvent::DashboardSync { index, count: 0, rev: 0, .. }), true) => index,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(along(br#"{"field":"heard","interim":1}"#), 1);
+        assert_eq!(along(br#"{"field":"heard","interim":2}"#), 2);
+        assert_eq!(along(br#"{"field":"translation","interim":1}"#), 1);
+        // An older Lens says nothing of it, and nonsense is taken for nothing.
+        assert_eq!(along(br#"{"field":"heard"}"#), 0);
+        assert_eq!(along(br#"{"field":"heard","interim":300}"#), 0);
+        assert_eq!(along(br#"{"field":"status","interim":1}"#), 0);
     }
 
     #[test]

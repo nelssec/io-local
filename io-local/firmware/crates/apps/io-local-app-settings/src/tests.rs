@@ -270,7 +270,7 @@ fn every_former_tile_has_a_row_and_there_are_three_new_ones() {
         assert!(labels.contains(&tile), "no row for the old tile {tile:?}");
     }
     let new: Vec<&&str> = labels.iter().filter(|label| !FORMER_TILES.contains(label)).collect();
-    assert_eq!(new, [&"Hold to open", &"Motion", &"Factory depth", &"Crown", &"Extra memory", &"Dashboard"]);
+    assert_eq!(new, [&"Hold to open", &"Motion", &"Factory depth", &"Crown", &"Extra memory", &"Dashboard", &"Eye fit"]);
     assert_eq!(labels.len(), SETTINGS_COUNT);
     // The first four are those of the approved mock-up, in its order.
     assert_eq!(labels[..4], ["Brightness", "Focus", "Look Around", "Sensitivity"]);
@@ -383,15 +383,18 @@ fn an_open_value_is_changed_by_the_crown_brightness_and_parallax() {
     rig.input(AppInput::CrownPress);
     assert!(rig.app.is_editing());
     assert_eq!(rig.asked(), None, "opening changes nothing yet");
+    assert!(rig.draw().text("Auto").is_some() && rig.draw().text("Turn: adjust  \u{b7}  press: done").is_some());
     rig.input(AppInput::CrownRotate(2));
-    assert_eq!(rig.asked(), Some(SettingDelta::SetBrightness(240)));
+    assert_eq!(rig.asked(), None, "Auto is the end of it");
+    rig.input(AppInput::CrownRotate(-2));
+    assert_eq!(rig.asked(), Some(SettingDelta::SetBrightness(180)));
     assert_eq!(rig.app.selected_row(), SettingRow::Brightness, "the crown no longer moves rows");
     rig.sys.brightness = 250;
     rig.input(AppInput::CrownRotate(3));
     assert_eq!(rig.asked(), Some(SettingDelta::SetBrightness(255)));
     rig.sys.brightness = 255;
     rig.input(AppInput::CrownRotate(1));
-    assert_eq!(rig.asked(), None, "already at the top");
+    assert_eq!(rig.asked(), Some(SettingDelta::SetBrightness(io_local_app_sdk::BRIGHTNESS_AUTO)), "past the brightest");
     // A second press closes it, and the crown moves rows again.
     rig.input(AppInput::CrownPress);
     assert!(!rig.app.is_editing());
@@ -692,6 +695,8 @@ fn walking_holds_the_rows_but_the_crown_still_steps() {
 #[test]
 fn four_large_rows_with_the_chosen_one_in_brackets_and_its_value_at_the_right() {
     let mut rig = Rig::on(SettingRow::DistancePreset);
+    rig.sys.brightness = 209;
+    rig.tick();
     let frame = rig.draw();
 
     // Four rows in view, 46 px apart; the chosen one second, at peak and a size up.
@@ -702,7 +707,7 @@ fn four_large_rows_with_the_chosen_one_in_brackets_and_its_value_at_the_right() 
     assert!(frame.text("Auto Wake").is_none_or(|(_, y, ..)| y > 190.0), "the fifth row is out of view");
 
     // Values at the right; the chosen one between chevrons.
-    let pct = format!("{}%", SettingsApp::brightness_to_pct(rig.sys.brightness));
+    let pct = std::string::String::from("82%");
     assert_eq!(frame.text(&pct), Some((484.0, 32.0, 19, 119)));
     assert_eq!(frame.text("2.5 m"), Some((462.0, 78.0, 22, 255)));
     assert_eq!(frame.text("Medium"), Some((484.0, 170.0, 19, 119)));
@@ -724,7 +729,7 @@ fn four_large_rows_with_the_chosen_one_in_brackets_and_its_value_at_the_right() 
         frame.text("Press: adjust  \u{b7}  press twice: back").map(|t| (t.0, t.2, t.3)),
         Some((118.0, 16, 187))
     );
-    assert_eq!(frame.text("2 of 16").map(|t| (t.0, t.2)), Some((484.0, 16)));
+    assert_eq!(frame.text("2 of 17").map(|t| (t.0, t.2)), Some((484.0, 16)));
 }
 
 #[test]
@@ -813,4 +818,51 @@ fn the_picture_keeps_to_the_panels_rules() {
             }
         }
     }
+}
+
+/// "Eye fit": three values, one press each, the last of which saves; the head does nothing.
+#[test]
+fn the_eyes_are_lined_up_on_a_page_of_their_own() {
+    let mut rig = Rig::on(SettingRow::EyeFit);
+    assert!(rig.draw().text("As it comes").is_some());
+    let list = rig.hash();
+    rig.input(AppInput::CrownPress);
+    assert_eq!((rig.app.fitting(), rig.asked()), (Some(0), None));
+    assert_ne!(rig.hash(), list);
+    let zero = EyeFit::default();
+    let pages = [
+        ("Left eye: 0", "Left eye: 2 down", EyeFit { left: 2, ..zero }),
+        ("Right eye: 0", "Right eye: 8 up", EyeFit { left: 2, right: -8, ..zero }),
+        ("Side to side: 0", "Side to side: 3 closer", EyeFit { left: 2, right: -8, closer: 3 }),
+    ];
+    for (at, ((name, said, eyes), steps)) in pages.into_iter().zip([2, -20, 3]).enumerate() {
+        let frame = rig.draw();
+        assert!(frame.text(name).is_some());
+        // The frame, and the cross in it, whole for either eye however far it is moved.
+        assert!(!frame.cmds.iter().any(|cmd| matches!(cmd, Cmd::Forbidden(_))));
+        let lines: Vec<_> = frame.cmds.iter().filter_map(|cmd| if let Cmd::Line { y0, y1, .. } = cmd { Some((*y0, *y1)) } else { None }).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|(y0, y1)| [y0, y1].iter().all(|y| (9.0..=211.0).contains(*y))));
+        rig.input(AppInput::ImuMotion { yaw_deg: 0.0, pitch_deg: -30.0, roll_deg: 0.0, yaw_rate_dps: 0.0, pitch_rate_dps: 0.0, dt_s: DT });
+        rig.input(AppInput::CrownRotate(steps));
+        assert_eq!(rig.asked(), Some(SettingDelta::SetEyes(eyes)));
+        let before = rig.hash();
+        rig.sys.eyes = eyes;
+        rig.tick();
+        assert_ne!(rig.hash(), before);
+        assert!(rig.draw().text(said).is_some(), "{said}");
+        assert_eq!(rig.app.press_stays(&rig.sys), at == 2, "only the one that saves waits for a second");
+        assert!(rig.draw().text(if at == 2 { "Press to save" } else { "Turn until you see one cross, then press" }).is_some());
+        rig.input(AppInput::CrownPress);
+        assert_eq!(rig.asked(), (at == 2).then_some(SettingDelta::KeepEyes));
+    }
+    assert_eq!((rig.app.fitting(), rig.app.selected_row()), (None, SettingRow::EyeFit));
+    assert!(rig.draw().text("Set").is_some());
+    // A press that a second one takes back; and left half way, the list is there again.
+    rig.input(AppInput::CrownPress);
+    rig.input(AppInput::CrownPress);
+    rig.app.undo_press();
+    assert_eq!(rig.app.fitting(), Some(0));
+    rig.app.on_exit();
+    assert_eq!(rig.app.fitting(), None);
 }

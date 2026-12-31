@@ -550,12 +550,12 @@ func runs(_ process: pid_t) -> Bool { kill(process, 0) == 0 }
         try expect(journal.all.contains("app local.example.stopwatch 1.0.0: opened"), "\(journal.all)")
     }
 
-    await test("hosted apps on the glasses: a double press opens the quick panel and a long press goes home; the app hears of neither") {
-        let before = await responder.screen()
+    await test("hosted apps on the glasses: of two quick presses the app has the first and nothing opens over it, and a long press goes home") {
+        // Two would have started the watch and stopped it again.
         await wearer("double")
-        try await shows("the panel over the app") { $0[0].hasSuffix(" panel") }
-        await wearer("double")
-        try await shows("the app again, as it was") { !$0[0].hasSuffix(" panel") && Array($0.dropFirst()) == Array(before.dropFirst()) }
+        try await shows("the watch goes on") { $0.contains("Running") }
+        await wearer("press")
+        let before = try await shows("stopped again") { $0.contains("Stopped") }
         await wearer("long")
         try await shows("home") { $0[0].hasPrefix("Dashboard") }
         try await until("the app stands still") { states.all.last == "waiting(\"local.example.stopwatch\")" }

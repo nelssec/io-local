@@ -247,8 +247,18 @@ pub const AUTO_FLOOR: u8 = 40;
 ///   leaves the display readable;
 /// - only above [`OUTDOOR_LUX`] does it rise above `chosen`, to full at [`SUN_LUX`].
 pub fn auto_brightness(lux: u16, chosen: u8) -> u8 {
+    level_above(lux, chosen, chosen / 2)
+}
+
+/// The same for a map in the dark, which is on for a whole drive: down to a quarter of `chosen`,
+/// and still not under [`AUTO_FLOOR`].
+pub fn map_brightness(lux: u16, chosen: u8) -> u8 {
+    level_above(lux, chosen, chosen / 4)
+}
+
+fn level_above(lux: u16, chosen: u8, least: u8) -> u8 {
     let chosen32 = chosen as u32;
-    let floor = (chosen32 / 2).max(AUTO_FLOOR as u32).min(chosen32);
+    let floor = least.max(AUTO_FLOOR).min(chosen) as u32;
     let lux32 = lux as u32;
     let level = if lux <= DIM_LUX {
         floor
@@ -262,6 +272,62 @@ pub fn auto_brightness(lux: u16, chosen: u8) -> u8 {
         255
     };
     level as u8
+}
+
+/// How long a level set by hand holds before it follows the light.
+pub const HOLD_MS: u32 = 5_000;
+
+/// What the display was last put to by hand, or by waking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chosen {
+    pub level: u8,
+    /// It holds until another is chosen: automatic brightness is off.
+    pub fixed: bool,
+    /// When the display was put to it, in milliseconds: another time, and it was put there again.
+    pub at_ms: u32,
+    /// It was set by hand, and is held a while. Not so on waking, or for "Auto".
+    pub held: bool,
+}
+
+/// Follows the light from one reading to the next, a second apart.
+#[derive(Clone, Copy, Debug)]
+pub struct AutoLevel {
+    smoothed: f32,
+    last: u8,
+    from: Option<Chosen>,
+}
+
+impl AutoLevel {
+    pub const fn new() -> Self {
+        Self { smoothed: 0.0, last: 0, from: None }
+    }
+
+    /// One reading with the display on. `Some(level)` when it is to move there. `map`: a map is in
+    /// front, and it is dark.
+    pub fn step(&mut self, lux: u16, chosen: Chosen, map: bool, now_ms: u32) -> Option<u8> {
+        if self.from != Some(chosen) {
+            // The display is at the chosen level now, and moves from there.
+            *self = Self { smoothed: chosen.level as f32, last: chosen.level, from: Some(chosen) };
+        }
+        if chosen.fixed || chosen.held && now_ms.wrapping_sub(chosen.at_ms) < HOLD_MS {
+            return None;
+        }
+        let target = if map { map_brightness(lux, chosen.level) } else { auto_brightness(lux, chosen.level) };
+        // A quarter of the way each reading: a few seconds from one level to another.
+        self.smoothed += 0.25 * (target as f32 - self.smoothed);
+        let level = (self.smoothed + 0.5).clamp(0.0, 255.0) as u8;
+        if level.abs_diff(self.last) >= 5 || (level == target && level != self.last) {
+            self.last = level;
+            return Some(level);
+        }
+        None
+    }
+}
+
+impl Default for AutoLevel {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// The older fixed curve, kept for callers that have no chosen level: `24..=255`.
@@ -339,6 +405,58 @@ mod tests {
                 assert!(level >= last, "chosen {chosen} lux {lux}");
                 last = level;
             }
+        }
+    }
+
+    /// The display's level after `seconds` with a reading each, from `level` on.
+    fn after(auto: &mut AutoLevel, mut level: u8, lux: u16, chosen: Chosen, map: bool, seconds: core::ops::Range<u32>) -> u8 {
+        for second in seconds {
+            level = auto.step(lux, chosen, map, second * 1_000).unwrap_or(level);
+        }
+        level
+    }
+
+    #[test]
+    fn a_level_set_by_hand_holds_five_seconds_and_then_follows_the_light_with_the_display_still_on() {
+        let mut auto = AutoLevel::new();
+        let woke = Chosen { level: 200, fixed: false, at_ms: 0, held: false };
+        assert_eq!(after(&mut auto, 200, 5, woke, false, 1..40), 100);
+        // Turned down at dusk, on a drive: just what was set, and then around it.
+        let set = Chosen { level: 120, fixed: false, at_ms: 40_000, held: true };
+        assert_eq!(after(&mut auto, 120, 5, set, false, 40..45), 120);
+        assert!(after(&mut auto, 120, 5, set, false, 45..47) < 120);
+        assert_eq!(after(&mut auto, 0, 5, set, false, 47..80), 60);
+        assert_eq!(after(&mut auto, 60, 500, set, false, 80..120), 120, "and up again by day");
+        // With automatic brightness off it holds, in the dark and in the sun.
+        let fixed = Chosen { fixed: true, at_ms: 120_000, ..set };
+        assert_eq!(after(&mut auto, 120, 0, fixed, true, 120..400), 120);
+        assert_eq!(after(&mut auto, 120, u16::MAX, fixed, false, 400..500), 120);
+        // The clock coming round again is no matter.
+        let late = Chosen { at_ms: u32::MAX - 1_000, ..set };
+        assert_eq!(auto.step(5, late, false, 3_000), None);
+        assert!(auto.step(5, late, false, 5_000).is_some());
+    }
+
+    #[test]
+    fn a_display_put_back_to_the_chosen_level_is_dimmed_again() {
+        // Off and on again within a reading, or a setting sent once more: it is bright again, and
+        // the light the same as ever.
+        let mut auto = AutoLevel::new();
+        let woke = Chosen { level: 200, fixed: false, at_ms: 0, held: false };
+        assert_eq!(after(&mut auto, 200, 0, woke, false, 1..40), 100);
+        assert_eq!(after(&mut auto, 200, 0, Chosen { at_ms: 41_500, ..woke }, false, 42..80), 100);
+    }
+
+    #[test]
+    fn a_map_in_the_dark_goes_down_to_a_quarter_and_not_under_the_floor() {
+        let mut auto = AutoLevel::new();
+        let woke = Chosen { level: 200, fixed: false, at_ms: 0, held: false };
+        assert_eq!(after(&mut auto, 200, 5, woke, true, 1..40), 50);
+        assert_eq!(after(&mut auto, 50, 5, woke, false, 40..80), 100, "another page in front");
+        for chosen in 0..=255u8 {
+            assert_eq!(map_brightness(0, chosen), (chosen / 4).max(AUTO_FLOOR).min(chosen));
+            assert_eq!(map_brightness(ROOM_LUX, chosen), chosen);
+            assert!((0..200).all(|lux| map_brightness(lux, chosen) <= auto_brightness(lux, chosen)));
         }
     }
 

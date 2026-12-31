@@ -71,6 +71,33 @@ struct OwnSettingsSection: View {
         }
         Text("Keeps 64 MB of extra memory ready. No app uses it yet. It costs about 2 mA, roughly a tenth of the battery in a day. You do not have to restart the glasses when you change this.")
             .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 4)
+        if let eyes = own.eyes {
+            Rule()
+            eye("Left eye", eyes, \.left, less: "up", more: "down")
+            eye("Right eye", eyes, \.right, less: "up", more: "down")
+            eye("Side to side", eyes, \.closer, less: "apart", more: "closer")
+            if eyes != .init() {
+                Button("Back to how it comes") { change(.eyes(.init())) }.padding(.top, 8)
+            }
+            Text("For when you see two pictures, or one eye's is cut off. It is easier on the glasses: Settings, Eye fit, shows a cross to line up.")
+                .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 4)
+        }
+    }
+
+    private func eye(_ title: String, _ eyes: OwnSettings.Eyes, _ which: WritableKeyPath<OwnSettings.Eyes, Int>, less: String, more: String) -> some View {
+        let said = OwnSettings.Eyes.words(eyes[keyPath: which], less: less, more: more)
+        return Stepper(value: Binding(get: { eyes[keyPath: which] }, set: {
+            var changed = eyes
+            changed[keyPath: which] = $0
+            change(.eyes(changed))
+        }), in: -OwnSettings.Eyes.most...OwnSettings.Eyes.most) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(said).font(Theme.readout(.body)).foregroundStyle(Theme.signal)
+            }
+        }
+        .accessibilityValue(said)
     }
 
     private func change(_ change: OwnSettings.Change) {

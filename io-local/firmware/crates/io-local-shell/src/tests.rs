@@ -7,12 +7,11 @@ use io_local_app_sdk::{
 use io_local_icons::Icon;
 use io_local_protocol::AppPayload;
 use io_local_protocol::music::{MusicControl, MusicMessage};
-use io_local_protocol::nav::NavMessage;
 use io_local_protocol::notify::{
     NotificationDismiss, NotificationToast, NotifyAppKind, NotifyMessage,
 };
 use io_local_protocol::system::{
-    ClockSync, HandoffCmd, OwnSettings, PhoneState, SettingsSync, SystemMessage, WakeMode,
+    ClockSync, EyeFit, HandoffCmd, OwnSettings, PhoneState, SettingsSync, SystemMessage, WakeMode,
 };
 use io_local_ui::{
     DirtyTracker, HitTable, RectF, RenderBackend, StateHasher, StereoPainter, TextAlign, Tilt25D,
@@ -30,8 +29,6 @@ struct RecordedStrokeLine {
     x0: f32,
     y0: f32,
     x1: f32,
-    y1: f32,
-    stroke_w: f32,
     luma: u8,
     depth: f32,
 }
@@ -117,8 +114,8 @@ impl RenderBackend for RecordingBackend {
         x0: f32,
         y0: f32,
         x1: f32,
-        y1: f32,
-        stroke_w: f32,
+        _y1: f32,
+        _stroke_w: f32,
         _round_caps: bool,
         luma: u8,
         _alpha: u8,
@@ -127,8 +124,6 @@ impl RenderBackend for RecordingBackend {
             x0,
             y0,
             x1,
-            y1,
-            stroke_w,
             luma,
             depth: self.cur_depth,
         });
@@ -195,6 +190,8 @@ impl RenderBackend for RecordingBackend {
 }
 
 struct MockRegistry {
+    /// A route's driving screen on the dashboard.
+    drives: bool,
     entered: std::vec::Vec<AppId>,
     exited: std::vec::Vec<AppId>,
     rendered_last_frame: std::vec::Vec<AppId>,
@@ -205,6 +202,8 @@ struct MockRegistry {
     hub_counter: u32,
     pending_cmd: Option<ShellCmd>,
     followed: bool,
+    /// What a press does cannot be taken back.
+    stays: bool,
     /// The view each `on_enter` was given, in order.
     views: std::vec::Vec<Option<io_local_app_sdk::DashboardView>>,
 }
@@ -218,18 +217,32 @@ impl Default for MockRegistry {
             received_inputs: std::vec::Vec::new(),
             protocol_count: 0,
             nav_continuous: true,
+            drives: false,
             hosted_allow_nod: true,
             hub_counter: 0,
             pending_cmd: None,
             followed: false,
+            stays: true,
             views: std::vec::Vec::new(),
         }
     }
 }
 
 impl AppRegistry for MockRegistry {
+    fn map_page(&self, id: AppId) -> u8 {
+        match id {
+            AppId::Nav => 1,
+            AppId::Dashboard if self.drives => 3,
+            _ => 0,
+        }
+    }
+
     fn stays_awake(&self, _id: AppId) -> bool {
         self.followed
+    }
+
+    fn press_stays(&self, _id: AppId, _sys: &SystemSnapshot) -> bool {
+        self.stays
     }
 
     fn capabilities(&self, id: AppId) -> AppCapabilities {
@@ -302,9 +315,6 @@ impl AppRegistry for MockRegistry {
         cmds: &mut ShellCmdQueue,
     ) {
         self.protocol_count += 1;
-        if let AppPayload::Nav(NavMessage::Stop) = payload {
-            let _ = cmds.push(ShellCmd::SetLiveNavHint(String::new()));
-        }
         if let AppPayload::Music(MusicMessage::Control(ctrl)) = payload {
             let _ = cmds.push(ShellCmd::SendMusicControl(*ctrl));
         }
@@ -397,14 +407,14 @@ fn glance_split_slide_wake_idle_auto_sleep_power_gate() {
     assert!(!shell.should_power_display());
     assert!(!shell.needs_render(&reg));
 
-    // Seed an unread icon and a live nav footer hint for Glance
+    // Seed an unread icon and a live footer hint for Glance
     shell.on_notify_message(NotifyMessage::Toast(sample_toast(
         1,
         NotifyAppKind::WeChat,
         4500,
     )));
     shell.toast.clear_immediate(); // isolate pure Glance bar timing
-    shell.system_mut().live_nav_hint = hs("前方120m右转 · 复兴中路");
+    shell.system_mut().live_music_hint = hs("前方120m右转 · 复兴中路");
 
     // WakeGesture -> enters Glance with split-slide entrance
     shell.handle_input(ShellInput::WakeGesture, &mut reg);
@@ -492,18 +502,17 @@ fn glance_promotes_smoothly_to_active_on_crown_or_temple_tap() {
 }
 
 // ============================================================================
-// 2. Unconditional ShakeSleep Even with Toast + QuickPanel + App Open
+// 2. Unconditional ShakeSleep Even with Toast + App Open
 // ============================================================================
 
 #[test]
-fn shake_sleep_unconditionally_sleeps_from_app_quick_panel_and_toast() {
+fn shake_sleep_unconditionally_sleeps_from_app_and_toast() {
     let mut reg = MockRegistry::default();
     let mut shell = IoLocalShell::new_active(&mut reg);
     let mut backend = RecordingBackend::default();
 
-    // Open Nav app, open Double-Click QuickPanel, and pop down a NotificationToast
+    // Open Nav app, and pop down a NotificationToast
     shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::StartNav), &mut reg);
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
     shell.on_notify_message(NotifyMessage::Toast(sample_toast(
         42,
         NotifyAppKind::WeChat,
@@ -513,18 +522,15 @@ fn shake_sleep_unconditionally_sleeps_from_app_quick_panel_and_toast() {
 
     assert_eq!(shell.power_state(), PowerState::Active);
     assert_eq!(shell.active_app(), AppId::Nav);
-    assert!(shell.quick_panel().is_open());
-    assert!(shell.pointer().enabled);
     assert!(shell.toast().is_visible());
 
     // Unconditional ShakeSleep!
     shell.handle_input(ShellInput::ShakeSleep, &mut reg);
 
-    // Immediately transitions to Off, clears toast & QuickPanel, disables pointer, plays collapse
+    // Immediately transitions to Off, clears toast, plays collapse
     assert_eq!(shell.power_state(), PowerState::Off);
     assert!(!shell.toast().is_visible());
     assert!(!shell.toast().is_presenting());
-    assert!(!shell.quick_panel().is_open());
     assert!(!shell.pointer().enabled);
     assert!(shell.transitions().is_sleep_collapsing());
     assert!(shell.should_power_display());
@@ -534,142 +540,6 @@ fn shake_sleep_unconditionally_sleeps_from_app_quick_panel_and_toast() {
     assert!(!shell.transitions().is_active());
     assert!(!shell.should_power_display());
     assert!(!shell.needs_render(&reg));
-}
-
-// ============================================================================
-// 3. Double-Click QuickPanel: ImuPointer, Hover Parallax Lift, TempleTap Trigger
-// ============================================================================
-
-#[test]
-fn quick_panel_enables_imu_pointer_hover_parallax_and_temple_tap_actions() {
-    let mut reg = MockRegistry::default();
-    let mut shell = IoLocalShell::new_active(&mut reg);
-    let mut backend = RecordingBackend::default();
-
-    // By default on Hub, IMU pointer is OFF
-    assert!(!shell.pointer().enabled);
-    assert!(!shell.quick_panel().is_open());
-
-    // Establish baseline IMU pose (0, 0)
-    shell.handle_input(
-        ShellInput::ImuMotion {
-            yaw_deg: 0.0,
-            pitch_deg: 0.0,
-            roll_deg: 0.0,
-            yaw_rate_dps: 0.0,
-            pitch_rate_dps: 0.0,
-            dt_s: 0.016,
-        },
-        &mut reg,
-    );
-
-    // Double-click opens Quick Panel & enables IMU radial pointer!
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    assert!(shell.quick_panel().is_open());
-    assert!(shell.pointer().enabled);
-
-    // Aim head via IMU motion onto Brightness cell (center ~(120, 76.5) -> head left +8.3 deg, up +3.0 deg)
-    let (bx, by) = QuickPanel::cell_center(QuickAction::Brightness);
-    let target_yaw = (VIEWPORT_CX - bx) / io_local_ui::ImuPointer::DEFAULT_YAW_PX_PER_DEG;
-    let target_pitch = (VIEWPORT_CY - by) / io_local_ui::ImuPointer::DEFAULT_PITCH_PX_PER_DEG;
-
-    for _ in 0..20 {
-        shell.handle_input(
-            ShellInput::ImuMotion {
-                yaw_deg: target_yaw,
-                pitch_deg: target_pitch,
-                roll_deg: 0.0,
-                yaw_rate_dps: 0.0,
-                pitch_rate_dps: 0.0,
-                dt_s: 0.016,
-            },
-            &mut reg,
-        );
-        shell.tick(0.016, &mut reg);
-    }
-
-    // Verify hovered target, smooth hover spring > 0.85, and parallax lift toward depth::HOVER!
-    assert_eq!(
-        shell.pointer().hovered(),
-        Some(QuickAction::Brightness.widget_id())
-    );
-    let hover = shell.quick_panel().hover_factor(QuickAction::Brightness);
-    let lifted_depth = shell.quick_panel().hover_depth(QuickAction::Brightness);
-    assert!(hover > 0.85, "expected hover spring > 0.85, got {hover}");
-    assert!(
-        lifted_depth > depth::SURFACE + 3.0 && lifted_depth <= depth::HOVER + 1e-4,
-        "expected parallax lift toward depth::HOVER, got {lifted_depth}"
-    );
-    // Unhovered control remains at base depth::SURFACE
-    assert!((shell.quick_panel().hover_depth(QuickAction::SleepNow) - depth::SURFACE).abs() < 1e-3);
-
-    // Render and confirm radial dimming mask (inner_factor = 0.20) on depth::CURSOR was emitted
-    let mut painter = StereoPainter::new(&mut backend);
-    shell.render(&mut painter, &mut reg);
-    assert!(backend.radial_dims.iter().any(|&(_, _, r, inner, d)| {
-        (r - 25.0).abs() < 0.5 && (inner - 0.20).abs() < 1e-3 && (d - depth::CURSOR).abs() < 1e-3
-    }));
-
-    // TempleTap cycles Brightness (default 210 -> 95% (242) -> 40% (102) -> 70% (179))
-    let _ = shell.drain_outbound();
-    shell.handle_input(ShellInput::TempleTap, &mut reg);
-    assert_eq!(shell.system().brightness, BRIGHTNESS_HIGH_95);
-    assert!(
-        shell
-            .drain_outbound()
-            .contains(&ShellOutbound::ApplyHardwareSetting(
-                HardwareSetting::Brightness(BRIGHTNESS_HIGH_95)
-            ))
-    );
-
-    shell.handle_input(ShellInput::TempleTap, &mut reg);
-    assert_eq!(shell.system().brightness, BRIGHTNESS_LOW_40);
-    shell.handle_input(ShellInput::TempleTap, &mut reg);
-    assert_eq!(shell.system().brightness, BRIGHTNESS_MID_70);
-
-    // Hover FocusDepth & click -> cycles 1 (2.5m) -> 2 (5.0m) -> 0 (1.5m)
-    let (fx, fy) = QuickPanel::cell_center(QuickAction::FocusDepth);
-    shell.set_pointer_screen_pos(fx, fy, 0.016);
-    assert_eq!(
-        shell.pointer().hovered(),
-        Some(QuickAction::FocusDepth.widget_id())
-    );
-    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
-    assert_eq!(shell.system().distance_preset, 2);
-    assert_eq!(shell.system().distance_label(), "5.0m");
-
-    // Hover WakeMode & click -> cycles HeadUp -> HeadDown -> Off
-    let (wx, wy) = QuickPanel::cell_center(QuickAction::WakeMode);
-    shell.set_pointer_screen_pos(wx, wy, 0.016);
-    shell.handle_input(ShellInput::TempleTap, &mut reg);
-    assert_eq!(shell.system().wake_mode, WakeMode::HeadDown);
-    shell.handle_input(ShellInput::TempleTap, &mut reg);
-    assert_eq!(shell.system().wake_mode, WakeMode::Off);
-
-    // Hover LightHome & click -> toggles light_home
-    let (lx, ly) = QuickPanel::cell_center(QuickAction::LightHome);
-    shell.set_pointer_screen_pos(lx, ly, 0.016);
-    assert!(!shell.system().light_home);
-    shell.handle_input(ShellInput::TempleTap, &mut reg);
-    assert!(shell.system().light_home);
-
-    // Hover OpenSettings & click -> closes panel, disables pointer, opens Settings app!
-    let (sx, sy) = QuickPanel::cell_center(QuickAction::OpenSettings);
-    shell.set_pointer_screen_pos(sx, sy, 0.016);
-    shell.handle_input(ShellInput::TempleTap, &mut reg);
-    assert!(!shell.quick_panel().is_open());
-    assert!(!shell.pointer().enabled);
-    assert_eq!(shell.active_app(), AppId::Settings);
-    assert!(shell.transitions().is_page_transition());
-
-    // Re-open QuickPanel & click SleepNow -> sleeps immediately!
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    assert!(shell.quick_panel().is_open());
-    let (slx, sly) = QuickPanel::cell_center(QuickAction::SleepNow);
-    shell.set_pointer_screen_pos(slx, sly, 0.016);
-    shell.handle_input(ShellInput::TempleTap, &mut reg);
-    assert_eq!(shell.power_state(), PowerState::Off);
-    assert!(!shell.quick_panel().is_open());
 }
 
 // ============================================================================
@@ -1094,7 +964,6 @@ fn temple_folded_performs_immediate_hard_power_cut_and_blocks_inputs() {
     let mut reg = MockRegistry::default();
     let mut shell = IoLocalShell::new_active(&mut reg);
 
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
     shell.on_notify_message(NotifyMessage::Toast(sample_toast(
         5,
         NotifyAppKind::WeChat,
@@ -1142,6 +1011,7 @@ fn protocol_forwarding_settings_sync_and_outbound_commands() {
         captions_enabled: false,
         translation_enabled: false,
         picture_row: 60,
+        brightness_fixed: false,
     };
     shell.on_system_message(SystemMessage::SettingsSync(sync), &mut reg);
     assert_eq!(shell.settings_sync(), sync);
@@ -1190,31 +1060,10 @@ fn protocol_forwarding_settings_sync_and_outbound_commands() {
 }
 
 #[test]
-fn quick_panel_crown_step_and_dual_eye_stereo_render_with_charge_ring() {
+fn dual_eye_stereo_render_with_charge_ring() {
     let mut reg = MockRegistry::default();
     let mut shell = IoLocalShell::new_active(&mut reg);
     let mut backend = RecordingBackend::default();
-
-    // Open QuickPanel and verify CrownRotate adjusts hovered tile (or steps focus if none hovered)
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    let (bx, by) = QuickPanel::cell_center(QuickAction::Brightness);
-    shell.set_pointer_screen_pos(bx, by, 0.016);
-    let before_brightness = shell.system().brightness;
-    shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
-    assert!(
-        shell.system().brightness > before_brightness,
-        "CrownRotate on hovered Brightness must increase brightness"
-    );
-    assert_eq!(
-        shell.pointer().hovered(),
-        Some(QuickAction::Brightness.widget_id()),
-        "CrownRotate on Brightness must keep Brightness hovered"
-    );
-
-    // Double-click again closes QuickPanel with spring animation
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    assert!(!shell.quick_panel().is_open());
-    assert!(!shell.pointer().enabled);
 
     // Hold long-press briefly and render dual eyes (+1.0 Left, -1.0 Right)
     shell.handle_input(
@@ -1244,7 +1093,7 @@ fn quick_panel_crown_step_and_dual_eye_stereo_render_with_charge_ring() {
 
 // ============================================================================
 // 8. P0/P1 Regression Tests: Toast Wake from Off, Unclamped Clock, Transitions,
-//    QuickPanel Crown Anchor, Smooth Sleep, Handoff Cleanup & Settings Sync
+//    Smooth Sleep, Handoff Cleanup & Settings Sync
 // ============================================================================
 
 #[test]
@@ -1356,127 +1205,6 @@ fn charge_ring_ease_out_cubic_and_sleep_collapse_preserves_screen_scale() {
 }
 
 #[test]
-fn quick_panel_crown_rotate_anchors_imu_and_sleep_avoids_background_flash() {
-    let mut reg = MockRegistry::default();
-    let mut shell = IoLocalShell::new_active(&mut reg);
-    let mut backend = RecordingBackend::default();
-
-    // Establish initial head pose (15 deg yaw, -4 deg pitch)
-    shell.handle_input(
-        ShellInput::ImuMotion {
-            yaw_deg: 15.0,
-            pitch_deg: -4.0,
-            roll_deg: 0.0,
-            yaw_rate_dps: 0.0,
-            pitch_rate_dps: 0.0,
-            dt_s: 0.016,
-        },
-        &mut reg,
-    );
-
-    // Open Quick Panel and let open spring reach 1.0
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    step_and_render(&mut shell, &mut reg, &mut backend, 35, 0.016);
-    assert!(shell.quick_panel().open_progress() > 0.98);
-
-    // At viewport center (270, 110), pointer hovers FocusDepth (index 1); rotating crown +1
-    // adjusts FocusDepth directly (1 -> 2) without pulling hover off-target!
-    let before_dist = shell.system().distance_preset;
-    shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
-    assert_eq!(shell.system().distance_preset, (before_dist + 1).min(2));
-    assert_eq!(
-        shell.pointer().hovered(),
-        Some(QuickAction::FocusDepth.widget_id())
-    );
-
-    // Subsequent ImuMotion at the original head pose (+ tiny noise) must keep FocusDepth hovered!
-    for _ in 0..10 {
-        shell.handle_input(
-            ShellInput::ImuMotion {
-                yaw_deg: 15.08,
-                pitch_deg: -4.04,
-                roll_deg: 0.0,
-                yaw_rate_dps: 0.0,
-                pitch_rate_dps: 0.0,
-                dt_s: 0.016,
-            },
-            &mut reg,
-        );
-        shell.tick(0.016, &mut reg);
-    }
-    assert_eq!(
-        shell.pointer().hovered(),
-        Some(QuickAction::FocusDepth.widget_id()),
-        "ImuMotion must keep Quick Panel hover stable against stationary jitter"
-    );
-
-    // Activate QuickAction::SleepNow -> Quick Panel fades smoothly instead of close_immediate()
-    let (slx, sly) = QuickPanel::cell_center(QuickAction::SleepNow);
-    shell.set_pointer_screen_pos(slx, sly, 0.016);
-    shell.handle_input(ShellInput::TempleTap, &mut reg);
-    assert_eq!(shell.power_state(), PowerState::Off);
-    assert!(!shell.quick_panel().is_open());
-    assert!(
-        shell.quick_panel().is_visible(),
-        "Quick Panel should fade out smoothly on SleepNow instead of close_immediate()"
-    );
-
-    // Render frame 0 and mid-collapse: background Hub label must NEVER flash 100% bright!
-    for step in 0..12 {
-        backend.text_draws.clear();
-        {
-            let mut painter = StereoPainter::new(&mut backend);
-            shell.render(&mut painter, &mut reg);
-        }
-        for (txt, _, _, _, alpha) in &backend.text_draws {
-            if txt == AppId::Hub.label() {
-                assert!(
-                    *alpha <= 25,
-                    "background app flashed bright (alpha={alpha}) on SleepNow frame {step}"
-                );
-            }
-        }
-        shell.tick(0.016, &mut reg);
-    }
-}
-
-#[test]
-fn long_press_sleep_inside_quick_panel_preserves_dim_and_scale() {
-    let mut reg = MockRegistry::default();
-    let mut shell = IoLocalShell::new_active(&mut reg);
-    let mut backend = RecordingBackend::default();
-
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    step_and_render(&mut shell, &mut reg, &mut backend, 35, 0.016);
-    assert!(shell.quick_panel().is_open());
-
-    // Long-Press Sleep from inside Quick Panel
-    shell.handle_input(ShellInput::CrownLongPressStart, &mut reg);
-    for _ in 0..55 {
-        shell.tick(0.016, &mut reg);
-    }
-    assert_eq!(shell.power_state(), PowerState::Off);
-    assert!(!shell.quick_panel().is_open());
-    assert!(shell.quick_panel().is_visible());
-
-    // Background app stays dimmed (<= 25 alpha) on frame 0 and collapse starts from ~0.92 scale
-    backend.text_draws.clear();
-    {
-        let mut painter = StereoPainter::new(&mut backend);
-        shell.render(&mut painter, &mut reg);
-    }
-    for (txt, _, _, _, alpha) in &backend.text_draws {
-        if txt == AppId::Hub.label() {
-            assert!(
-                *alpha <= 25,
-                "background app flashed bright (alpha={alpha}) on Long-Press Sleep inside Quick Panel"
-            );
-        }
-    }
-    assert!(shell.transitions().incoming_visual_props().scale <= 0.93);
-}
-
-#[test]
 fn glance_to_active_via_open_app_and_wake_home_smoothly_exits_glance() {
     let mut reg = MockRegistry::default();
     let mut shell = IoLocalShell::new_glance();
@@ -1570,16 +1298,7 @@ fn shake_sleep_and_temple_folded_clear_handoff_and_local_settings_emit_sync() {
     )));
     assert!(out_app.contains(&ShellOutbound::SyncSettings(expected_sync)));
 
-    // 4. Local setting change from Quick Panel also emits SyncSettings
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    let (bx, by) = QuickPanel::cell_center(QuickAction::Brightness);
-    shell.set_pointer_screen_pos(bx, by, 0.016);
-    let _ = shell.drain_outbound();
-    shell.handle_input(ShellInput::TempleTap, &mut reg);
-    let out_qp = shell.drain_outbound();
-    assert!(out_qp.contains(&ShellOutbound::SyncSettings(shell.settings_sync())));
-
-    // 5. Inbound SettingsSync from phone returns exact settings readback
+    // 4. Inbound SettingsSync from phone returns exact settings readback
     let _ = shell.drain_outbound();
     shell.on_system_message(SystemMessage::SettingsSync(expected_sync), &mut reg);
     let out_inbound = shell.drain_outbound();
@@ -1591,16 +1310,14 @@ fn shake_sleep_and_temple_folded_clear_handoff_and_local_settings_emit_sync() {
 }
 
 #[test]
-fn toast_and_charge_ring_matte_backdrops_and_quick_panel_hold_dimming() {
+fn toast_and_charge_ring_matte_backdrops() {
     let mut reg = MockRegistry::default();
     let mut shell = IoLocalShell::new_active(&mut reg);
     let mut backend = RecordingBackend::default();
 
-    // Open Quick Panel and settle
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
     step_and_render(&mut shell, &mut reg, &mut backend, 35, 0.016);
 
-    // 1. Pop down a Notification Toast over Quick Panel -> padded dark matte backdrop is drawn
+    // 1. Pop down a Notification Toast -> padded dark matte backdrop is drawn
     shell.on_notify_message(NotifyMessage::Toast(sample_toast(
         202,
         NotifyAppKind::WeChat,
@@ -1625,11 +1342,11 @@ fn toast_and_charge_ring_matte_backdrops_and_quick_panel_hold_dimming() {
     });
     assert!(page_dimmed, "the page under a banner must be dimmed");
 
-    // Clear toast so we isolate Long-Press Charge Ring over Quick Panel
+    // Clear toast so we isolate Long-Press Charge Ring
     shell.on_notify_message(NotifyMessage::Dismiss(NotificationDismiss { id: 202 }));
     step_and_render(&mut shell, &mut reg, &mut backend, 35, 0.016);
 
-    // 2. Hold Long-Press over open Quick Panel (0.55 s -> high progress before completion)
+    // 2. Hold Long-Press (0.55 s -> high progress before completion)
     shell.handle_input(ShellInput::CrownLongPressStart, &mut reg);
     shell.tick(0.55, &mut reg);
     let p = shell.charge_ring().display_progress();
@@ -1642,18 +1359,6 @@ fn toast_and_charge_ring_matte_backdrops_and_quick_panel_hold_dimming() {
         let mut painter = StereoPainter::new(&mut backend);
         shell.render(&mut painter, &mut reg);
     }
-
-    // Quick Panel's center "焦距" label MUST be dimmed strongly (`<= 0.35 * 250`) during hold
-    let focus_label_alpha = backend
-        .text_draws
-        .iter()
-        .find(|(txt, ..)| txt == "Focus")
-        .map(|&(_, _, _, _, a)| a)
-        .expect("Quick Panel should still render dimmed behind charge ring");
-    assert!(
-        focus_label_alpha <= 90,
-        "Quick Panel 'Focus' text must dim strongly during hold, got alpha={focus_label_alpha}"
-    );
 
     // Charge ring MUST emit a dark matte circular disk (`r >= 35 px`) and dark matte caption pill
     let has_ring_matte_disk = backend.fill_circles.iter().any(|&(_, _, r, lu, alpha, d)| {
@@ -1676,151 +1381,6 @@ fn toast_and_charge_ring_matte_backdrops_and_quick_panel_hold_dimming() {
         has_caption_matte_pill,
         "Charge ring must draw a dark matte capsule pill behind its caption on depth::HOVER"
     );
-}
-
-#[test]
-fn quick_panel_click_pulse_bounces_icon_and_converges_cleanly_with_brightness_meter() {
-    let mut reg = MockRegistry::default();
-    let mut shell = IoLocalShell::new_active(&mut reg);
-    let mut backend = RecordingBackend::default();
-
-    // Open Quick Panel and settle completely (hovering FocusDepth initially, so Brightness is unhovered).
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    let (fx, fy) = QuickPanel::cell_center(QuickAction::FocusDepth);
-    shell.set_pointer_screen_pos(fx, fy, 1.0 / 60.0);
-    step_and_render(&mut shell, &mut reg, &mut backend, 60, 1.0 / 60.0);
-    assert!(shell.quick_panel().is_open());
-    assert!(!shell.quick_panel().is_animating());
-    assert!(!shell.needs_render(&reg));
-
-    // Render while Brightness (index 0) is unhovered -> verify 26 px × 1.5 px luminance meter is DIM.
-    let bright_cell = QuickPanel::cell_rect(QuickAction::Brightness);
-    let expected_meter_y = bright_cell.bottom() + 3.0;
-    let expected_fill_w =
-        quick_panel::BRIGHTNESS_METER_W * (shell.system().brightness as f32 / 255.0);
-
-    backend.stroke_lines.clear();
-    backend.fill_rects.clear();
-    {
-        let mut painter = StereoPainter::new(&mut backend);
-        shell.render(&mut painter, &mut reg);
-    }
-    assert!(
-        backend.stroke_lines.iter().any(|l| {
-            (l.y0 - expected_meter_y).abs() < 0.2
-                && (l.y1 - expected_meter_y).abs() < 0.2
-                && ((l.x1 - l.x0) - quick_panel::BRIGHTNESS_METER_W).abs() < 0.2
-                && (l.stroke_w - 1.0).abs() < 0.1
-                && l.luma == luma::FAINT
-        }),
-        "expected unhovered 26 px brightness meter track hairline"
-    );
-    assert!(
-        backend.stroke_lines.iter().any(|l| {
-            (l.y0 - expected_meter_y).abs() < 0.2
-                && (l.y1 - expected_meter_y).abs() < 0.2
-                && ((l.x1 - l.x0) - expected_fill_w).abs() < 0.3
-                && (l.stroke_w - quick_panel::BRIGHTNESS_METER_STROKE_W).abs() < 0.1
-                && l.luma == luma::DIM
-        }),
-        "expected unhovered 1.5 px brightness meter fill proportional to sys.brightness / 255.0"
-    );
-    // Only the single full-viewport scrim rect is filled; zero card boxes around tiles!
-    assert_eq!(backend.fill_rects.len(), 1);
-
-    // Aim at Brightness tile and settle hover -> luminance meter brightens toward luma::BRIGHT!
-    let (bx, by) = QuickPanel::cell_center(QuickAction::Brightness);
-    for _ in 0..45 {
-        shell.set_pointer_screen_pos(bx, by, 1.0 / 60.0);
-        step_and_render(&mut shell, &mut reg, &mut backend, 1, 1.0 / 60.0);
-    }
-    assert!(!shell.quick_panel().is_animating());
-
-    backend.stroke_lines.clear();
-    backend.icon_sizes.clear();
-    {
-        let mut painter = StereoPainter::new(&mut backend);
-        shell.render(&mut painter, &mut reg);
-    }
-    let hovered_base_icon_sz = backend
-        .icon_sizes
-        .iter()
-        .find_map(|&(ic, sz)| (ic == Icon::Brightness).then_some(sz))
-        .expect("Brightness icon missing");
-    assert!(
-        backend.stroke_lines.iter().any(|l| {
-            (l.y0 - l.y1).abs() < 0.1
-                && l.y0 > bright_cell.bottom() + 2.0
-                && l.stroke_w >= quick_panel::BRIGHTNESS_METER_STROKE_W
-                && l.luma >= luma::TEXT
-                && l.depth > depth::SURFACE + 2.0
-        }),
-        "hovered Brightness luminance meter must brighten and lift in parallax"
-    );
-
-    // Click Brightness via TempleTap (routes through QuickPanel::activate_widget) -> fires click_pulse!
-    shell.handle_input(ShellInput::TempleTap, &mut reg);
-    assert_eq!(shell.quick_panel().last_clicked_index(), Some(0));
-    assert!(shell.quick_panel().is_click_pulse_active());
-    assert!(shell.quick_panel().is_animating());
-    assert!(shell.needs_render(&reg));
-
-    // Sample first 0.35 s (21 frames at 60 Hz): verify ~1.16x icon bounce on Brightness only!
-    let mut max_pulse = 1.0f32;
-    let mut max_icon_sz = hovered_base_icon_sz;
-    for _ in 0..21 {
-        shell.tick(1.0 / 60.0, &mut reg);
-        let s = shell
-            .quick_panel()
-            .click_pulse_scale(QuickAction::Brightness);
-        if s > max_pulse {
-            max_pulse = s;
-        }
-        assert!(
-            (shell
-                .quick_panel()
-                .click_pulse_scale(QuickAction::FocusDepth)
-                - 1.0)
-                .abs()
-                < 1e-6,
-            "unclicked tiles must stay at 1.0 scale"
-        );
-        backend.icon_sizes.clear();
-        {
-            let mut painter = StereoPainter::new(&mut backend);
-            shell.render(&mut painter, &mut reg);
-        }
-        if let Some(sz) = backend
-            .icon_sizes
-            .iter()
-            .find_map(|&(ic, sz)| (ic == Icon::Brightness).then_some(sz))
-            && sz > max_icon_sz
-        {
-            max_icon_sz = sz;
-        }
-    }
-    assert!(
-        (1.13..=1.20).contains(&max_pulse),
-        "expected QuickPanel click_pulse peak around ~1.16x, got {max_pulse}"
-    );
-    assert!(
-        max_icon_sz > hovered_base_icon_sz * 1.12,
-        "expected clicked Brightness icon to bounce visibly (base={hovered_base_icon_sz}, peak={max_icon_sz})"
-    );
-    let at_350ms = shell
-        .quick_panel()
-        .click_pulse_scale(QuickAction::Brightness);
-    assert!(
-        (at_350ms - 1.0).abs() < 0.03,
-        "expected click_pulse to visually settle near 1.0 within 0.35s, got {at_350ms}"
-    );
-
-    // Advance until full spring convergence -> is_animating() == false and zero idle redraws!
-    step_and_render(&mut shell, &mut reg, &mut backend, 60, 1.0 / 60.0);
-    assert!(!shell.quick_panel().is_click_pulse_active());
-    assert!(!shell.quick_panel().is_animating());
-    assert_eq!(shell.quick_panel().last_clicked_index(), None);
-    assert!(!shell.needs_render(&reg));
 }
 
 #[test]
@@ -2062,7 +1622,6 @@ fn stray_discrete_inputs_are_consumed_during_active_long_press_hold() {
     shell.handle_input(ShellInput::TempleTap, &mut reg);
     shell.handle_input(ShellInput::NodConfirm, &mut reg);
     assert!(reg.received_inputs.is_empty());
-    assert!(!shell.quick_panel().is_open());
 
     // Complete hold -> returns to Hub; stray inputs before release must still be consumed.
     for _ in 0..60 {
@@ -2073,7 +1632,6 @@ fn stray_discrete_inputs_are_consumed_during_active_long_press_hold() {
     shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
     shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
     assert!(reg.received_inputs.is_empty());
-    assert!(!shell.quick_panel().is_open());
 
     // After releasing the hold, normal clicks are routed again.
     shell.handle_input(ShellInput::CrownLongPressEnd, &mut reg);
@@ -2567,6 +2125,9 @@ fn a_banner_breaks_its_words_between_words_and_grows_to_hold_them() {
     let lines = wrap_toast_text(&"x".repeat(200), TOAST_TEXT_W, &ten_px);
     assert!(!lines.is_empty() && lines.iter().all(|line| ten_px(line) <= TOAST_TEXT_W), "{lines:?}");
     assert!(wrap_toast_text("   ", TOAST_TEXT_W, &ten_px).is_empty());
+    // What goes under a question has a line to itself.
+    let lines = wrap_toast_text("how far is the moon? \n Thinking...", TOAST_TEXT_W, &ten_px);
+    assert_eq!(lines, ["how far is the moon?", "Thinking..."]);
     // The words of a card are kept whole in the banner, and anything that is not text is left out.
     let toast = own_card_toast("Card", &format!("{}\u{1f}x", "é".repeat(130)), 9_000);
     assert_eq!((toast.id, toast.ttl_ms, toast.sender.as_str()), (io_local_app_sdk::OWN_TOAST_ID, 9_000, "Card"));
@@ -2595,14 +2156,16 @@ fn the_menu_is_one_press_from_home_and_a_double_press_goes_back() {
 
     shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
     assert_eq!(shell.active_app(), AppId::Dashboard, "a double press in the menu is home");
-    assert!(!shell.quick_panel().is_open());
 
-    // On home a double press is the quick panel, as it always was.
+    // At home the first opens the menu and the second is the one that leaves it.
+    reg.pending_cmd = Some(ShellCmd::OpenMenu);
+    reg.stays = false;
+    shell.handle_input(ShellInput::CrownFirstPress, &mut reg);
+    assert_eq!(shell.active_app(), AppId::Hub);
+    reg.received_inputs.clear();
     shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    assert!(shell.quick_panel().is_open());
-    assert_eq!(shell.active_app(), AppId::Dashboard);
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    assert!(!shell.quick_panel().is_open());
+    assert_eq!(reg.received_inputs, [(AppId::Hub, AppInput::CrownPress)]);
+    shell.close_to_hub_internal(&mut reg);
 
     // A long press in the menu is home too, not sleep.
     shell.open_menu(&mut reg);
@@ -2618,32 +2181,53 @@ fn the_menu_is_one_press_from_home_and_a_double_press_goes_back() {
     assert_eq!(shell.active_app(), AppId::Dashboard);
 }
 
+/// Two quick presses lead home from Settings. In an app and on the dashboard they open nothing of the
+/// glasses' own; each is a press, but a press that lasts is made once.
 #[test]
-fn a_double_press_in_settings_is_home_and_elsewhere_the_quick_panel() {
-    let mut reg = MockRegistry::default();
-    let mut shell = IoLocalShell::new_active(&mut reg);
-    shell.set_home(AppId::Dashboard, &mut reg);
-
-    shell.open_settings(&mut reg);
+fn a_double_press_in_settings_is_home_and_elsewhere_no_more_than_presses() {
+    let start = |stays: bool| {
+        let mut reg = MockRegistry { stays, ..MockRegistry::default() };
+        let mut shell = IoLocalShell::new_active(&mut reg);
+        shell.set_home(AppId::Dashboard, &mut reg);
+        (shell, reg)
+    };
+    let presses = |reg: &MockRegistry| reg.received_inputs.iter().filter(|(_, input)| *input == AppInput::CrownPress).count();
+    // What waits in Settings is not done when it was the first of two.
+    for stays in [true, false] {
+        let (mut shell, mut reg) = start(stays);
+        shell.open_settings(&mut reg);
+        shell.handle_input(ShellInput::CrownFirstPress, &mut reg);
+        assert_eq!(presses(&reg), usize::from(!stays));
+        shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
+        assert_eq!((shell.active_app(), presses(&reg)), (AppId::Dashboard, usize::from(!stays)));
+    }
+    for app in [AppId::Dashboard, AppId::Nav, AppId::Hosted, AppId::Prompter] {
+        for (stays, made) in [(true, 1), (false, 2)] {
+            let (mut shell, mut reg) = start(stays);
+            shell.open_app_internal(app, (VIEWPORT_CX, VIEWPORT_CY), &mut reg);
+            shell.handle_input(ShellInput::CrownFirstPress, &mut reg);
+            assert_eq!(presses(&reg), 1, "{app:?}: the first acts at once");
+            shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
+            assert_eq!((shell.active_app(), presses(&reg)), (app, made), "{app:?}");
+            assert!(!shell.pointer().enabled);
+            // Alone, it is not made again when no second one has come.
+            shell.handle_input(ShellInput::CrownFirstPress, &mut reg);
+            shell.handle_input(ShellInput::CrownPressSettled, &mut reg);
+            assert_eq!(presses(&reg), made + 1, "{app:?}");
+        }
+    }
+    // On a dark display the first turns it on, and the second does nothing.
+    let (mut shell, mut reg) = start(false);
+    shell.sleep_immediate();
+    shell.handle_input(ShellInput::CrownFirstPress, &mut reg);
     shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    assert_eq!(shell.active_app(), AppId::Dashboard);
-    assert!(!shell.quick_panel().is_open());
-
-    // In an app of its own the quick panel is kept.
-    shell.open_menu(&mut reg);
-    reg.pending_cmd = Some(ShellCmd::OpenApp { app: AppId::Hosted, anchor: (270.0, 70.0) });
-    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
-    assert_eq!(shell.active_app(), AppId::Hosted);
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    assert!(shell.quick_panel().is_open());
-    assert_eq!(shell.active_app(), AppId::Hosted);
-
-    // With no home app the menu is the bottom of everything and keeps the quick panel.
-    let mut reg = MockRegistry::default();
+    assert_eq!((shell.power_state(), shell.active_app(), presses(&reg)), (PowerState::Active, AppId::Dashboard, 0));
+    // With no home app the menu is the bottom of everything.
+    let mut reg = MockRegistry { stays: false, ..MockRegistry::default() };
     let mut shell = IoLocalShell::new_active(&mut reg);
+    shell.handle_input(ShellInput::CrownFirstPress, &mut reg);
+    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
     assert_eq!(shell.active_app(), AppId::Hub);
-    shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
-    assert!(shell.quick_panel().is_open());
 }
 
 #[test]
@@ -2701,6 +2285,7 @@ fn the_glasses_own_settings_are_changed_one_at_a_time_from_the_phone_and_answere
         hold_to_open: Some(false),
         extra_memory: Some(true),
         extra_memory_note: 2,
+        eyes: Some(EyeFit::default()),
     };
     // Asked, nothing is changed.
     shell.on_system_message(SystemMessage::OwnSettings(OwnSettings::default()), &mut reg);
@@ -2720,7 +2305,7 @@ fn the_glasses_own_settings_are_changed_one_at_a_time_from_the_phone_and_answere
         ..OwnSettings::default()
     };
     shell.on_system_message(SystemMessage::OwnSettings(firm), &mut reg);
-    let now = OwnSettings { look_around: Some(false), extra_memory_note: 2, ..firm };
+    let now = OwnSettings { look_around: Some(false), extra_memory_note: 2, eyes: Some(EyeFit::default()), ..firm };
     assert_eq!(
         shell.drain_outbound().as_slice(),
         &[ShellOutbound::ApplyHardwareSetting(HardwareSetting::CrownLevel(2)), ShellOutbound::TellOwnSettings(now)]
@@ -2849,7 +2434,7 @@ fn what_answers_an_alarm_reaches_nothing_under_it() {
             shell.handle_input(*input, &mut reg);
         }
         assert!(reg.received_inputs.is_empty(), "{first:?}: {:?}", reg.received_inputs);
-        assert!(!shell.quick_panel().is_open() && shell.drain_outbound().is_empty());
+        assert!(shell.drain_outbound().is_empty());
         // What comes after is the page's again.
         shell.set_now_ms(20_000);
         shell.handle_input(CrownRotate(1), &mut reg);
@@ -2979,4 +2564,374 @@ mod alert_rules {
             assert_eq!(shell.power_state(), PowerState::Active);
         }
     }
+}
+
+#[test]
+fn the_phone_is_told_while_the_navigation_page_is_in_front_and_only_then() {
+    use io_local_app_sdk::DashboardActionKind as Kind;
+    let mut reg = MockRegistry { nav_continuous: false, ..MockRegistry::default() };
+    let mut shell = IoLocalShell::new_active(&mut reg);
+    shell.system_mut().ble_connected = true;
+    let mut told = |shell: &mut IoLocalShell, reg: &mut MockRegistry, seconds: u32| -> std::vec::Vec<u8> {
+        for _ in 0..seconds * 4 {
+            shell.tick(0.25, reg);
+        }
+        shell.tick(0.02, reg);
+        let sent = shell.drain_outbound();
+        sent.iter().filter_map(|out| match out {
+            ShellOutbound::SendDashboardAction(action) if action.kind == Kind::Map => Some(action.arg),
+            _ => None,
+        }).collect()
+    };
+    let centre = (VIEWPORT_CX, VIEWPORT_CY);
+    assert_eq!(told(&mut shell, &mut reg, 2), [0u8; 0]);
+    shell.open_app_internal(AppId::Nav, centre, &mut reg);
+    assert_eq!(told(&mut shell, &mut reg, 0), [0u8; 0], "it may only be passed on the way");
+    assert!(shell.recommended_sleep_ms() <= 500);
+    assert_eq!(told(&mut shell, &mut reg, 1), [1]);
+    assert_eq!(told(&mut shell, &mut reg, 15), [0u8; 0]);
+    assert_eq!(told(&mut shell, &mut reg, 10), [1], "again after 20 seconds");
+    // Another page in front.
+    shell.open_app_internal(AppId::Dashboard, centre, &mut reg);
+    assert_eq!(told(&mut shell, &mut reg, 30), [0]);
+    // The display goes dark by itself after half a minute, and at once when the glasses are folded.
+    shell.open_app_internal(AppId::Nav, centre, &mut reg);
+    assert_eq!(told(&mut shell, &mut reg, 40), [1, 1, 0]);
+    assert_eq!(shell.power_state(), PowerState::Off);
+    shell.open_app_internal(AppId::Nav, centre, &mut reg);
+    assert_eq!(told(&mut shell, &mut reg, 1), [1]);
+    shell.sleep_immediate();
+    assert_eq!(told(&mut shell, &mut reg, 0), [0]);
+    // With no phone nothing is said; it is when the phone is back.
+    shell.system_mut().ble_connected = false;
+    shell.open_app_internal(AppId::Nav, centre, &mut reg);
+    assert_eq!(told(&mut shell, &mut reg, 1), [0u8; 0]);
+    shell.system_mut().ble_connected = true;
+    assert_eq!(told(&mut shell, &mut reg, 0), [1]);
+    // Its end is told once.
+    shell.open_app_internal(AppId::Hub, centre, &mut reg);
+    assert_eq!(told(&mut shell, &mut reg, 2), [0]);
+    // A route on the dashboard is told as that, and the Navigation page after it as the other.
+    reg.drives = true;
+    shell.open_app_internal(AppId::Dashboard, centre, &mut reg);
+    assert_eq!(told(&mut shell, &mut reg, 2), [3]);
+    shell.open_app_internal(AppId::Nav, centre, &mut reg);
+    assert_eq!(told(&mut shell, &mut reg, 2), [1]);
+}
+
+#[test]
+fn the_box_for_hey_claude_goes_at_its_time_however_still_the_head() {
+    for (title, longest) in [("Ask", 8.5), ("Card", 24.5)] {
+        let mut registry = MockRegistry::default();
+        let mut shell = IoLocalShell::new();
+        shell.on_notify_message(NotifyMessage::Toast(own_card_toast(title, "Listening...", 8_000)));
+        let mut up = 0.0;
+        while shell.toast().is_presenting() {
+            shell.set_head(Some((0.0, 20.0)));
+            shell.tick(0.05, &mut registry);
+            up += 0.05;
+        }
+        assert!(up > longest - 1.0 && up < longest, "{title}: {up}");
+    }
+}
+
+#[test]
+fn the_box_for_hey_claude_wakes_a_dark_display_and_goes_by_itself() {
+    let mut registry = MockRegistry::default();
+    let mut shell = IoLocalShell::new();
+    assert_eq!((shell.power_state(), shell.should_power_display()), (PowerState::Off, false));
+    shell.on_notify_message(NotifyMessage::Toast(own_card_toast("Ask", "Listening...", 8_000)));
+    assert!(shell.should_power_display() && shell.needs_render(&registry));
+    // The question takes its place, and then the answer.
+    shell.on_notify_message(NotifyMessage::Toast(own_card_toast("Ask", "how far is the moon? \n Thinking...", 45_000)));
+    shell.on_notify_message(NotifyMessage::Toast(own_card_toast("Card", "384,400 km.", 8_000)));
+    assert_eq!(shell.toast().active_toast().unwrap().preview.as_str(), "384,400 km.");
+    for _ in 0..(60 * 10) {
+        shell.tick(1.0 / 60.0, &mut registry);
+    }
+    // Dark again, in no app.
+    assert_eq!((shell.power_state(), shell.should_power_display()), (PowerState::Off, false));
+}
+
+mod reading {
+    use super::*;
+    use crate::toast::hold_s;
+
+    const UP: Option<(f32, f32)> = Some((0.0, 20.0));
+    const LEVEL: Option<(f32, f32)> = Some((0.0, 0.0));
+
+    fn at_home(reg: &mut MockRegistry) -> IoLocalShell {
+        let mut shell = IoLocalShell::new_active(reg);
+        shell.set_home(AppId::Dashboard, reg);
+        shell
+    }
+
+    fn banner(shell: &mut IoLocalShell, id: u32, preview: &str) {
+        let toast = NotificationToast { preview: hs(preview), ..sample_toast(id, NotifyAppKind::Generic, 7_000) };
+        shell.on_notify_message(NotifyMessage::Toast(toast));
+    }
+
+    /// Seconds until `gone`, with the head as `head` says it is after so many.
+    fn lasts(shell: &mut IoLocalShell, reg: &mut MockRegistry, head: impl Fn(f32) -> Option<(f32, f32)>, gone: impl Fn(&IoLocalShell) -> bool) -> f32 {
+        let mut up = 0.0;
+        while !gone(shell) && up < 100.0 {
+            shell.set_head(head(up));
+            shell.tick(0.05, reg);
+            up += 0.05;
+        }
+        up
+    }
+
+    fn banner_lasts(dark: bool, head: impl Fn(f32) -> Option<(f32, f32)>) -> f32 {
+        let mut reg = MockRegistry::default();
+        let mut shell = at_home(&mut reg);
+        if dark {
+            shell.sleep_immediate();
+        }
+        shell.set_now_ms(1);
+        banner(&mut shell, 5, "Running late");
+        lasts(&mut shell, &mut reg, head, |shell| !shell.toast().is_presenting())
+    }
+
+    #[test]
+    fn a_banner_stays_while_it_is_read_and_never_past_the_limit() {
+        let near = |got: f32, want: f32| assert!((got - want).abs() < 0.3, "{got}, not {want}");
+        let ttl = {
+            let mut reg = MockRegistry::default();
+            let mut shell = at_home(&mut reg);
+            banner(&mut shell, 5, "x");
+            shell.toast().active_toast().unwrap().ttl_ms as f32 / 1000.0
+        };
+        // Not known, level, or looked away: its own time.
+        for dark in [false, true] {
+            near(banner_lasts(dark, |_| None), ttl);
+            near(banner_lasts(dark, |up| Some((up * 10.0, 0.0))), ttl);
+            // The head up: until it goes down, or the limit.
+            near(banner_lasts(dark, |_| UP), ttl + hold_s(ttl));
+            near(banner_lasts(dark, |up| if up < ttl + 3.0 { UP } else { LEVEL }), ttl + 3.0);
+            near(banner_lasts(dark, |up| if up < ttl - 2.0 { UP } else { LEVEL }), ttl);
+        }
+        // Held still and level: only a banner that has the display to itself.
+        near(banner_lasts(false, |_| LEVEL), ttl);
+        near(banner_lasts(true, |_| LEVEL), ttl + hold_s(ttl));
+        // Brought to it in the first second, and then a little unsteady.
+        near(banner_lasts(true, |up| Some(if up < 0.8 { (0.0, up * -30.0) } else { (179.0 + (up as i32 % 3) as f32, -24.0) })), ttl + hold_s(ttl));
+        near(banner_lasts(true, |up| if up < ttl + 2.0 { LEVEL } else { Some((9.0, 0.0)) }), ttl + 2.0);
+        assert!([4.0, 7.0, 16.0, 40.0].iter().all(|s| s + hold_s(*s) <= (s * 3.0).min(30.0f32).max(*s)));
+    }
+
+    #[test]
+    fn a_turn_holds_the_banner_and_moves_through_a_long_one_to_its_end() {
+        let mut reg = MockRegistry::default();
+        let mut shell = at_home(&mut reg);
+        let mut backend = RecordingBackend::default();
+        let long: std::string::String = (0..40).map(|n| std::format!("word{n} ")).collect();
+        let long = &long[..230];
+        banner(&mut shell, 5, long);
+        step_and_render(&mut shell, &mut reg, &mut backend, 2, 0.2);
+        let (first, lines) = shell.toast().lines();
+        assert!(first == 0 && lines as usize > TOAST_MAX_LINES && !shell.toast().is_at_end(), "{lines}");
+        reg.received_inputs.clear();
+        for _ in 0..4 {
+            shell.tick(1.0, &mut reg);
+        }
+        shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
+        assert_eq!(shell.toast().lines().0, 1);
+        // The time begins again.
+        for _ in 0..5 {
+            shell.tick(1.0, &mut reg);
+        }
+        assert!(shell.toast().is_presenting());
+        // To the end and no further, and back.
+        shell.handle_input(ShellInput::CrownRotate(90), &mut reg);
+        assert_eq!(shell.toast().lines().0 as usize, lines as usize - TOAST_MAX_LINES);
+        assert!(shell.toast().is_at_end());
+        // More of the same message leaves the reader where they are; another begins at its start.
+        banner(&mut shell, 5, &std::format!("{long} and"));
+        assert!(shell.toast().lines().0 > 0);
+        shell.handle_input(ShellInput::CrownRotate(-90), &mut reg);
+        assert_eq!(shell.toast().lines().0, 0);
+        shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
+        banner(&mut shell, 6, long);
+        assert_eq!(shell.toast().lines().0, 0);
+        assert!(!reg.received_inputs.iter().any(|(_, input)| matches!(input, AppInput::CrownRotate(_))), "it reached the page");
+        // On a dark display it opens nothing.
+        shell.sleep_immediate();
+        banner(&mut shell, 7, long);
+        shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
+        assert_eq!(shell.power_state(), PowerState::Off);
+        assert!(shell.toast().is_presenting());
+    }
+
+    #[test]
+    fn a_long_notification_is_read_to_its_end_before_a_turn_opens_it() {
+        let mut reg = MockRegistry::default();
+        let mut shell = at_home(&mut reg);
+        let mut backend = RecordingBackend::default();
+        let long: std::string::String = (0..40).map(|n| std::format!("word{n} ")).collect();
+        let id = io_local_protocol::alerts::banner_id(9, io_local_protocol::alerts::AlertKind::Other);
+        banner(&mut shell, id, &long[..230]);
+        step_and_render(&mut shell, &mut reg, &mut backend, 2, 0.2);
+        let turn = |shell: &mut IoLocalShell, reg: &mut MockRegistry, by: i16, anew: bool| {
+            if anew {
+                shell.handle_input(ShellInput::CrownTurnBegins, reg);
+            }
+            shell.handle_input(ShellInput::CrownRotate(by), reg);
+        };
+        // Down: a line further, and its time begins again.
+        for _ in 0..4 {
+            shell.tick(1.0, &mut reg);
+        }
+        turn(&mut shell, &mut reg, 1, true);
+        assert_eq!(shell.toast().lines().0, 1);
+        for _ in 0..5 {
+            shell.tick(1.0, &mut reg);
+        }
+        assert!(shell.toast().is_presenting());
+        // The turn that reaches the end stops there, however far it goes on.
+        turn(&mut shell, &mut reg, 90, true);
+        turn(&mut shell, &mut reg, 5, false);
+        assert!(shell.toast().is_presenting() && shell.toast().is_at_end());
+        // Up goes back; down again to the end; and only a turn begun there opens it.
+        turn(&mut shell, &mut reg, -1, true);
+        assert!(shell.toast().is_presenting() && !shell.toast().is_at_end());
+        turn(&mut shell, &mut reg, 1, true);
+        turn(&mut shell, &mut reg, 1, false);
+        assert!(shell.toast().is_presenting());
+        turn(&mut shell, &mut reg, 1, true);
+        assert!(!shell.toast().is_presenting());
+        // A press puts it away from anywhere in it.
+        banner(&mut shell, id, &long[..200]);
+        step_and_render(&mut shell, &mut reg, &mut backend, 2, 0.2);
+        turn(&mut shell, &mut reg, 1, true);
+        shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+        assert!(!shell.toast().is_presenting());
+    }
+
+    #[test]
+    fn every_word_of_a_long_message_can_be_brought_up() {
+        let measure = |text: &str| text.chars().count() as f32 * 10.0;
+        let text: std::string::String = (0..60).map(|n| std::format!("w{n} ")).collect();
+        let (_, total) = wrap_toast_window(&text, 200.0, 0, &measure);
+        let mut seen = std::string::String::new();
+        for first in 0..=total - TOAST_MAX_LINES {
+            let (lines, again) = wrap_toast_window(&text, 200.0, first, &measure);
+            assert_eq!((again, lines.len()), (total, TOAST_MAX_LINES));
+            assert_eq!(lines.last().unwrap().ends_with("..."), first + TOAST_MAX_LINES < total);
+            seen.push_str(&lines[0]);
+            seen.push(' ');
+            if first + TOAST_MAX_LINES == total {
+                lines[1..].iter().for_each(|line| { seen.push_str(line); seen.push(' '); });
+            }
+        }
+        assert_eq!(seen, text);
+    }
+
+    #[test]
+    fn a_look_lasts_while_the_head_stays_up_and_ends_at_its_time_when_it_does_not() {
+        let look = |head: fn(f32) -> Option<(f32, f32)>, touched: bool| {
+            let mut reg = MockRegistry::default();
+            let mut shell = at_home(&mut reg);
+            shell.sleep_immediate();
+            shell.handle_input(ShellInput::WakeGesture, &mut reg);
+            if touched {
+                shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
+            }
+            lasts(&mut shell, &mut reg, head, |shell| shell.power_state() != PowerState::Active)
+        };
+        let near = |got: f32, want: f32| assert!((got - want).abs() < 0.5, "{got}, not {want}");
+        near(look(|_| LEVEL, false), LOOK_SLEEP_S);
+        near(look(|_| None, false), LOOK_SLEEP_S);
+        near(look(|_| UP, false), 30.0);
+        near(look(|up| if up < 20.0 { UP } else { LEVEL }, false), 20.0);
+        // Once the crown is used the usual half minute is all there is.
+        near(look(|_| UP, true), 30.0);
+    }
+
+    #[test]
+    fn a_banner_held_past_its_time_wants_no_frames() {
+        let mut reg = MockRegistry::default();
+        let mut shell = at_home(&mut reg);
+        shell.sleep_immediate();
+        banner(&mut shell, 5, "Running late");
+        while !shell.toast().is_held() {
+            shell.set_head(UP);
+            shell.tick(0.05, &mut reg);
+        }
+        assert!(shell.toast().is_presenting() && !shell.toast().is_animating());
+        // The bar is drawn once more, run out.
+        step_and_render(&mut shell, &mut reg, &mut RecordingBackend::default(), 3, 0.05);
+        assert!(shell.toast().is_held() && !shell.needs_render(&reg));
+        assert_eq!(shell.recommended_sleep_ms(), 100);
+    }
+}
+
+#[test]
+fn brightness_goes_a_step_at_a_time_up_to_auto() {
+    use io_local_app_sdk::{BRIGHTNESS_AUTO, step_brightness};
+    // The whole row, a step at a time: up to the brightest, then Auto, and there it stops.
+    let mut level = 1;
+    let mut row = std::vec![];
+    while row.last() != Some(&level) {
+        row.push(level);
+        level = step_brightness(level, 1);
+    }
+    assert_eq!(row, [1, 16, 31, 46, 61, 76, 91, 106, 121, 136, 151, 166, 181, 196, 211, 226, 241, 255, BRIGHTNESS_AUTO]);
+    assert_eq!([step_brightness(195, 1), step_brightness(225, -1), step_brightness(BRIGHTNESS_AUTO, -1)], [211, 209, 195]);
+    assert_eq!([step_brightness(200, 90), step_brightness(200, -90), step_brightness(200, 0)], [255, 15, 200]);
+}
+
+/// Tried in Settings, how the eyes are lined up shows at once and is saved only when asked: left
+/// before that, the pictures go back. From Lens it is saved as it comes.
+#[test]
+fn lining_up_the_eyes_shows_at_once_and_is_kept_only_when_saved() {
+    let mut reg = MockRegistry::default();
+    let mut shell = IoLocalShell::new_active(&mut reg);
+    shell.set_home(AppId::Dashboard, &mut reg);
+    shell.open_app_internal(AppId::Settings, (VIEWPORT_CX, VIEWPORT_CY), &mut reg);
+    let (tried, none) = (EyeFit { left: 3, right: 0, closer: -2 }, EyeFit::default());
+    let shows = |eyes| ShellOutbound::ApplyHardwareSetting(HardwareSetting::Eyes(eyes));
+    let told = |shell: &mut IoLocalShell, reg: &mut MockRegistry| {
+        shell.on_system_message(SystemMessage::OwnSettings(OwnSettings::default()), reg);
+        shell.drain_outbound().iter().find_map(|out| if let ShellOutbound::TellOwnSettings(own) = out { own.eyes } else { None })
+    };
+    for leave in [|shell: &mut IoLocalShell, reg: &mut MockRegistry| shell.close_to_hub_internal(reg), |shell: &mut IoLocalShell, _: &mut MockRegistry| shell.sleep_immediate()] {
+        shell.drain_outbound();
+        shell.apply_setting_delta(SettingDelta::SetEyes(EyeFit { left: 1, ..tried }));
+        shell.apply_setting_delta(SettingDelta::SetEyes(tried));
+        shell.tick(0.1, &mut reg);
+        assert_eq!(shell.system().eyes, tried);
+        assert_eq!(shell.drain_outbound().last(), Some(&shows(tried)));
+        assert_eq!(told(&mut shell, &mut reg), Some(none), "not kept yet");
+        leave(&mut shell, &mut reg);
+        shell.drain_outbound();
+        shell.tick(0.1, &mut reg);
+        assert_eq!(shell.system().eyes, none);
+        assert_eq!(shell.drain_outbound().as_slice(), &[shows(none)]);
+        shell.open_app_internal(AppId::Settings, (VIEWPORT_CX, VIEWPORT_CY), &mut reg);
+    }
+    shell.drain_outbound();
+    shell.apply_setting_delta(SettingDelta::SetEyes(tried));
+    shell.apply_setting_delta(SettingDelta::KeepEyes);
+    assert_eq!(shell.drain_outbound().as_slice(), &[shows(tried), ShellOutbound::KeepEyes(tried)]);
+    shell.close_to_hub_internal(&mut reg);
+    shell.tick(0.1, &mut reg);
+    assert_eq!((shell.system().eyes, told(&mut shell, &mut reg)), (tried, Some(tried)));
+    let eyes = EyeFit { left: 8, right: -8, closer: 4 };
+    shell.on_system_message(SystemMessage::OwnSettings(OwnSettings { eyes: Some(eyes), ..OwnSettings::default() }), &mut reg);
+    let sent = shell.drain_outbound();
+    assert!(sent.starts_with(&[shows(eyes), ShellOutbound::KeepEyes(eyes)]), "{sent:?}");
+}
+
+#[test]
+fn a_fixed_brightness_stays_fixed_until_auto_is_chosen() {
+    let mut reg = MockRegistry::default();
+    let mut shell = IoLocalShell::new_active(&mut reg);
+    let fixed = io_local_protocol::system::SettingsSync { brightness: 120, brightness_fixed: true, ..shell.settings_sync() };
+    shell.on_system_message(SystemMessage::SettingsSync(fixed), &mut reg);
+    assert!(shell.settings_sync().brightness_fixed);
+    shell.apply_setting_delta(SettingDelta::SetBrightness(105));
+    assert!(shell.settings_sync().brightness_fixed, "another level to hold");
+    shell.apply_setting_delta(SettingDelta::SetBrightness(io_local_app_sdk::BRIGHTNESS_AUTO));
+    assert!(!shell.settings_sync().brightness_fixed);
 }

@@ -29,7 +29,8 @@ import nand_package as nand  # noqa: E402
 import stock  # noqa: E402
 from installer import FOLDER, Installer  # noqa: E402
 from machine import SECOND, Machine, Radio  # noqa: E402
-from phone import TELEMETRY, Phone, envelope  # noqa: E402
+from lens_vectors import IMAGES, STATUS_JSON  # noqa: E402
+from phone import ORDERS, STATUS, TELEMETRY, Phone, begin, envelope, pieces  # noqa: E402
 from test_nand_package import TABLE, block0, carry_out  # noqa: E402
 from test_package_check import rows  # noqa: E402
 
@@ -42,7 +43,8 @@ END, SECOND_CORE, TRIAL = 0xA9_A000, 0xDE_0000, 0x18_8020
 RESTORING = struct.pack("<II", 0x5453_4552, 0xFFFF_FFFF ^ 0x5453_4552)
 READY = struct.pack("<II", 0x4B4F_5453, 0xFFFF_FFFF ^ 0x4B4F_5453)
 NO, DONE, FULL, BATTERY, NO_CORE, NOT_APPROVED, PACKAGE = range(7)
-OPEN, ERASE, BYTES, WRITE, CHECK, BY_UPDATER, BY_US, IO_LOCAL = range(1, 9)
+IMAGE, BROKEN = 7, 8
+OPEN, ERASE, BYTES, WRITE, CHECK, BY_UPDATER, BY_US, IO_LOCAL, REPLACE, START_OTHER = range(1, 11)
 ADVERTISING = (0x200A, b"\x01")
 
 SWITCHER = build.skeleton()["switcher"]
@@ -83,14 +85,18 @@ def table_pages():
     return {n: p for n in range(64) if (p := table[n * nand.PAGE:(n + 1) * nand.PAGE]).strip(b"\xff")}
 
 
+ELVES = {}                              # the checksum in a copy's header -> its ELF
+
+
 class Set:
     """One pair of copies, and the package they take for stock's."""
 
-    def __init__(self, files, approval="emulator only"):
-        built = build.program(approval=approval)
+    def __init__(self, files, approval="emulator only", copy_b="emulator only", **options):
+        built = build.program(approval=approval, copy_b=copy_b, **options)
         self.files, self.main = files, files["nuttx_ap.bin"]
         self.elf = {name: elf for name, (_, elf) in built.items()}
         self.image = {name: with_sums(image, files) for name, (image, _) in built.items()}
+        ELVES.update({self.image[name][0x20:0x24]: elf for name, elf in self.elf.items()})
         self.steps = nand.build(staged(files), TABLE).steps
         self.nand = carry_out(self.steps, table_pages())
 
@@ -113,7 +119,8 @@ class Set:
         return out
 
     def machine(self, flash, copy="recovery-a", nand=None, **options):
-        return Machine(flash, self.elf[copy], nand=dict(self.nand if nand is None else nand), **options)
+        at = PLACE[copy] + 0x20
+        return Machine(flash, ELVES.get(bytes(flash[at:at + 4]), self.elf[copy]), nand=dict(self.nand if nand is None else nand), **options)
 
     def whole(self, flash):
         return struct.unpack_from("<I", flash, g.FIRST)[0] == g.MAGIC and flash[g.FIRST + 4:g.FIRST + len(self.main)] == self.main[4:]
@@ -153,6 +160,7 @@ class Set:
         return [*seen, "never"], flash
 
 
+PLACE = {"recovery-a": g.A, "recovery-b": g.B}
 MADE_UP = Set(made_up_files())
 
 
@@ -197,7 +205,22 @@ class Start(unittest.TestCase):
                 machine, phone = talking(MADE_UP.flash(**state), copy)
                 later(machine, 2)
                 self.assertEqual(machine.nor(at, g.SECTOR), b"\xff" * g.SECTOR)
-                self.assertEqual(phone.ask(machine, 3), {"os": "recovery", "copy": int(copy[-1] == "b"), "package": 0, "restoring": 0, "bat": 80})
+                sums = [struct.unpack_from("<I", MADE_UP.image[f"recovery-{c}"], 0x20)[0] if there else 0 for c, there in (("a", state.get("a", True)), ("b", True))]
+                me = int(copy[-1] == "b")
+                self.assertEqual(phone.ask(machine, 3), {"os": "recovery", "copy": me, "package": 0, "restoring": 0, "bat": 80, "crc": sums[me],
+                                                         "other": sums[1 - me], "done": 0, "of": 0})
+
+    def test_what_lens_is_tested_with_is_what_it_says(self):
+        """The made-up answers in ios/InstallHarness/RecoveryVectors.swift have the form of the real ones."""
+        machine, phone = talking(MADE_UP.flash())
+        later(machine, 2)
+        phone.send(TELEMETRY, STATUS)
+        said = phone.wait(machine, TELEMETRY).decode("latin-1")
+        sums = {f'"{name}":{sum_of(MADE_UP.image[copy])}': f'"{name}":{sum_of(IMAGES[copy])}' for name, copy in (("crc", "recovery-a"), ("other", "recovery-b"))}
+        for real, made_up in sums.items():
+            self.assertEqual(said.count(real), 1)
+            said = said.replace(real, made_up)
+        self.assertEqual(said[said.index("{"):said.index("}") + 1], STATUS_JSON)
 
     def test_a_dead_radio_gives_the_other_copy_its_turn(self):
         flash, seen = MADE_UP.flash(), []
@@ -220,13 +243,17 @@ class Start(unittest.TestCase):
         machine, phone = talking(flash)
         self.assertEqual(phone.order(machine, IO_LOCAL), NO, "not a damaged one")
 
-    def test_a_crash_here_costs_io_local_a_try(self):
-        """How io-local-boot is today, and why the handover note proposes a change in it: it takes the running program
-        for io-local if an io-local lies in its place. When that change is made this test has to say the opposite."""
-        machine = MADE_UP.machine(MADE_UP.flash(tries=0))
-        self.assertEqual(machine.start(guard=g.WRITING), "ready")
-        self.assertEqual(machine.go(machine.names["_io_local_fault_bus"]), "restart", machine.fault)
-        self.assertEqual((machine.nor32(g.TRIES), machine.nor32(g.TRIES + 0x200)), (0, 0xFFFF_FFFF))
+    def test_a_crash_here_costs_io_local_nothing(self):
+        """io-local-boot is in this program too, and an io-local lies in its place: it has to know who is running."""
+        for copy, tries in (("recovery-a", 0), ("recovery-b", 1), ("recovery-a", 2)):
+            machine = MADE_UP.machine(MADE_UP.flash(tries=tries, a=copy == "recovery-a"), copy)
+            self.assertEqual(machine.start(guard=g.WRITING), "ready")
+            before = machine.nor(g.TRIES, g.SECTOR)
+            for name in ("record_flight_slot", "spend_boot_latch", "spend_boot_latch_for_crash", "rearm_boot_latch"):
+                if name in machine.names:
+                    machine.call(name, 0x100)
+            self.assertEqual(machine.go(machine.names["_io_local_fault_bus"]), "restart", machine.fault)
+            self.assertEqual(machine.nor(g.TRIES, g.SECTOR), before)
 
     def test_a_new_io_local_by_radio(self):
         new = g.seal(g.IO_LOCAL, random.Random(1).randbytes(30_000))
@@ -273,14 +300,14 @@ class Start(unittest.TestCase):
 class Nand(unittest.TestCase):
     def test_only_where_the_plan_allows(self):
         machine, phone = talking(MADE_UP.flash())
-        self.assertEqual(phone.order(machine, ERASE, 900), NO, "locked until it is opened")
+        self.assertEqual(phone.order(machine, ERASE, 600), NO, "locked until it is opened")
         self.assertEqual(phone.order(machine, OPEN), DONE)
-        self.assertEqual([phone.order(machine, ERASE, block) for block in (0, 464, 465, 995, 996, 1003, 1004, 1023)], [NO, NO, DONE, DONE, NO, NO, NO, NO])
-        self.assertEqual([phone.order(machine, WRITE, 64 * block) for block in (0, 464, 996, 1004)], [NO] * 4)
-        self.assertEqual({block for kind, block in machine.nand.changes if kind == "erase"}, {465, 900, 995})
+        self.assertEqual([phone.order(machine, ERASE, block) for block in (0, 464, 465, 656, 657, 996, 1003, 1023)], [NO, NO, DONE, DONE, NO, NO, NO, NO])
+        self.assertEqual([phone.order(machine, WRITE, 64 * block) for block in (0, 464, 657, 1003)], [NO] * 4)
+        self.assertEqual({block for kind, block in machine.nand.changes if kind == "erase"}, {465, 600, 656})
 
     def test_any_change_takes_the_record_away_first(self):
-        for order, data in ((ERASE, 900), (WRITE, 900 * 64)):
+        for order, data in ((ERASE, 600), (WRITE, 600 * 64)):
             machine, phone = talking(MADE_UP.flash())
             self.assertEqual(phone.order(machine, CHECK), DONE)
             self.assertEqual(phone.ask(machine, 3)["package"], 1)
@@ -322,6 +349,201 @@ class Nand(unittest.TestCase):
             self.assertIsNone(phone.order(machine, order))
             self.assertEqual(phone.went, "restart")
             self.assertEqual(MADE_UP.settle(bytearray(machine.nor(0, g.NOR_SIZE)))[0], way)
+
+
+# The next release: the same source, built with the log's sentences in it, so that every sector is another.
+NEXT = Set(MADE_UP.files, codes=False)
+
+
+def sum_of(image):
+    return struct.unpack_from("<I", image, 0x20)[0]
+
+
+OTHER = {"recovery-a": "recovery-b", "recovery-b": "recovery-a"}
+RECORDS = {"recovery-a": g.STARTS_A, "recovery-b": g.STARTS_B}
+
+
+def send(machine, phone, image, announced=None):
+    """An image into the recovery's memory, as a new io-local comes. Nothing is written by it."""
+    phone.send(TELEMETRY, begin(image, announced))
+    begun = phone.answer(machine)
+    if begun["ok"] != 1:
+        return begun
+    assert (begun["chunk"], begun["win"]) == (200, 8)
+    for payload, answered in pieces(image):
+        phone.send(TELEMETRY, payload)
+        reply = phone.answer(machine) if answered else None
+    assert reply == {"ok": 1, "next": len(image)}, reply
+    return begun
+
+
+REPLACING = {}
+
+
+def one_cut_while_replacing(job):
+    copy, index, how = job
+    base, history, new = REPLACING[copy]
+    flash = torn_at(base, history, index, how)
+    other = OTHER[copy]
+    place = PLACE[other]
+    old = MADE_UP.image[other]
+    writer = flash[PLACE[copy]:PLACE[copy] + 0x4_0000] == base[PLACE[copy]:PLACE[copy] + 0x4_0000]
+    whole = g.whole(flash, place)
+    # Whole only as the old one or the new one: never something in between.
+    right = not whole or flash[place:place + len(new)] == new or flash[place:place + len(old)] == old
+    seen, after = MADE_UP.settle(flash)
+    beside = all(after[a:b] == base[a:b] for a, b in ((0, place), (place + 0x4_0000, g.STARTS_A), (g.PACKAGE, g.NOR_SIZE)))
+    return index, how, seen, writer, right, whole, beside
+
+
+class TheOtherCopy(unittest.TestCase):
+    """One recovery copy writes the other, sent by the phone, and gives it the next start."""
+
+    def replace(self, copy, flash):
+        other = OTHER[copy]
+        new = NEXT.image[other]
+        machine, phone = talking(flash, copy)
+        later(machine, 2)
+        base = bytearray(machine.nor(0, g.NOR_SIZE))
+        begun = len(machine.history)
+        self.assertEqual(send(machine, phone, new)["ok"], 1)
+        self.assertEqual(len(machine.history), begun, "sending writes nothing")
+        self.assertEqual(phone.order(machine, REPLACE, sum_of(new)), DONE)
+        status = phone.ask(machine, 3)
+        self.assertEqual((status["other"], status["done"], status["of"]), (sum_of(new), 0, 0))
+        return machine, phone, base, machine.history[begun:], new
+
+    def test_the_next_release_differs_in_every_sector(self):
+        for copy, old in MADE_UP.image.items():
+            for at in range(0, min(len(old), len(NEXT.image[copy])), g.SECTOR):
+                self.assertNotEqual(old[at:at + g.SECTOR], NEXT.image[copy][at:at + g.SECTOR])
+
+    def test_power_cut_at_every_change(self):
+        """With io-local out of tries, so that only the two copies are there to start."""
+        for copy, state in (("recovery-a", dict(starts=(0, 3))), ("recovery-b", dict(starts=(8, 0)))):
+            _, _, base, history, new = self.replace(copy, MADE_UP.flash(**state))
+            REPLACING[copy] = base, history, new
+            other = PLACE[OTHER[copy]]
+            self.assertEqual((history[0][1:], history[0][0]), ((MADE_UP.image[OTHER[copy]][:g.SECTOR], b"\xff" * g.SECTOR), other))
+            self.assertEqual([at for at, _, _ in history[-2:]], [other, RECORDS[OTHER[copy]]], "the header last, then its starts")
+            jobs = [(copy, n, how) for n in range(len(history)) for how in ("begun", "torn", "after")]
+            ends = Counter()
+            for index, how, seen, writer, right, whole, beside in in_parallel(one_cut_while_replacing, jobs):
+                with self.subTest(copy=copy, change=index, of=len(history), how=how, seen=seen):
+                    self.assertEqual((seen[-1], len(seen)), ("whole", 2), "the first start already runs a whole recovery that advertises")
+                    self.assertIn(seen[0], ("recovery A", "recovery B"))
+                    self.assertTrue(writer and right and beside)
+                    ends[seen[0], "the other one whole" if whole else "the other one not whole"] += 1
+            self.assertEqual(ends.total(), 3 * len(history))
+            print(f"\n{copy} writes the other: {len(history)} changes, {len(jobs)} cuts, ends: {dict(ends)}")
+
+    def test_all_the_way_round(self):
+        """A writes B, B is started and proves itself, B writes A, A is started."""
+        flash = MADE_UP.flash(starts=(2, 5))
+        for copy in ("recovery-a", "recovery-b"):
+            machine, phone, _, _, _ = self.replace(copy, flash)
+            self.assertEqual(machine.nor(RECORDS[OTHER[copy]], g.SECTOR), b"\xff" * g.SECTOR, "with all its starts")
+            self.assertIsNone(phone.order(machine, START_OTHER))
+            self.assertEqual(phone.went, "restart")
+            flash = bytearray(machine.nor(0, g.NOR_SIZE))
+            self.assertEqual(flash[g.TURN:g.TURN + 8], g.TURNS[PLACE[OTHER[copy]]])
+            seen, after = MADE_UP.settle(bytearray(flash))
+            self.assertEqual(seen, [g.NAMES[PLACE[OTHER[copy]]], "whole"])
+            self.assertEqual(MADE_UP.settle(after)[0], ["recovery A", "whole"], "for one start: A, of the two, is the usual one")
+            # `replace` starts it from `flash`, where its turn is still to come.
+        for copy in PLACE:
+            self.assertEqual(flash[PLACE[copy]:PLACE[copy] + len(NEXT.image[copy])], NEXT.image[copy])
+
+    def test_cuts_while_the_next_start_is_given_away(self):
+        for copy, used in (("recovery-a", b""), ("recovery-b", bytes(16))):
+            base = MADE_UP.flash(starts=(8, 0) if copy == "recovery-b" else (0, 0))
+            base[g.TURN:g.TURN + len(used)] = used
+            machine, phone = talking(base, copy)
+            later(machine, 2)
+            base, begun = bytearray(machine.nor(0, g.NOR_SIZE)), len(machine.history)
+            self.assertIsNone(phone.order(machine, START_OTHER))
+            history = machine.history[begun:]
+            self.assertEqual([at for at, _, _ in history], [g.TURN] * (2 if used else 1))
+            for index in range(len(history)):
+                for how in ("begun", "torn", "after"):
+                    seen, _ = MADE_UP.settle(torn_at(base, history, index, how))
+                    self.assertEqual((seen[-1], len(seen)), ("whole", 2))
+                    if (index, how) == (len(history) - 1, "after"):
+                        self.assertEqual(seen[0], g.NAMES[PLACE[OTHER[copy]]])
+
+    def refused(self, answer, image=None, copy="recovery-a", number=None, files=MADE_UP, announced=None, state={}, **options):
+        machine, phone = talking(files.flash(**state), copy, files, **options)
+        later(machine, 2)
+        before = machine.nor(0, g.NOR_SIZE)
+        if image is not None:
+            self.assertEqual(send(machine, phone, image, announced)["ok"], 1)
+        self.assertEqual(phone.order(machine, REPLACE, sum_of(image or bytes(64)) if number is None else number), answer)
+        self.assertEqual(machine.nor(0, g.NOR_SIZE), before)
+        return machine, phone
+
+    def test_what_is_refused(self):
+        a, b = (NEXT.image[copy] for copy in ("recovery-a", "recovery-b"))
+        damaged = b[:5000] + bytes([b[5000] ^ 1]) + b[5001:]
+        self.refused(IMAGE)
+        self.refused(IMAGE, a)
+        self.refused(IMAGE, b, "recovery-b", state=dict(starts=(8, 0)))
+        self.refused(IMAGE, damaged)
+        self.refused(IMAGE, damaged, announced=b)
+        self.refused(IMAGE, b, number=5)
+        self.refused(IMAGE, g.seal(g.IO_LOCAL, b"io-local", 0x2000))
+        self.refused(BATTERY, b, powered=False)
+        self.refused(BATTERY, b, level=49)
+
+    def test_as_built_copy_a_does_not_write_copy_b(self):
+        plain = Set(MADE_UP.files, copy_b="")
+        self.refused(NOT_APPROVED, plain.image["recovery-b"], files=plain)
+        # The way round needs no approval: copy A lies outside the maker's area.
+        machine, phone = talking(plain.flash(starts=(8, 0)), "recovery-b", plain)
+        new = plain.image["recovery-a"]
+        send(machine, phone, new)
+        self.assertEqual(phone.order(machine, REPLACE, sum_of(new)), DONE)
+
+    def test_a_recovery_is_not_taken_for_an_io_local(self):
+        machine, phone = talking(MADE_UP.flash())
+        later(machine, 2)
+        before = machine.nor(0, g.NOR_SIZE)
+        send(machine, phone, NEXT.image["recovery-b"])
+        self.assertEqual(phone.ask(machine, 12, dict(commit=1)), {"ok": 0, "flashing": 0})
+        self.assertEqual(machine.nor(0, g.NOR_SIZE), before)
+
+    def test_while_it_writes_the_phone_can_ask_and_nothing_else_comes_in(self):
+        new = NEXT.image["recovery-b"]
+        machine, phone = talking(MADE_UP.flash())
+        send(machine, phone, new)
+        phone.send(0xF0, bytes([REPLACE]) + struct.pack("<I", sum_of(new)))
+        seen = []
+        while len(seen) < 400 and not any(business == 0xF0 for business, _ in phone.frames):
+            seen.append(phone.ask(machine, 3))
+            if seen[-1]["of"]:
+                self.assertEqual(phone.ask(machine, 10, dict(size=len(new), crc32=1, sha256="00" * 32)), {"ok": 0, "err": "busy"})
+                self.assertEqual(phone.ask(machine, 11, dict(o=0, a=1), bytes(200))["next"], len(new))
+                self.assertEqual(phone.ask(machine, 12, dict(commit=1))["ok"], 0)
+        going = [s["done"] for s in seen if s["of"]]
+        self.assertGreater(len(going), 2)
+        self.assertEqual(going, sorted(going))
+        self.assertEqual({s["of"] for s in seen if s["of"]}, {-(-len(new) // g.SECTOR) + 1})
+        self.assertEqual(struct.unpack("<I", phone.wait(machine, 0xF0))[0], DONE)
+        self.assertEqual(machine.nor(g.B, len(new)), new)
+
+    def test_a_flash_that_does_not_take_it(self):
+        new = NEXT.image["recovery-b"]
+        for sector in (0, 9):
+            machine, phone = talking(MADE_UP.flash(), bad=g.B + sector * g.SECTOR)
+            send(machine, phone, new)
+            self.assertEqual(phone.order(machine, REPLACE, sum_of(new)), BROKEN)
+            self.assertEqual(phone.ask(machine, 3)["other"], 0)
+            self.assertEqual(phone.order(machine, START_OTHER), NO, "it is not started")
+            self.assertEqual(MADE_UP.settle(bytearray(machine.nor(0, g.NOR_SIZE)))[0], ["recovery A", "whole"])
+
+    def test_not_before_a_phone_was_there(self):
+        machine = MADE_UP.machine(MADE_UP.flash())
+        self.assertEqual(machine.start(), "ready")
+        self.assertEqual([machine.say(what) for what in (REPLACE, START_OTHER)], [IMAGE, NO])
 
 
 class Refusals(unittest.TestCase):

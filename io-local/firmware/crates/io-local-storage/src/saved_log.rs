@@ -102,6 +102,9 @@ pub mod key {
     pub const MARKS: u16 = 21;
     /// The rules for alerts and how long a look lasts: `io_local_protocol::alerts::AlertRules`, 9 bytes.
     pub const ALERTS: u16 = 22;
+    /// "Eye fit" (each eye's picture up or down, and the two closer or apart): four bytes,
+    /// `[1, left+8, right+8, closer+8]`. Used by the firmware's `saved.rs`.
+    pub const EYES: u16 = 23;
 }
 
 const BLOCK_MAGIC: u32 = 0x5641_534F; // "OSAV"

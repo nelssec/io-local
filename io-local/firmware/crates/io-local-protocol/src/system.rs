@@ -13,7 +13,7 @@
 //! - `0x05`: [`GlassesStatus`] (Glasses -> Phone, 10 bytes total)
 //! - `0x06`: explicit settings read, answered with [`SettingsSync`]
 //! - `0x0C` (Phone <-> Glasses): when alerts show ([`crate::alerts`])
-//! - `0x07`: [`OwnSettings`] (Phone <-> Glasses, 9 bytes): the settings the glasses keep
+//! - `0x07`: [`OwnSettings`] (Phone <-> Glasses, 12 bytes; 9 in the first revision): the settings the glasses keep
 //!   themselves. Every one from the phone is answered with all of them as they then stand
 //! - `0x08`: [`TimeSync`] (Phone -> Glasses, 16 bytes): UTC and the time zone. Sent just
 //!   before [`ClockSync`], which older firmware goes by and which then says nothing new
@@ -43,7 +43,7 @@ pub const TAG_TIME_SYNC: u8 = 0x08;
 
 /// What the third byte of [`OwnSettings`] says: which settings there are. A later one adds its
 /// own after these and raises this; these stay where they are.
-pub const OWN_SETTINGS_REVISION: u8 = 1;
+pub const OWN_SETTINGS_REVISION: u8 = 2;
 
 /// In [`OwnSettings`], a setting that is left as it is.
 const LEAVE: u8 = 0xFF;
@@ -123,6 +123,9 @@ pub struct SettingsSync {
     /// Top panel row of the picture, `0..=60` (wire byte 13; a peer that leaves it out gets 60,
     /// the position this firmware has always used).
     pub picture_row: u8,
+    /// The brightness holds whatever the light: "Automatic brightness" is off in Lens (wire byte 14;
+    /// a peer that leaves it out has the level follow the light).
+    pub brightness_fixed: bool,
 }
 
 /// The settings that are kept on the glasses, where the wearer changes them too (`tag = 0x07`).
@@ -140,6 +143,58 @@ pub struct OwnSettings {
     pub extra_memory: Option<bool>,
     /// From the glasses: how the extra memory stands (`io_local_hal::psram_keep::Keep::note`).
     pub extra_memory_note: u8,
+    /// How the two eyes' pictures are lined up; not there in the first revision.
+    pub eyes: Option<EyeFit>,
+}
+
+/// How this wearer's two pictures are lined up, on top of what the distance asks for. All zero,
+/// as it comes, is the picture as it always was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EyeFit {
+    /// Rows the left and the right eye's picture is moved down (up when below zero).
+    pub left: i8,
+    pub right: i8,
+    /// How far the two are moved together sideways (apart when below zero), in steps of two pixels.
+    pub closer: i8,
+}
+
+impl EyeFit {
+    /// The most of each, either way.
+    pub const MOST: i8 = 8;
+    /// Bytes when saved: a version, then the three, each counted from the least.
+    pub const BYTES: usize = 4;
+    const VERSION: u8 = 1;
+
+    /// From the three, each counted from the least: 0 to 16. As on the link.
+    fn from_counted(bytes: [u8; 3]) -> Option<Self> {
+        if bytes.iter().any(|byte| *byte > Self::MOST as u8 * 2) {
+            return None;
+        }
+        let value = |byte: u8| byte as i8 - Self::MOST;
+        Some(Self { left: value(bytes[0]), right: value(bytes[1]), closer: value(bytes[2]) })
+    }
+
+    const fn counted(self) -> [u8; 3] {
+        [(self.left + Self::MOST) as u8, (self.right + Self::MOST) as u8, (self.closer + Self::MOST) as u8]
+    }
+
+    /// Pixels to the right for the left and the right eye's picture. Both even: the display
+    /// takes its rows from a whole byte on, which is two pixels.
+    pub const fn sideways(self) -> (i16, i16) {
+        let left = (self.closer as i16 + self.closer.signum() as i16) / 2 * 2;
+        (left, left - self.closer as i16 * 2)
+    }
+
+    pub const fn to_bytes(self) -> [u8; Self::BYTES] {
+        let [left, right, closer] = self.counted();
+        [Self::VERSION, left, right, closer]
+    }
+
+    /// `None` if it is not one, or holds what no wearer can have chosen.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let &[Self::VERSION, left, right, closer] = bytes else { return None };
+        Self::from_counted([left, right, closer])
+    }
 }
 
 /// Cross-device continuity / handoff command from Phone to Glasses (`tag = 0x04`).
@@ -247,6 +302,7 @@ impl SystemMessage {
                 w.write_bool(m.captions_enabled)?;
                 w.write_bool(m.translation_enabled)?;
                 w.write_u8(m.picture_row)?;
+                w.write_bool(m.brightness_fixed)?;
             }
             Self::SettingsRead => {
                 w.write_u8(TAG_SETTINGS_READ)?;
@@ -260,6 +316,9 @@ impl SystemMessage {
                 w.write_u8(m.hold_to_open.map_or(LEAVE, u8::from))?;
                 w.write_u8(m.extra_memory.map_or(LEAVE, u8::from))?;
                 w.write_u8(m.extra_memory_note)?;
+                // Counted from the least, 0 to 16.
+                let eyes = m.eyes.map_or([LEAVE; 3], EyeFit::counted);
+                w.write_raw(&eyes)?;
             }
             Self::HandoffCmd(cmd) => {
                 w.write_u8(TAG_HANDOFF_CMD)?;
@@ -345,6 +404,11 @@ impl SystemMessage {
                     Err(ProtoError::UnexpectedEof) => 60,
                     Err(e) => return Err(e),
                 };
+                let brightness_fixed = match r.read_bool() {
+                    Ok(v) => v,
+                    Err(ProtoError::UnexpectedEof) => false,
+                    Err(e) => return Err(e),
+                };
                 Ok(Self::SettingsSync(SettingsSync {
                     wake_mode,
                     distance_preset,
@@ -357,6 +421,7 @@ impl SystemMessage {
                     captions_enabled,
                     translation_enabled,
                     picture_row,
+                    brightness_fixed,
                 }))
             }
             TAG_SETTINGS_READ => Ok(Self::SettingsRead),
@@ -368,14 +433,22 @@ impl SystemMessage {
                     value if value <= top => Ok(Some(value)),
                     _ => Err(ProtoError::InvalidTag),
                 };
-                Ok(Self::OwnSettings(OwnSettings {
+                let mut own = OwnSettings {
                     look_around: most(1)?.map(|on| on != 0),
                     motion_full: most(1)?.map(|on| on != 0),
                     crown_level: most(2)?,
                     hold_to_open: most(1)?.map(|on| on != 0),
                     extra_memory: most(1)?.map(|on| on != 0),
                     extra_memory_note: r.read_u8()?,
-                }))
+                    eyes: None,
+                };
+                if r.remaining() > 0 {
+                    let bytes = [r.read_u8()?, r.read_u8()?, r.read_u8()?];
+                    if bytes != [LEAVE; 3] {
+                        own.eyes = Some(EyeFit::from_counted(bytes).ok_or(ProtoError::InvalidTag)?);
+                    }
+                }
+                Ok(Self::OwnSettings(own))
             }
             TAG_ALERT_RULES => Ok(Self::AlertRules(AlertRulesMessage::decode(&mut r)?)),
             TAG_HANDOFF_CMD => Ok(Self::HandoffCmd(HandoffCmd::from_u8(r.read_u8()?)?)),

@@ -17,10 +17,11 @@
 //!
 //! After the eight dashboards come the teleprompter's places: one for its list of scripts and
 //! [`TEXT_PAGES`] for pages of their text. They are records like the others, and move with them,
-//! so a copy into the next block takes up to 43 pages and leaves 21. At the start only the heads of
+//! so a copy into the next block takes up to 44 pages and leaves 20. At the start only the heads of
 //! the text pages are looked at: what is in them is checked when it is read, and a page being
 //! written is one that the list does not name. A firmware from before them passes over
-//! these records, and leaves them behind the first time it copies.
+//! these records, and leaves them behind the first time it copies. The last place, for the to-do
+//! list, came later still, in the same way.
 //!
 //! What a dashboard's bytes mean is not known here (`io-local-layout` checks them). A block
 //! with the audio log's header is left alone until the audio log has erased it.
@@ -35,9 +36,11 @@ pub const MAX_BYTES: usize = 1984;
 /// Bytes in a name.
 pub const NAME: usize = 20;
 /// Pages of the teleprompter's scripts, and every place there is: the dashboards, the list of
-/// scripts, and those.
+/// scripts, those, and the to-do list.
 pub const TEXT_PAGES: usize = 32;
-pub const PLACES: usize = SLOTS + 1 + TEXT_PAGES;
+pub const PLACES: usize = SLOTS + 1 + TEXT_PAGES + 1;
+/// After those: the to-do list as the phone last sent it, and what waits to be told to the phone.
+pub const TODO_LIST: u8 = PLACES as u8 - 1;
 const BLOCKS: usize = crate::saved_log::RESERVE_BLOCKS;
 const FIRST: u16 = DASH_FIRST;
 const LAST: u16 = DASH_FIRST + BLOCKS as u16 - 1;

@@ -19,12 +19,13 @@ struct GlassesView: View {
 
     /// The pages reached from here. They are named so the one that is open stays open, with
     /// whatever it is in the middle of, when the phone is folded or unfolded.
-    enum Page: Hashable { case notifications, alarms, apps, teleprompter, dashboards, mirror, maintenance }
+    enum Page: Hashable { case notifications, alarms, todos, apps, teleprompter, dashboards, mirror, maintenance }
     @State private var path: [Page] = []
     @State private var hosted = HostedApps.shared
     @State private var dashboards = DashboardLibrary.shared
     @State private var prompter = Teleprompter.shared
     @State private var alarms = WakeAlarms.shared
+    @State private var todos = TodoBoard.shared
 
     var body: some View {
         FoldSplit {
@@ -38,6 +39,8 @@ struct GlassesView: View {
                         pick(.notifications, symbol: "bell.badge", title: "Phone notifications", detail: link.notifications.on ? "On" : "Off")
                         Rule()
                         pick(.alarms, symbol: "alarm", title: "Alarms", detail: alarms.line)
+                        Rule()
+                        pick(.todos, symbol: "checklist", title: "To-dos", detail: todosLine)
                         Rule()
                         pick(.apps, symbol: "square.grid.2x2", title: "Apps", detail: appsLine)
                         Rule()
@@ -68,6 +71,11 @@ struct GlassesView: View {
                             Rule()
                             NavigationLink(value: Page.alarms) {
                                 RowLabel(symbol: "alarm", title: "Alarms", detail: alarms.line)
+                            }
+                            .buttonStyle(.plain)
+                            Rule()
+                            NavigationLink(value: Page.todos) {
+                                RowLabel(symbol: "checklist", title: "To-dos", detail: todosLine)
                             }
                             .buttonStyle(.plain)
                             Rule()
@@ -115,6 +123,7 @@ struct GlassesView: View {
                         switch page {
                         case .notifications: NotificationsView()
                         case .alarms: AlarmsView()
+                        case .todos: TodosView()
                         case .apps: HostedAppsView()
                         case .teleprompter: TeleprompterView()
                         case .dashboards: DashboardCreatorView()
@@ -149,9 +158,16 @@ struct GlassesView: View {
                     path = [.dashboards]
                 }
                 .onChange(of: link.connected) { _, _ in Task { await load() } }
+                .onChange(of: link.changesOnGlasses) { _, _ in Task { await load() } }
                 .refreshable { await Task { await load() }.value }
             }
         }
+    }
+
+    /// What Lens knows already; nothing is asked for this line.
+    private var todosLine: String {
+        guard let count = todos.count else { return DayKeeper.shared.remindersOn ? "From Apple Reminders" : "What you have to do" }
+        return count == 0 ? "Nothing to do" : "\(count) to do"
     }
 
     private var appsLine: String {
@@ -248,7 +264,7 @@ struct GlassesView: View {
             }
         }
         if link.connected {
-            Text("Changes reach the glasses as you make them. Setting a brightness turns off automatic brightness.")
+            Text("Changes reach the glasses as you make them. A brightness you set stays for five seconds and then moves with the light around it, darker in the dark. Turn automatic brightness off to hold one level. On the glasses it is in Settings.")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.horizontal, 6)
         }
 
@@ -309,10 +325,18 @@ struct GlassesView: View {
     @ViewBuilder
     private var display: some View {
         if let current = picture {
+            Toggle("Automatic brightness", isOn: Binding(
+                get: { current.follows },
+                set: { picture?.follow($0); apply() }
+            ))
+            Rule()
             NamedSlider(
                 title: "Brightness",
-                value: Binding(get: { Double(current.brightness) }, set: { picture?.brightness = Int($0.rounded()) }),
-                range: 10...255, shown: "\(Int((Double(current.brightness) / 255 * 100).rounded()))%",
+                value: Binding(get: { Double(current.brightness) }, set: {
+                    let level = Int($0.rounded())
+                    picture?.brightness = level == GlassesLink.Picture.auto ? level + 1 : level
+                }),
+                range: 10...255, shown: current.brightnessWords,
                 low: "sun.min", high: "sun.max", done: apply
             )
             Rule()

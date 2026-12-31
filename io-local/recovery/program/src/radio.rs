@@ -8,11 +8,7 @@ use io_local_bt::radio_watch::{Do, Seen, Watch};
 use io_local_bt::rnlink::Business;
 use io_local_bt::{BleAppEvent, BtController, LinkWake, hci, link_service::DiagProvider};
 
-#[derive(Default)]
-struct Answers {
-    #[cfg(feature = "update")]
-    update: update::Update,
-}
+struct Answers;
 
 impl DiagProvider for Answers {
     fn os_version(&self) -> &str {
@@ -30,7 +26,15 @@ impl DiagProvider for Answers {
     fn write_boot_status_json(&mut self, out: &mut String<384>) {
         let copy = matches!(recovery_chip::running_copy(), Copy::B) as u8;
         let (package, restoring) = (recovery_choice::package_ready(&NOW) as u8, recovery_choice::restoring(&NOW) as u8);
-        let _ = write!(out, "{{\"os\":\"recovery\",\"copy\":{copy},\"package\":{package},\"restoring\":{restoring},\"bat\":{}}}", self.battery_level_pct());
+        let _ = write!(out, "{{\"os\":\"recovery\",\"copy\":{copy},\"package\":{package},\"restoring\":{restoring},\"bat\":{}", self.battery_level_pct());
+        // The checksum of each copy, 0 for one that is not whole, and how far the writing of the other one is.
+        #[cfg(feature = "replace")]
+        {
+            let (me, other) = (recovery_chip::running_copy(), recovery_chip::running_copy().other());
+            let (done, of) = replace::progress();
+            let _ = write!(out, ",\"crc\":{},\"other\":{},\"done\":{done},\"of\":{of}", replace::sum_of(me), replace::sum_of(other));
+        }
+        let _ = out.push('}');
     }
     fn read_ram_log_chunk(&mut self, from: u32, buf: &mut [u8]) -> (usize, bool) {
         let (count, _, more) = io_local_boot::read_ram_log_chunk(from as usize, buf);
@@ -41,15 +45,15 @@ impl DiagProvider for Answers {
     }
     #[cfg(feature = "update")]
     fn fast_ota_begin(&mut self, size: u32, crc32: u32, sha256: &[u8; 32], out: &mut String<160>) {
-        self.update.begin(size, crc32, sha256, out);
+        update::state().begin(size, crc32, sha256, out);
     }
     #[cfg(feature = "update")]
     fn fast_ota_data(&mut self, offset: u32, data: &[u8], want_ack: bool, out: &mut String<128>) -> bool {
-        self.update.data(offset, data, want_ack, out)
+        update::state().data(offset, data, want_ack, out)
     }
     #[cfg(feature = "update")]
     fn fast_ota_commit(&mut self, out: &mut String<160>) -> Option<(u32, u32)> {
-        self.update.commit(out)
+        update::state().commit(out)
     }
 }
 
@@ -85,7 +89,7 @@ pub async fn task() {
     while BUSY.load(Relaxed) {
         Timer::after(Duration::from_millis(200)).await;
     }
-    let (mut answers, mut watch) = (Answers::default(), Watch::new());
+    let (mut answers, mut watch) = (Answers, Watch::new());
     let mut link = Link { bt: BtController::from_hardware(), business: Business::Other(0) };
     let _ = link.bt.init().await;
     loop {

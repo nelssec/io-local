@@ -10,7 +10,7 @@ use io_local_protocol::music::{
     LyricSyllable, MusicControl, MusicLayoutMode, MusicLyricLine, MusicMessage, MusicMeta,
     MusicStyleConfig,
 };
-use io_local_protocol::nav::NavMessage;
+use io_local_protocol::prompter::PrompterMessage;
 use io_local_ui::{
     DirtyTracker, HitTable, RectF, RenderBackend, StateHasher, StereoPainter, TextAlign, Tilt25D,
     depth, luma,
@@ -754,7 +754,7 @@ fn protocol_meta_lyric_line_ring_eviction_and_clear_lyrics() {
     assert_eq!(app.title(), "Clear Skies");
 
     // Non-music payloads must be ignored cleanly.
-    app.on_protocol(&AppPayload::Nav(NavMessage::Stop), &sys, &mut cmds);
+    app.on_protocol(&AppPayload::Prompter(PrompterMessage::Run(true)), &sys, &mut cmds);
     assert!(!app.live_mode());
     assert!(cmds.is_empty());
 

@@ -1409,3 +1409,59 @@ fn test_stereo_track_edge_and_clip_invalidation() {
         "vertically clipped shape within horizontal clip bounds must stay valid for stereo replay"
     );
 }
+
+/// The picture of each eye put higher or lower: the same picture at another height, black where
+/// it left, with nothing of the frame before; and none of it when it is not asked for.
+#[test]
+fn each_eyes_picture_is_put_higher_or_lower_and_not_at_all_as_it_comes() {
+    use crate::EyeRows;
+    use crate::cmdbuf::compute_dirty_row_span;
+    const STRIDE: usize = 304;
+    // Three frames: a few marks, other marks, and both ends of the picture.
+    let frames = [vec![(3usize, 5usize), (4, 539), (100, 270)], vec![(60, 17), (101, 270)], vec![(0, 0), (219, 539)]];
+    let drawn = |marks: &[(usize, usize)]| {
+        let (mut l8, mut tiles) = (vec![0u8; GPU_L8_STRIDE * GPU_VIEWPORT_H], [0u64; GPU_VIEWPORT_H]);
+        for &(y, x) in marks {
+            l8[y * GPU_L8_STRIDE + x] = 200;
+            tiles[y] |= 1 << (x >> 4);
+        }
+        (l8, tiles)
+    };
+    for (left, right) in [(0i8, 0i8), (3, 0), (0, -8), (8, -8), (-1, -5), (7, 2)] {
+        let mut eyes = EyeRows::new();
+        let mut buffers = [vec![0u8; STRIDE * GPU_VIEWPORT_H], vec![0u8; STRIDE * GPU_VIEWPORT_H]];
+        // What the panels hold: only the rows sent.
+        let mut panels = buffers.clone();
+        let mut prev = [[0u64; GPU_VIEWPORT_H]; 2];
+        for (n, marks) in frames.iter().chain(&frames).enumerate() {
+            // Moved in the middle of it all.
+            if n == 1 {
+                eyes.set(left, right);
+            }
+            if n == 4 {
+                eyes.forget();
+            }
+            let (l8, tiles) = drawn(marks);
+            let plain = compute_dirty_row_span(&tiles, &prev[0], &prev[1]);
+            let (first, rows) = eyes.span(plain);
+            assert!(first % 2 == 0 && rows % 2 == 0 && rows >= 2 && first + rows <= 220, "{first} {rows}");
+            if (left, right) == (0, 0) {
+                assert_eq!((first, rows), plain, "as it always was");
+            }
+            for eye in 0..2 {
+                eyes.pack(eye, &l8, GPU_L8_STRIDE, &mut buffers[eye], STRIDE, 16, DitherMode::Round, &tiles, &mut prev[eye]);
+                let sent = first as usize * STRIDE..(first + rows) as usize * STRIDE;
+                panels[eye][sent.clone()].copy_from_slice(&buffers[eye][sent]);
+                let down = if n == 0 { 0 } else { [left, right][eye] as isize };
+                let mut whole = vec![0u8; STRIDE * GPU_VIEWPORT_H];
+                pack_l8_to_gray4(&l8, GPU_L8_STRIDE, &mut whole, STRIDE, 16, GPU_VIEWPORT_W, GPU_VIEWPORT_H, DitherMode::Round);
+                for y in 0..GPU_VIEWPORT_H {
+                    let row = |bytes: &[u8], y: usize| bytes[y * STRIDE..(y + 1) * STRIDE].to_vec();
+                    let want = y.checked_add_signed(-down).filter(|y| *y < GPU_VIEWPORT_H).map_or(vec![0; STRIDE], |y| row(&whole, y));
+                    assert_eq!(row(&buffers[eye], y), want, "frame {n} eye {eye} row {y}, {left} {right}");
+                    assert_eq!(row(&panels[eye], y), want, "sent: frame {n} eye {eye} row {y}, {left} {right}");
+                }
+            }
+        }
+    }
+}

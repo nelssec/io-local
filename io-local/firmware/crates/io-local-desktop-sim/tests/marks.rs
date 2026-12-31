@@ -166,12 +166,6 @@ fn two_taps_on_the_dashboard_mark_the_moment() {
     rig.rest(2_000);
     rig.two_taps();
     assert_eq!((rig.shell.active_app(), rig.shell.marks().len()), (AppId::Dashboard, 0));
-    // In the quick panel.
-    let mut rig = Rig::new();
-    rig.input(ShellInput::CrownDoubleClick);
-    rig.rest(2_000);
-    rig.two_taps();
-    assert!(rig.shell.marks().is_empty());
     // While the phone listens for a question or translates.
     for voice in ["listening", "thinking", "translating"] {
         let mut rig = Rig::new();

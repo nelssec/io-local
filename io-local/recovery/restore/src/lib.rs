@@ -11,6 +11,9 @@
 //! the maker's program area.
 #![cfg_attr(not(test), no_std)]
 
+/// One recovery copy writes the other.
+pub mod replace;
+
 use recovery_choice::place::{FIRST_SECTOR, SECTOR, SWITCHER};
 use recovery_package::{Known, md5::Md5};
 use recovery_plan::{Approval, Checker, MAKERS_PROGRAM, RESTORE, Refusal, Step};
@@ -125,7 +128,7 @@ impl<'a> Restore<'a> {
         self.space.sector.fill(0xFF);
         self.space.sector[..piece.len()].copy_from_slice(piece);
         if at < SWITCHER {
-            write(&mut self.plan, flash, at, &self.space.sector)?;
+            write(&mut self.plan, flash, at, &self.space.sector, false)?;
             return Ok(Now::More);
         }
         // The last piece. Until here nothing was lost; from here on the updater is the way back.
@@ -133,8 +136,8 @@ impl<'a> Restore<'a> {
             return Err(Why::Sum);
         }
         self.word(flash, 0)?;
-        write(&mut self.plan, flash, SWITCHER, &self.space.sector)?;
-        write(&mut self.plan, flash, FIRST_SECTOR, &self.space.first)?;
+        write(&mut self.plan, flash, SWITCHER, &self.space.sector, false)?;
+        write(&mut self.plan, flash, FIRST_SECTOR, &self.space.first, false)?;
         self.look(flash)?;
         self.word(flash, MAGIC)?;
         Ok(Now::Done)
@@ -163,7 +166,8 @@ impl<'a> Restore<'a> {
     }
 }
 
-fn write(plan: &mut Checker, flash: &mut impl Flash, at: u32, data: &[u8; S]) -> Result<(), Why> {
+/// `backwards`: the last page of the sector first.
+fn write(plan: &mut Checker, flash: &mut impl Flash, at: u32, data: &[u8; S], backwards: bool) -> Result<(), Why> {
     let mut tries = 0;
     while !flash.is(at, data) {
         if tries == TRIES {
@@ -174,7 +178,9 @@ fn write(plan: &mut Checker, flash: &mut impl Flash, at: u32, data: &[u8; S]) ->
         if !flash.erase(at) {
             continue;
         }
-        for (page, at) in data.chunks(PAGE).zip((at..).step_by(PAGE)) {
+        for n in 0..S / PAGE {
+            let from = if backwards { S - PAGE - n * PAGE } else { n * PAGE };
+            let (page, at) = (&data[from..from + PAGE], at + from as u32);
             if page.iter().any(|byte| *byte != 0xFF) {
                 plan.step(Step::NorProgram { at, size: PAGE as u32 }).map_err(Why::Plan)?;
                 if !flash.program(at, page) {
@@ -189,6 +195,11 @@ fn write(plan: &mut Checker, flash: &mut impl Flash, at: u32, data: &[u8; S]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_package_and_io_locals_sound_agree_where_they_meet() {
+        assert_eq!(recovery_plan::STAGED, recovery_plan::Place::Nand(465, recovery_choice::PACKAGE_END_BLOCK));
+    }
 
     const SIZE: usize = 0x90_8A40; // stock 1.0.8.22's
     const WORDS: &str = "nobody, a test on the PC";

@@ -29,6 +29,10 @@ xcodebuild -project Lens.xcodeproj -scheme Lens -configuration Release -destinat
   -archivePath /tmp/tf-lens.xcarchive -derivedDataPath /tmp/tf-dd-lens CURRENT_PROJECT_VERSION=$B CODE_SIGNING_ALLOWED=NO archive \
   > /tmp/tf-lens-archive.log 2>&1 || { grep -E "error:" /tmp/tf-lens-archive.log | head -8; exit 1; }
 [ "$(shasum -a 256 < /tmp/tf-lens.xcarchive/Products/Applications/Lens.app/io-local-payload.bin | cut -d" " -f1)" = "$PAYLOAD" ] || { echo "error: the app does not hold the io-local it was given"; exit 1; }
+# No build may hold the name of a real relay: the address is typed in the app. RELAY_HOST in Local.xcconfig is that of the owner.
+HOST=$(sed -n "s/^RELAY_HOST *= *//p" Local.xcconfig | tr -d " ")
+[ -z "$HOST" ] || ! grep -rqaF "$HOST" /tmp/tf-lens.xcarchive/Products/Applications/Lens.app || { echo "error: the relay name of Local.xcconfig is in the app"; exit 1; }
+! grep -rqaE "[a-z0-9-]+\.tail[a-z0-9]{4,}\.ts\.net" /tmp/tf-lens.xcarchive/Products/Applications/Lens.app || { echo "error: a Tailscale name is in the app"; exit 1; }
 # An unsigned archive carries no entitlements and export keeps only what the binary has, so add them here.
 if [ "$PUBLIC" = 1 ]; then
   [ ! -e /tmp/tf-lens.xcarchive/Products/Applications/Lens.app/PlugIns ] || { echo "error: the share extension is in the public build"; exit 1; }

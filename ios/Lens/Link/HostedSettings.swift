@@ -10,7 +10,17 @@ struct HostedField: Sendable, Equatable, Identifiable {
         case text, secret, toggle, address
         case number(min: Double?, max: Double?, step: Double?)
         case choice([Option])
+        /// One of what the app offers while it runs.
+        case offered
+        /// Several, in the owner's order; without options, of what the app offers.
+        case pick([Option]?, max: Int)
+        /// Folders the owner makes and fills from the same.
+        case groups([Option]?)
+        /// A button. It holds nothing.
+        case action
     }
+
+    static let maxPicked = 100
 
     static let maxFields = 24
     static let maxLabel = 60
@@ -25,7 +35,40 @@ struct HostedField: Sendable, Equatable, Identifiable {
     var help = ""
     var required = false
     var preset: HostedValue?
+    /// A choice of few, side by side.
+    var segments = false
+    /// What is picked stands in the form itself, with boxes to tick.
+    var inline = false
+    /// The field whose offered list this one shares, and the only group of it that is shown.
+    var list: String?
+    var group = ""
+    /// Where its entries are.
+    var source: String { list ?? key }
     var id: String { key }
+
+    /// The running app says what there is to choose from.
+    var fromApp: Bool {
+        switch kind {
+        case .offered, .pick(nil, _), .groups(nil): true
+        default: false
+        }
+    }
+
+    /// Kept in the app's own file and not among Lens's settings, which are in the phone's backups.
+    var isListed: Bool {
+        switch kind {
+        case .offered, .pick, .groups: true
+        default: false
+        }
+    }
+
+    /// Options of the manifest as they are shown.
+    var options: [HostedItem]? {
+        switch kind {
+        case .choice(let options), .pick(let options?, _), .groups(let options?): options.map { HostedItem(value: $0.value, label: $0.label) }
+        default: nil
+        }
+    }
 
     // MARK: Reading the manifest
 
@@ -41,6 +84,10 @@ struct HostedField: Sendable, Equatable, Identifiable {
             let field = try one(row, "field \(at + 1)")
             guard !fields.contains(where: { $0.key == field.key }) else { throw problem("two fields have the key \"\(field.key)\"") }
             fields.append(field)
+        }
+        for field in fields {
+            guard let list = field.list else { continue }
+            guard let owner = fields.first(where: { $0.key == list }), owner.fromApp, owner.list == nil, owner.key != field.key else { throw problem("list of \"\(field.key)\" has to be the key of another field with \"from\": \"app\" that has a list of its own") }
         }
         return fields
     }
@@ -83,8 +130,38 @@ struct HostedField: Sendable, Equatable, Identifiable {
             if let min, let max, min >= max { throw problem("min of \(place) has to be below its max") }
             if let step, step <= 0 { throw problem("step of \(place) has to be above zero") }
             kind = .number(min: min, max: max, step: step)
+        case "choice" where row["from"] != nil:
+            known.insert("from")
+            _ = try offered()
+            kind = .offered
+        case "pick":
+            known.formUnion(["from", "options", "max", "inline"])
+            let max = try number("max") ?? Double(maxPicked)
+            guard (1...Double(maxPicked)).contains(max), max == max.rounded() else { throw problem("max of \(place) has to be a whole number from 1 to \(maxPicked)") }
+            kind = .pick(try offered() ? nil : try options(), max: Int(max))
+        case "groups":
+            known.formUnion(["from", "options"])
+            kind = .groups(try offered() ? nil : try options())
+        case "action":
+            known.subtract(["required", "default"])
+            kind = .action
         case "choice":
-            known.insert("options")
+            known.formUnion(["options", "style"])
+            let all = try options()
+            if let style = row["style"] {
+                guard style as? String == "segments", all.count <= 4 else { throw problem("the style of \(place) can be segments, for 2 to 4 options") }
+            }
+            kind = .choice(all)
+        default: throw problem("the kind of \(place) has to be text, secret, number, switch, choice, pick, groups, action or address")
+        }
+        /// Whether the app offers the entries, and not the manifest.
+        func offered() throws -> Bool {
+            guard let from = row["from"] else { return false }
+            guard from as? String == "app", row["options"] == nil else { throw problem("from of \(place) can only be \"app\", and then without options") }
+            known.formUnion(["list", "group"])
+            return true
+        }
+        func options() throws -> [Option] {
             guard let rows = row["options"] as? [Any], (2...maxOptions).contains(rows.count) else { throw problem("\(place) needs 2 to \(maxOptions) options") }
             var options: [Option] = []
             for item in rows {
@@ -99,19 +176,26 @@ struct HostedField: Sendable, Equatable, Identifiable {
                 guard !options.contains(where: { $0.value == option.value }) else { throw problem("two options of \(place) are the same") }
                 options.append(option)
             }
-            kind = .choice(options)
-        default: throw problem("the kind of \(place) has to be text, secret, number, switch, choice or address")
+            return options
         }
         if let odd = row.keys.filter({ !known.contains($0) }).min() { throw problem("\(place) has \"\(odd.prefix(30))\", which Lens does not know") }
 
         var field = HostedField(key: key, label: label, kind: kind, help: try words("help", maxHelp, in: row, place), required: try flag("required"))
+        field.segments = row["style"] != nil
+        field.inline = try flag("inline")
+        field.group = try words("group", HostedItem.maxGroup, in: row, place)
+        if let list = row["list"] {
+            guard let list = list as? String else { throw problem("list of \(place) is the key of another field") }
+            field.list = list
+        }
         if let raw = row["default"] {
             guard kind != .secret else { throw problem("\(place) is a secret, and a secret has no default") }
+            guard !field.isListed else { throw problem("\(place) has a default, and what the owner picks has none") }
             var value: HostedValue?
             switch kind {
             case .toggle: value = Self.flag(raw).map { .flag($0) }
             case .number: value = Self.number(raw).map { .number($0) }
-            case .address: value = (raw as? String).flatMap { try? HostedHome.read($0) }.map { .text($0.origin) }
+            case .address: value = (raw as? String).flatMap { try? HostedHome.read($0) }.flatMap { $0.overTailscale ? nil : .text($0.origin) }
             default: value = (raw as? String).map { .text($0) }
             }
             guard let value, field.fits(value) else { throw problem("the default of \(place) does not fit it") }
@@ -120,7 +204,7 @@ struct HostedField: Sendable, Equatable, Identifiable {
         return field
     }
 
-    private static func isKey(_ key: String) -> Bool {
+    static func isKey(_ key: String) -> Bool {
         (1...32).contains(key.utf8.count) && (97...122).contains(key.utf8.first!)
             && key.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95 }
     }
@@ -159,6 +243,25 @@ struct HostedField: Sendable, Equatable, Identifiable {
         case .choice(let options):
             guard options.contains(where: { $0.value == typed }) else { throw bad("Choose one of the options.") }
             return .text(typed)
+        case .action: return nil
+        case .offered:
+            guard fits(.text(typed)) else { throw bad("Choose one from the list.") }
+            return .text(typed)
+        case .pick(_, let max):
+            guard let picked = try? JSONDecoder().decode([String].self, from: Data(typed.utf8)) else { throw bad("Choose from the list.") }
+            guard picked.count <= max else { throw bad("At most \(max).") }
+            guard fits(.list(picked)) else { throw bad("Choose from the list.") }
+            return picked.isEmpty ? nil : .list(picked)
+        case .groups:
+            guard var folders = try? JSONDecoder().decode([HostedFolder].self, from: Data(typed.utf8)) else { throw bad("Choose from the list.") }
+            for at in folders.indices { folders[at].name = folders[at].name.trimmingCharacters(in: .whitespaces) }
+            guard folders.count <= HostedFolder.maxFolders else { throw bad("At most \(HostedFolder.maxFolders) folders.") }
+            guard folders.allSatisfy({ !$0.name.isEmpty }) else { throw bad("Every folder needs a name.") }
+            guard folders.allSatisfy({ $0.items.count <= HostedFolder.maxItems }), folders.reduce(0, { $0 + $1.items.count }) <= HostedFolder.maxTogether else {
+                throw bad("At most \(HostedFolder.maxItems) in a folder, and \(HostedFolder.maxTogether) in all.")
+            }
+            guard fits(.folders(folders)) else { throw bad("A folder's name is one line of at most \(HostedFolder.maxName) characters.") }
+            return folders.isEmpty ? nil : .folders(folders)
         case .number(let min, let max, let step):
             guard var number = Double(typed.replacingOccurrences(of: ",", with: ".")), number.isFinite, abs(number) <= 1e12 else { throw bad("Type a number.") }
             if let min, number < min { throw bad("At least \(HostedValue.words(min)).") }
@@ -193,18 +296,30 @@ struct HostedField: Sendable, Equatable, Identifiable {
         case (.address, .text(let text)): (try? HostedHome.read(text))?.origin == text
         case (.choice(let options), .text(let text)): options.contains { $0.value == text }
         case (.number(let min, let max, _), .number(let number)): number >= min ?? -.infinity && number <= max ?? .infinity
+        case (.offered, .text(let text)): HostedItem.isValue(text)
+        case (.pick(let options, let max), .list(let picked)): picked.count <= max && Self.are(picked, options)
+        case (.groups(let options), .folders(let folders)):
+            folders.count <= HostedFolder.maxFolders && folders.reduce(0) { $0 + $1.items.count } <= HostedFolder.maxTogether && folders.allSatisfy {
+                !$0.name.isEmpty && HostedItem.line($0.name, HostedFolder.maxName) == $0.name && $0.items.count <= HostedFolder.maxItems && Self.are($0.items, options)
+            }
         default: false
         }
+    }
+
+    /// Each once; and of the manifest's options, if those are what there is. What an app offered may be
+    /// gone from its list for a while, so that is not looked up.
+    private static func are(_ picked: [String], _ options: [Option]?) -> Bool {
+        Set(picked).count == picked.count && picked.allSatisfy { one in options?.contains { $0.value == one } ?? HostedItem.isValue(one) }
     }
 }
 
 /// What a field holds. A secret cannot be printed or encoded by mistake.
 enum HostedValue: Sendable, Equatable, Codable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
-    case text(String), number(Double), flag(Bool), secret(String)
+    case text(String), number(Double), flag(Bool), secret(String), list([String]), folders([HostedFolder])
 
     init(from decoder: any Decoder) throws {
         let box = try decoder.singleValueContainer()
-        if let flag = try? box.decode(Bool.self) { self = .flag(flag) } else if let number = try? box.decode(Double.self) { self = .number(number) } else { self = .text(try box.decode(String.self)) }
+        if let flag = try? box.decode(Bool.self) { self = .flag(flag) } else if let number = try? box.decode(Double.self) { self = .number(number) } else if let text = try? box.decode(String.self) { self = .text(text) } else if let list = try? box.decode([String].self) { self = .list(list) } else { self = .folders(try box.decode([HostedFolder].self)) }
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -213,18 +328,24 @@ enum HostedValue: Sendable, Equatable, Codable, CustomStringConvertible, CustomD
         case .text(let text): try box.encode(text)
         case .number(let number): try box.encode(number)
         case .flag(let flag): try box.encode(flag)
+        case .list(let list): try box.encode(list)
+        case .folders(let folders): try box.encode(folders)
         case .secret: throw EncodingError.invalidValue("(secret)", .init(codingPath: encoder.codingPath, debugDescription: "a secret is kept in the keychain only"))
         }
     }
 
     static func words(_ number: Double) -> String { number == number.rounded() && abs(number) < 1e15 ? String(Int(number)) : String(number) }
 
-    /// As it stands in the form.
+    static func json(_ value: some Encodable) -> String { (try? JSONEncoder().encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? "[]" }
+
+    /// As it stands in the form; a list as JSON.
     var typed: String {
         switch self {
         case .text(let text), .secret(let text): text
         case .number(let number): Self.words(number)
         case .flag(let flag): flag ? "true" : "false"
+        case .list(let list): Self.json(list)
+        case .folders(let folders): Self.json(folders)
         }
     }
 
@@ -233,6 +354,8 @@ enum HostedValue: Sendable, Equatable, Codable, CustomStringConvertible, CustomD
         case .text(let text), .secret(let text): text
         case .number(let number): number
         case .flag(let flag): flag
+        case .list(let list): list
+        case .folders(let folders): folders.map { ["name": $0.name, "items": $0.items] as [String: Any] }
         }
     }
 
@@ -254,7 +377,13 @@ struct HostedSettings: Sendable, Equatable {
     init(_ fields: [HostedField], kept: [String: HostedValue]) {
         for field in fields {
             guard let value = kept[field.key].flatMap({ field.fits($0) ? $0 : nil }) ?? field.preset else {
-                if field.kind == .toggle { values[field.key] = .flag(false) } else if field.required { missing.append(field.label) }
+                switch field.kind {
+                case .toggle: values[field.key] = .flag(false)
+                case .pick: values[field.key] = .list([])
+                case .groups: values[field.key] = .folders([])
+                default: break
+                }
+                if field.kind != .toggle, field.required { missing.append(field.label) }
                 continue
             }
             values[field.key] = value
@@ -281,6 +410,8 @@ struct HostedAllowed: Codable, Equatable {
     /// Addresses on the home network, and for one whose certificate the phone does not know, the
     /// fingerprint the owner agreed to. Empty text: none.
     var home: [String: String] = [:]
+    /// It may leave a notice that is shown when it is closed (`HostedNotices`).
+    var notices = false
 
     init(file: String) { self.file = file }
 
@@ -291,6 +422,7 @@ struct HostedAllowed: Codable, Equatable {
         calendar = try box.decode(Bool.self, forKey: .calendar)
         // Lens before 29 December 2026 did not write this.
         home = try box.decodeIfPresent([String: String].self, forKey: .home) ?? [:]
+        notices = try box.decodeIfPresent(Bool.self, forKey: .notices) ?? false
     }
 
     /// Leave belongs to an address, not to the field it was typed in: with another address there,
@@ -362,6 +494,8 @@ struct HostedValues {
     static let key = "hostedAppsSettings"
     let defaults: UserDefaults
     let vault: any HostedVault
+    /// The file of an app's own, where what was chosen from its lists is kept.
+    let lists: (String) -> HostedLists
 
     /// No package name has a space in it, so one app's names never begin like another's.
     private func name(_ app: String, _ key: String) -> String { app + " " + key }
@@ -374,6 +508,7 @@ struct HostedValues {
     func settings(_ app: String, _ fields: [HostedField]) -> HostedSettings {
         var values = kept[app] ?? [:]
         for field in fields where field.kind == .secret { values[field.key] = (try? vault.read(name(app, field.key))).flatMap { $0 }.map { .secret($0) } }
+        for field in fields where field.isListed { values[field.key] = lists(app).answer(field.key) }
         return HostedSettings(fields, kept: values)
     }
 
@@ -382,8 +517,11 @@ struct HostedValues {
         for field in fields {
             if field.kind == .secret {
                 try vault.write(values[field.key]?.typed, name(app, field.key))
+            } else if field.isListed {
+                try lists(app).keep(values[field.key], field.key)
             } else { plain[field.key] = values[field.key] }
         }
+        if fields.contains(where: \.isListed) { lists(app).flush() }
         var all = kept
         all[app] = plain.isEmpty ? nil : plain
         kept = all
@@ -396,6 +534,7 @@ struct HostedValues {
         var all = kept
         all[app] = all[app]?.filter { wanted[$0.key]?.fits($0.value) == true }
         kept = all
+        try lists(app).replaced(fields)
         for item in try vault.names() where item.hasPrefix(name(app, "")) {
             if !sameMaker || wanted[String(item.dropFirst(app.count + 1))]?.kind != .secret { try vault.write(nil, item) }
         }
@@ -406,6 +545,7 @@ struct HostedValues {
         all[app] = nil
         kept = all
         for item in try vault.names() where item.hasPrefix(name(app, "")) { try vault.write(nil, item) }
+        try lists(app).remove()
     }
 
     /// The keychain outlives a deleted Lens: take out what belongs to no app that is here.

@@ -103,6 +103,7 @@ private func relayLike(sorts: JSONValue = Say.claude("GENERAL"), answers: String
         try same(Stub.asked.count, 0, "something was sent")
         let reply = try await bench.say("So. Hey, Claude, how many ounces are in a pound?")
         try same(reply["pushes"], ["Claude: thinking..."])
+        try same(reply["call"], ["question": "how many ounces are in a pound?", "said": "Claude: thinking..."])
         try same(await bench.later(reply), ["card": "", "kind": "", "pushes": ["16 ounces."]])
         let plain = Stub.asked.first { system($0.body) == prompts.ask }?.body
         try same(plain, ["model": "claude-opus-5-5", "max_tokens": 2000, "fallbacks": "default", "output_config": ["effort": "low"], "system": .string(prompts.ask),
@@ -198,6 +199,35 @@ private func relayLike(sorts: JSONValue = Say.claude("GENERAL"), answers: String
         try same(try await Bench(PhoneFirst(account: client(ownServer))).mind.answer("What is the weather in Lisbon?"), ["answer": "Not looked up: Mild, I think.", "from": "general"])
     }
 
+    await test("a question in a conversation goes with what was said before it, to the sorting and to the answer") {
+        let turns: JSONValue = [["question": "How far is the moon?", "answer": "384,400 km. More?"]]
+        let before = prompts.before(turns)
+        try expect(before.contains("The wearer: How far is the moon?\nYou: 384,400 km. More?"), before)
+        relayLike(answers: "And the sun 150 million.")
+        try same(try await Bench().mind.answer("go on", talk: turns), ["answer": "And the sun 150 million.", "from": "general"])
+        try same(Stub.asked.count, 2)
+        try same(Stub.asked.filter { user($0.body).hasPrefix(before) }.count, 2)
+        try same(Stub.asked.filter { system($0.body) == prompts.ask + prompts.talk }.count, 1)
+        // The first of a conversation has nothing before it, and one by itself is asked as it always was.
+        relayLike()
+        _ = try await Bench().mind.answer("What is the capital of France?", talk: [])
+        try same(Stub.asked.filter { system($0.body) == prompts.ask + prompts.talk }.map { user($0.body) }, ["What is the capital of France?"])
+        // Looked up on the web, with the turns too.
+        Stub.play { body in
+            if system(body) == prompts.sort { return .json(call("look_up", ["query": "distance sun"])) }
+            return .json(Say.claude("150 million km."))
+        }
+        try same(try await Bench().mind.answer("and the sun?", talk: turns)["from"], "web")
+        try same(Stub.asked.filter { system($0.body) == prompts.web + prompts.talk && user($0.body).hasPrefix(before) }.count, 1)
+        // Apple's model, with no key.
+        Stub.lay()
+        let phone = FakePhone(.success(AIReply(text: "150 million km.")))
+        try same(try await Bench(PhoneFirst(phone: phone)).mind.answer("and the sun?", talk: turns)["answer"], "150 million km.")
+        try same(phone.asked.map(\.user), [before + "and the sun?"])
+        try same(phone.asked.map(\.system), [prompts.ask + prompts.talk])
+        try same(Stub.asked.count, 0, "something left the phone")
+    }
+
     await test("with no key Apple's model answers, says when it could not look, and to-dos are kept in the wearer's own words") {
         Stub.lay()
         let phone = FakePhone(.success(AIReply(text: "16.")), .success(AIReply(text: "About 60.")))
@@ -283,6 +313,26 @@ private func relayLike(sorts: JSONValue = Say.claude("GENERAL"), answers: String
         meter.cap = .init(dollars: 0, off: true)
         try same(try await bench.mind.answer("Who wrote Dune?")["answer"], "Paris.")
         try expect(meter.today.dollars > 0, "it is counted all the same")
+    }
+
+    await test("a call to the assistant does not wait for the card of the sentence before it") {
+        let written = DispatchSemaphore(value: 0)
+        Stub.play { body in
+            if user(body).contains("far is the moon") { _ = written.wait(timeout: .now() + 4) }
+            return .json(Say.claude("384,400 km on average"))
+        }
+        let bench = Bench(settings: .init(cards: true))
+        let began = Date()
+        async let first = bench.say("How far is the moon?")
+        try await Task.sleep(for: .milliseconds(300))
+        let reply = try await bench.say("Hey Claude, who wrote Dune?")
+        let took = Date().timeIntervalSince(began)
+        written.signal()
+        try same(reply["call"]?["question"], "who wrote Dune?")
+        try expect(took < 2, "it waited \(took) s")
+        try same(try await first["card"], "384,400 km on average")
+        // Its answer too, or its requests are counted with the next test's.
+        _ = await bench.later(reply)
     }
 
     await test("cards, when they are on: an answer, a task into Reminders, a look-up afterwards, nothing twice, and nothing over length") {

@@ -4,7 +4,7 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use crate::GPU_VIEWPORT_H;
+use crate::{GPU_VIEWPORT_H, GPU_VIEWPORT_W};
 
 /// Cortex-M55 Media and VFP Feature Register 1 (`SCB_MVFR1`).
 ///
@@ -628,8 +628,8 @@ pub fn pack_l8_to_gray4_tiled(
     width: usize,
     height: usize,
     dither: DitherMode,
-    cur_tiles: &[u64; GPU_VIEWPORT_H],
-    prev_tiles: &mut [u64; GPU_VIEWPORT_H],
+    cur_tiles: &[u64],
+    prev_tiles: &mut [u64],
 ) {
     if dither != DitherMode::Round || height > GPU_VIEWPORT_H || width != 540 {
         pack_l8_to_gray4(
@@ -648,6 +648,7 @@ pub fn pack_l8_to_gray4_tiled(
 
     let packed_cols = width / 2;
     debug_assert!(width <= l8_stride);
+    debug_assert!(cur_tiles.len() >= height && prev_tiles.len() >= height);
     debug_assert!(margin_left_bytes + packed_cols <= gray4_stride);
     debug_assert!(l8_buf.len() >= height.saturating_mul(l8_stride));
     debug_assert!(gray4_buf.len() >= height.saturating_mul(gray4_stride));
@@ -813,5 +814,97 @@ pub fn pack_l8_to_gray4_tiled(
                 }
             }
         }
+    }
+}
+
+/// How many rows down each eye's picture is put (up when below zero), so that both stand at the
+/// same height for this wearer. The rows are put there as they are packed: no byte is touched
+/// twice, and the rows moved off the display are not packed at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EyeRows {
+    wanted: [i8; 2],
+    /// What each eye's buffer holds now.
+    drawn: [i8; 2],
+}
+
+impl EyeRows {
+    /// A buffer that holds something else.
+    const UNKNOWN: i8 = i8::MIN;
+
+    pub const fn new() -> Self {
+        Self { wanted: [0; 2], drawn: [0; 2] }
+    }
+
+    /// From the next frame on. Between frames only: both eyes of one are moved as wanted at its start.
+    pub fn set(&mut self, left: i8, right: i8) {
+        self.wanted = [left, right];
+    }
+
+    pub const fn wanted(&self) -> (i8, i8) {
+        (self.wanted[0], self.wanted[1])
+    }
+
+    /// The buffers may hold something that was not packed here.
+    pub fn forget(&mut self) {
+        if self.wanted != [0; 2] {
+            self.drawn = [Self::UNKNOWN; 2];
+        }
+    }
+
+    /// The rows of the display to send for both eyes, given the picture's own that changed: one
+    /// span for the two, as the display wants it. All of them when a picture was moved.
+    pub fn span(&self, (first, rows): (u16, u16)) -> (u16, u16) {
+        if self.wanted != self.drawn {
+            return (0, GPU_VIEWPORT_H as u16);
+        }
+        if self.wanted == [0; 2] {
+            return (first, rows);
+        }
+        let [left, right] = self.wanted.map(i32::from);
+        let from = (first as i32 + left.min(right)).clamp(0, GPU_VIEWPORT_H as i32 - 2) & !1;
+        let to = ((first + rows) as i32 + left.max(right) + 1).clamp(from + 2, GPU_VIEWPORT_H as i32) & !1;
+        (from as u16, (to - from) as u16)
+    }
+
+    /// [`pack_l8_to_gray4_tiled`] of the whole picture into `eye`'s buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack(
+        &mut self,
+        eye: usize,
+        l8: &[u8],
+        l8_stride: usize,
+        gray4: &mut [u8],
+        gray4_stride: usize,
+        margin_left_bytes: usize,
+        dither: DitherMode,
+        cur_tiles: &[u64; GPU_VIEWPORT_H],
+        prev_tiles: &mut [u64; GPU_VIEWPORT_H],
+    ) {
+        let down = self.wanted[eye];
+        if self.drawn[eye] != down {
+            gray4.fill(0);
+            prev_tiles.fill(0);
+            self.drawn[eye] = down;
+        }
+        // The first row packed, and where it goes.
+        let (from, to) = (down.min(0).unsigned_abs() as usize, down.max(0) as usize);
+        pack_l8_to_gray4_tiled(
+            &l8[from * l8_stride..],
+            l8_stride,
+            &mut gray4[to * gray4_stride..],
+            gray4_stride,
+            margin_left_bytes,
+            GPU_VIEWPORT_W,
+            GPU_VIEWPORT_H - from - to,
+            dither,
+            &cur_tiles[from..],
+            &mut prev_tiles[from..],
+        );
+    }
+}
+
+impl Default for EyeRows {
+    fn default() -> Self {
+        Self::new()
     }
 }

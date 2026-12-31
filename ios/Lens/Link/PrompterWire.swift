@@ -56,14 +56,21 @@ enum PrompterWire {
 
     /// Where the open page is.
     struct Place: Sendable, Equatable {
+        /// 0: a page that followed the voice, or could have, was closed.
         var slot: Int
         var running: Bool, ended: Bool
+        /// It follows the wearer's voice. Never from firmware that does not know how.
+        var following = false
         var speed: Int
         /// The first word of the line being read, counted from 0.
         var word: Int
     }
 
-    enum Ask: UInt8, Sendable { case list = 1, begin, part, delete, show, run, place }
+    enum Ask: UInt8, Sendable { case list = 1, begin, part, delete, show, run, place, follow }
+
+    /// What the glasses are told of following the voice. Whether the page does is the wearer's choice: only `begin`
+    /// starts it from here. (`Follow` in the firmware.)
+    enum Follow: UInt8, Sendable { case off = 0, waits, hears, begin, done, paused, rests }
 
     // MARK: To the glasses
 
@@ -81,9 +88,14 @@ enum PrompterWire {
         }
     }
 
-    /// The wearer has reached this word: the page glides there. For following the voice, later;
-    /// nothing in Lens sends it yet.
+    /// The page glides to this word, whatever it is doing. Firmware from before `follow` knows this one.
     static func place(_ slot: Int, word: Int) -> Data { message(.place, [UInt8(clamping: slot)] + two(word)) }
+
+    /// Following the wearer's voice: how it stands, the word that is said next and the pace in words a minute (0: not
+    /// known). Older firmware takes it for nothing. With slot 0 it only asks the open page to say where it is.
+    static func follow(_ slot: Int, _ how: Follow, lines: Bool = false, word: Int = 0, pace: Int = 0) -> Data {
+        message(.follow, [UInt8(clamping: slot), how.rawValue | (lines ? 0x80 : 0)] + two(word) + [UInt8(clamping: pace)])
+    }
 
     private static func two(_ value: Int) -> [UInt8] { let value = UInt16(clamping: value); return [UInt8(value & 0xFF), UInt8(value >> 8)] }
 
@@ -112,7 +124,7 @@ enum PrompterWire {
 
     static func place(in frame: RNLink.Frame) -> Place? {
         guard let b = body(frame, 0x83, 9) else { return nil }
-        return Place(slot: Int(b[3]), running: b[4] & 1 != 0, ended: b[4] & 2 != 0, speed: Int(b[5]) | Int(b[6]) << 8, word: Int(b[7]) | Int(b[8]) << 8)
+        return Place(slot: Int(b[3]), running: b[4] & 1 != 0, ended: b[4] & 2 != 0, following: b[4] & 4 != 0, speed: Int(b[5]) | Int(b[6]) << 8, word: Int(b[7]) | Int(b[8]) << 8)
     }
 
     // MARK: A script as the glasses take it
@@ -145,6 +157,45 @@ enum PrompterWire {
         let seconds = letters * 10 / max(speed, 60)
         return seconds >= 60 ? "\((seconds + 30) / 60) min" : "\((seconds / 10 + 1) * 10) s"
     }
+}
+
+/// What to send of the voice's place, and when: about three times a second at most, and only what has changed.
+struct FollowPace: Sendable {
+    /// The recogniser is about this far behind the voice, in seconds: the page is sent that much further on.
+    static let ahead = 0.8
+    static let apart = 1.0 / 3
+
+    let slot: Int, count: Int
+    /// One line at a time: the line stays until its last word has been heard, so nothing is sent ahead of the voice.
+    var lines = false
+    private var told: PrompterWire.Follow?
+    private var word = 0
+    private var place = 0
+    private var at = -Double.infinity
+
+    init(slot: Int, count: Int, lines: Bool = false) { (self.slot, self.count, self.lines) = (slot, count, lines) }
+
+    /// `nil` when there is nothing new to say, or not yet: then it is asked again a little later.
+    mutating func next(hears: Bool, place now: Int, pace: Int?, at clock: Double) -> Data? {
+        let how: PrompterWire.Follow = hears ? .hears : .waits
+        // The glasses take a word before the last one for a line that is read again, so none is sent for anything else.
+        let ahead = lines ? now : min(now + Int((Double(pace ?? 0) * Self.ahead / 60).rounded()), count)
+        let next = !hears ? word : now < place ? now : max(ahead, word)
+        guard clock - at >= Self.apart, how != told || next != word else { return nil }
+        (told, word, at) = (how, next, clock)
+        if hears { place = now }
+        return PrompterWire.follow(slot, how, lines: lines, word: next, pace: pace ?? 0)
+    }
+
+    /// One line at a time: the wearer has stopped, and a last word was not made out (`LastWord`). `nil`: not yet.
+    mutating func rests(at clock: Double) -> Data? {
+        guard lines, told == .hears, word == place, clock - at >= Self.apart else { return nil }
+        at = clock
+        return PrompterWire.follow(slot, .rests, lines: true, word: word)
+    }
+
+    /// The wearer went elsewhere by hand.
+    mutating func moved(to word: Int) { (self.word, place, told) = (word, word, nil) }
 }
 
 /// One connection's teleprompter: puts scripts on the glasses and opens them there. Everything else
@@ -222,4 +273,7 @@ actor PrompterDesk {
     func show(_ slot: Int, run: Bool) async throws { try await session.postHosted([PrompterWire.message(.show, [UInt8(clamping: slot), run ? 1 : 0])]) }
 
     func run(_ on: Bool) async throws { try await session.postHosted([PrompterWire.message(.run, [on ? 1 : 0])]) }
+
+    /// One of `PrompterWire.follow`.
+    func tell(_ message: Data) async throws { try await session.postHosted([message]) }
 }

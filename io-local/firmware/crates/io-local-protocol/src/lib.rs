@@ -21,7 +21,7 @@
 //! | `0xF1` (`Business::NativeAppData`) | [`CHANNEL_APP`] | `[0x01, app_tag, msg_tag]` |
 //!
 //! ## Sub-app tags on `CHANNEL_APP` (`0xF1`)
-//! - [`APP_TAG_NAV`] = `0x01` (`nav::NavMessage`: `0x01` Summary, `0x02` VectorFrame, `0x03` Stop)
+//! - `0x01` was a route with buildings, which nothing sends: Lens has the dashboard's fields for it. It is not to be used again.
 //! - [`APP_TAG_MUSIC`] = `0x02` (`music::MusicMessage`: `0x01` Meta, `0x02` LyricLine, `0x03` ClearLyrics, `0x04` Control, `0x05` StyleConfig)
 //! - `0x03` was the Reader. It is not to be used again.
 //! - [`APP_TAG_HOSTED`] = `0x04` (`hosted::HostedMessage` in, `hosted::HostedReply` out: apps that run on the phone)
@@ -37,7 +37,6 @@ pub mod alerts;
 pub mod hosted;
 pub mod mirror;
 pub mod music;
-pub mod nav;
 pub mod notify;
 pub mod prompter;
 pub mod system;
@@ -62,17 +61,13 @@ pub use music::{
     APP_TAG_MUSIC, LyricSyllable, MAX_LYRIC_SYLLABLES, MusicControl, MusicLayoutMode,
     MusicLyricLine, MusicMessage, MusicMeta, MusicStyleConfig,
 };
-pub use nav::{
-    APP_TAG_NAV, BuildingFootprint, MAX_BUILDINGS, MAX_POIS, MAX_ROUTE_POINTS, Maneuver,
-    NavDisplayMode, NavMessage, NavSummary, NavVectorFrame, PoiLabel, RoutePoint,
-};
 pub use notify::{
     CHANNEL_NOTIFY, NOTIFY_ICON_16X16_BYTES, NotificationDismiss, NotificationToast, NotifyAppKind,
     NotifyMessage,
 };
-pub use prompter::{APP_TAG_PROMPTER, PrompterMessage, PrompterWhere};
+pub use prompter::{APP_TAG_PROMPTER, Follow, PrompterMessage, PrompterWhere};
 pub use system::{
-    CHANNEL_SYSTEM, ClockSync, GlassesStatus, HandoffCmd, OwnSettings, PhoneState, SYSTEM_PROTO_VERSION,
+    CHANNEL_SYSTEM, ClockSync, EyeFit, GlassesStatus, HandoffCmd, OwnSettings, PhoneState, SYSTEM_PROTO_VERSION,
     SettingsSync, SystemMessage, WakeMode,
 };
 pub use wire::{ProtoError, Reader, Writer, str_trunc};
@@ -86,8 +81,6 @@ pub use wire::{ProtoError, Reader, Writer, str_trunc};
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppPayload {
-    /// `app_tag = 0x01` ([`APP_TAG_NAV`]).
-    Nav(NavMessage),
     /// `app_tag = 0x02` ([`APP_TAG_MUSIC`]).
     Music(MusicMessage),
     /// `app_tag = 0x04` ([`APP_TAG_HOSTED`]).
@@ -101,7 +94,6 @@ impl AppPayload {
     #[inline]
     pub const fn app_tag(&self) -> u8 {
         match self {
-            Self::Nav(_) => APP_TAG_NAV,
             Self::Music(_) => APP_TAG_MUSIC,
             Self::Hosted(_) => APP_TAG_HOSTED,
             Self::Prompter(_) => APP_TAG_PROMPTER,
@@ -114,7 +106,6 @@ impl AppPayload {
         w.write_u8(PROTOCOL_VERSION)?;
         w.write_u8(self.app_tag())?;
         match self {
-            Self::Nav(m) => m.encode_body(&mut w)?,
             Self::Music(m) => m.encode_body(&mut w)?,
             Self::Hosted(m) => m.encode_body(&mut w)?,
             Self::Prompter(m) => m.encode_body(&mut w)?,
@@ -131,7 +122,6 @@ impl AppPayload {
         }
         let app_tag = r.read_u8()?;
         match app_tag {
-            APP_TAG_NAV => Ok(Self::Nav(NavMessage::decode_body(&mut r)?)),
             APP_TAG_MUSIC => Ok(Self::Music(MusicMessage::decode_body(&mut r)?)),
             APP_TAG_HOSTED => Ok(Self::Hosted(HostedMessage::decode_body(&mut r)?)),
             APP_TAG_PROMPTER => Ok(Self::Prompter(PrompterMessage::decode_body(&mut r)?)),
@@ -233,16 +223,36 @@ mod tests {
     #[test]
     fn the_glasses_own_settings_are_as_lens_writes_them() {
         // `ios/Lens/Link/OwnSettings.swift` writes and reads these bytes.
-        let asks = [1, 0x07, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0];
+        let asks = [1, 0x07, 2, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0xFF, 0xFF, 0xFF];
         let mut buf = [0u8; 16];
         let n = SystemMessage::OwnSettings(OwnSettings::default()).encode(&mut buf).unwrap();
         assert_eq!(&buf[..n], &asks);
         // A later revision, with a setting more: these are read, the new one is passed over.
         let crown = SystemMessage::OwnSettings(OwnSettings { crown_level: Some(0), ..OwnSettings::default() });
-        assert_eq!(SystemMessage::decode(&[1, 0x07, 2, 0xFF, 0xFF, 0, 0xFF, 0xFF, 0, 9]), Ok(crown));
+        assert_eq!(SystemMessage::decode(&[1, 0x07, 3, 0xFF, 0xFF, 0, 0xFF, 0xFF, 0, 0xFF, 0xFF, 0xFF, 9]), Ok(crown));
+        // The first revision, which has no eyes; and the eyes, counted from the least.
+        assert_eq!(SystemMessage::decode(&[1, 0x07, 1, 0xFF, 0xFF, 0, 0xFF, 0xFF, 0]), Ok(crown));
+        let eyes = SystemMessage::OwnSettings(OwnSettings { eyes: Some(EyeFit { left: -8, right: 0, closer: 8 }), ..OwnSettings::default() });
+        assert_eq!(SystemMessage::decode(&[1, 0x07, 2, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 8, 16]), Ok(eyes));
+        assert_eq!(SystemMessage::decode(&[1, 0x07, 2, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 8, 17]), Err(ProtoError::InvalidTag));
         // A value there is not changes nothing at all.
         assert_eq!(SystemMessage::decode(&[1, 0x07, 1, 0, 0xFF, 3, 0xFF, 0xFF, 0]), Err(ProtoError::InvalidTag));
         assert_eq!(SystemMessage::decode(&[1, 0x07, 1, 2, 0xFF, 0xFF, 0xFF, 0xFF, 0]), Err(ProtoError::InvalidTag));
+    }
+
+    #[test]
+    fn how_the_eyes_are_lined_up_is_kept_in_four_bytes_and_moves_whole_bytes() {
+        for closer in -EyeFit::MOST..=EyeFit::MOST {
+            let fit = EyeFit { left: closer, right: -closer, closer };
+            assert_eq!(EyeFit::from_bytes(&fit.to_bytes()), Some(fit));
+            let (left, right) = fit.sideways();
+            assert_eq!((left - right, left % 2, right % 2), (closer as i16 * 2, 0, 0));
+            assert!(left.abs() <= 8 && right.abs() <= 8);
+        }
+        assert_eq!(EyeFit::default().sideways(), (0, 0));
+        for bad in [&[][..], &[1, 0, 0], &[2, 0, 0, 0], &[1, 17, 0, 0], &[1, 0, 0xFF, 0], &[1, 0, 0, 0, 0]] {
+            assert_eq!(EyeFit::from_bytes(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -292,6 +302,7 @@ mod tests {
                 captions_enabled: false,
                 translation_enabled: false,
                 picture_row: 60,
+                brightness_fixed: true,
             }),
             SystemMessage::SettingsSync(SettingsSync {
                 wake_mode: WakeMode::HeadUp,
@@ -305,6 +316,7 @@ mod tests {
                 captions_enabled: true,
                 translation_enabled: false,
                 picture_row: 60,
+                brightness_fixed: false,
             }),
             SystemMessage::SettingsSync(SettingsSync {
                 wake_mode: WakeMode::HeadDown,
@@ -318,6 +330,7 @@ mod tests {
                 captions_enabled: false,
                 translation_enabled: true,
                 picture_row: 60,
+                brightness_fixed: false,
             }),
             SystemMessage::SettingsRead,
             SystemMessage::OwnSettings(OwnSettings::default()),
@@ -328,6 +341,7 @@ mod tests {
                 hold_to_open: None,
                 extra_memory: Some(true),
                 extra_memory_note: 29,
+                eyes: Some(EyeFit { left: -8, right: 8, closer: 3 }),
             }),
             SystemMessage::HandoffCmd(HandoffCmd::StartNav),
             SystemMessage::HandoffCmd(HandoffCmd::StartMusic),
@@ -336,7 +350,7 @@ mod tests {
             SystemMessage::HandoffCmd(HandoffCmd::StopProjection),
             SystemMessage::GlassesStatus(GlassesStatus {
                 screen_on: true,
-                active_app: APP_TAG_NAV,
+                active_app: 1,
                 bat_left: 92,
                 bat_right: 89,
                 worn: true,
@@ -369,6 +383,7 @@ mod tests {
                         captions_enabled: true,
                         translation_enabled: true,
                         picture_row: 60,
+                        brightness_fixed: false,
                         ..s
                     })
                 );
@@ -379,6 +394,7 @@ mod tests {
                         captions_enabled: true,
                         translation_enabled: true,
                         picture_row: 60,
+                        brightness_fixed: false,
                         ..s
                     })
                 );
@@ -388,6 +404,7 @@ mod tests {
                     SystemMessage::SettingsSync(SettingsSync {
                         translation_enabled: true,
                         picture_row: 60,
+                        brightness_fixed: false,
                         ..s
                     })
                 );
@@ -524,172 +541,6 @@ mod tests {
         assert_eq!(
             NotifyMessage::decode(&[0x01, 0x99]),
             Err(ProtoError::InvalidTag)
-        );
-    }
-
-    // -------------------------------------------------------------------------
-    // nav.rs tests (CHANNEL_APP = 0xF1, APP_TAG_NAV = 0x01)
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn nav_summary_and_stop_roundtrip() {
-        let maneuvers = [
-            Maneuver::Straight,
-            Maneuver::TurnRight,
-            Maneuver::TurnLeft,
-            Maneuver::SlightRight,
-            Maneuver::SlightLeft,
-            Maneuver::Uturn,
-            Maneuver::Roundabout,
-            Maneuver::Arrive,
-        ];
-        let modes = [
-            NavDisplayMode::Immersive3D,
-            NavDisplayMode::Map2D,
-            NavDisplayMode::Lite,
-        ];
-
-        let mut buf = [0u8; MAX_PAYLOAD_BYTES];
-        for (idx, maneuver) in maneuvers.into_iter().enumerate() {
-            let msg = NavMessage::Summary(NavSummary {
-                maneuver,
-                dist_to_turn_m: 120 + idx as u32 * 50,
-                remaining_m: 3_450,
-                remaining_min: 14,
-                near_junction: idx % 2 == 0,
-                mode: modes[idx % modes.len()],
-                road_name: hs("复兴中路"),
-                eta_text: hs("20:25 到达"),
-            });
-            let n = msg.encode(&mut buf).unwrap();
-            assert!(n <= MAX_PAYLOAD_BYTES);
-            assert_eq!(NavMessage::decode(&buf[..n]).unwrap(), msg);
-
-            // Bit-identical to AppPayload::Nav
-            let mut app_buf = [0u8; MAX_PAYLOAD_BYTES];
-            let app_n = AppPayload::Nav(msg.clone()).encode(&mut app_buf).unwrap();
-            assert_eq!(&buf[..n], &app_buf[..app_n]);
-            assert_eq!(AppPayload::decode(&buf[..n]).unwrap(), AppPayload::Nav(msg));
-        }
-
-        // Stop
-        let n = NavMessage::Stop.encode(&mut buf).unwrap();
-        assert_eq!(&buf[..n], &[0x01, 0x01, 0x03]);
-        assert_eq!(
-            AppPayload::decode(&buf[..n]).unwrap(),
-            AppPayload::Nav(NavMessage::Stop)
-        );
-    }
-
-    #[test]
-    fn nav_vector_frame_typical_and_full_capacity_under_480b() {
-        let mut buf = [0u8; MAX_PAYLOAD_BYTES];
-
-        // Realistic scene with Chinese POI names
-        let mut frame = NavVectorFrame {
-            seq: 42,
-            heading_cdeg: -4525,
-            speed_cms: 145,
-            route: Vec::new(),
-            buildings: Vec::new(),
-            pois: Vec::new(),
-        };
-        for i in 0..12 {
-            frame
-                .route
-                .push(RoutePoint {
-                    x_dm: (i as i16 - 4) * 5,
-                    z_dm: i as i16 * 35,
-                })
-                .unwrap();
-        }
-        for i in 0..8 {
-            frame
-                .buildings
-                .push(BuildingFootprint {
-                    cx_dm: if i % 2 == 0 { -120 } else { 120 },
-                    cz_dm: 40 + i as i16 * 60,
-                    w_dm: 85,
-                    d_dm: 65,
-                    h_dm: 180 + i as u16 * 20,
-                    yaw_cdeg: 9000,
-                })
-                .unwrap();
-        }
-        frame
-            .pois
-            .push(PoiLabel {
-                x_dm: 65,
-                z_dm: 180,
-                name: hs("全家便利店"),
-            })
-            .unwrap();
-        frame
-            .pois
-            .push(PoiLabel {
-                x_dm: -90,
-                z_dm: 260,
-                name: hs("复兴中路地铁口"),
-            })
-            .unwrap();
-
-        let msg = NavMessage::VectorFrame(frame);
-        let n = msg.encode(&mut buf).unwrap();
-        assert!(n < 460, "typical NavVectorFrame was {n} bytes");
-        assert_eq!(AppPayload::decode(&buf[..n]).unwrap(), AppPayload::Nav(msg));
-
-        // Absolute worst-case saturated frame: 24 route pts + 20 buildings + 4 max-24B POIs
-        let mut full = NavVectorFrame {
-            seq: u16::MAX,
-            heading_cdeg: i16::MIN,
-            speed_cms: u16::MAX,
-            route: Vec::new(),
-            buildings: Vec::new(),
-            pois: Vec::new(),
-        };
-        for i in 0..MAX_ROUTE_POINTS {
-            full.route
-                .push(RoutePoint {
-                    x_dm: i as i16 * 10,
-                    z_dm: i as i16 * 25,
-                })
-                .unwrap();
-        }
-        for i in 0..MAX_BUILDINGS {
-            full.buildings
-                .push(BuildingFootprint {
-                    cx_dm: -500 + i as i16 * 50,
-                    cz_dm: 100 + i as i16 * 40,
-                    w_dm: 120,
-                    d_dm: 90,
-                    h_dm: 300,
-                    yaw_cdeg: -18000,
-                })
-                .unwrap();
-        }
-        for _ in 0..MAX_POIS {
-            // 8 CJK chars = 24 UTF-8 bytes (exact PoiLabel::name capacity)
-            full.pois
-                .push(PoiLabel {
-                    x_dm: 100,
-                    z_dm: 200,
-                    name: hs("全家便利店复兴路"),
-                })
-                .unwrap();
-        }
-
-        let full_msg = NavMessage::VectorFrame(full);
-        let full_n = full_msg.encode(&mut buf).unwrap();
-        // 3 hdr + 6 meta + (1+96) route + (1+240) buildings + (1+4*(4+2+24)) pois = 468 B
-        assert_eq!(full_n, 468);
-        assert!(full_n <= MAX_PAYLOAD_BYTES);
-        assert_eq!(NavMessage::decode(&buf[..full_n]).unwrap(), full_msg);
-
-        // Overflowing route count (> 24) must return BufferTooSmall
-        let bad_count = [0x01, APP_TAG_NAV, nav::TAG_VECTOR_FRAME, 0, 0, 0, 0, 0, 0, 25];
-        assert_eq!(
-            NavMessage::decode(&bad_count),
-            Err(ProtoError::BufferTooSmall)
         );
     }
 
@@ -841,38 +692,22 @@ mod tests {
     #[test]
     fn app_payload_rejects_bad_version_and_app_tag() {
         assert_eq!(
-            AppPayload::decode(&[0x99, APP_TAG_NAV, nav::TAG_STOP]),
+            AppPayload::decode(&[0x99, APP_TAG_MUSIC, 0x03]),
             Err(ProtoError::UnsupportedVersion)
         );
         assert_eq!(
             AppPayload::decode(&[PROTOCOL_VERSION, 0xFF, 0x01]),
             Err(ProtoError::InvalidTag)
         );
-        // The Reader's old tag and hand-off command.
+        // The old tags of the route with buildings and of the Reader, and its hand-off command.
+        assert_eq!(AppPayload::decode(&[PROTOCOL_VERSION, 0x01, 0x03]), Err(ProtoError::InvalidTag));
         assert_eq!(AppPayload::decode(&[PROTOCOL_VERSION, 0x03, 0x01]), Err(ProtoError::InvalidTag));
         assert_eq!(HandoffCmd::from_u8(2), Err(ProtoError::InvalidTag));
-        // Cross-decoding Music payload via NavMessage::decode must fail with InvalidTag
-        let mut buf = [0u8; 16];
-        let n = MusicMessage::ClearLyrics.encode(&mut buf).unwrap();
-        assert_eq!(NavMessage::decode(&buf[..n]), Err(ProtoError::InvalidTag));
     }
 
     #[test]
     fn empty_collections_and_additional_error_paths() {
         let mut buf = [0u8; MAX_PAYLOAD_BYTES];
-
-        // Empty NavVectorFrame
-        let empty_nav = NavMessage::VectorFrame(NavVectorFrame {
-            seq: 0,
-            heading_cdeg: 0,
-            speed_cms: 0,
-            route: Vec::new(),
-            buildings: Vec::new(),
-            pois: Vec::new(),
-        });
-        let n = empty_nav.encode(&mut buf).unwrap();
-        assert_eq!(n, 12); // 3 hdr + 6 meta + 3 zero counts
-        assert_eq!(NavMessage::decode(&buf[..n]).unwrap(), empty_nav);
 
         // Empty lyric text & 0 syllables
         let empty_lyric = MusicMessage::LyricLine(MusicLyricLine {

@@ -19,9 +19,9 @@ use crate::GPU_GRAD_SLOTS;
 #[cfg(feature = "hardware")]
 use crate::driver::GpuDevice;
 #[cfg(feature = "hardware")]
-use crate::pack::{DitherMode, pack_l8_to_gray4, pack_l8_to_gray4_tiled};
+use crate::pack::{DitherMode, EyeRows};
 #[cfg(feature = "hardware")]
-use crate::{GPU_L8_STRIDE, GPU_VIEWPORT_H, GPU_VIEWPORT_W};
+use crate::{GPU_L8_STRIDE, GPU_VIEWPORT_H};
 
 /// Minimum command-buffer headroom reserved for `encode_finish()` (10 words + safety margin).
 const FINISH_RESERVE_WORDS: usize = 16;
@@ -1086,6 +1086,7 @@ pub struct Gpu25DCanvas {
     last_eye_reusable: bool,
     last_scan_y0: u16,
     last_scan_rows: u16,
+    eye_rows: EyeRows,
 }
 
 #[cfg(feature = "hardware")]
@@ -1106,6 +1107,7 @@ impl Gpu25DCanvas {
             last_eye_reusable: false,
             last_scan_y0: 0,
             last_scan_rows: GPU_VIEWPORT_H as u16,
+            eye_rows: EyeRows::new(),
         }
     }
 
@@ -1188,6 +1190,20 @@ impl Gpu25DCanvas {
         self.last_scan_y0 = 0;
         self.last_scan_rows = GPU_VIEWPORT_H as u16;
         self.gpu.workspace_mut().prev_eye_tiles = [[ALL_TILES_MASK; GPU_VIEWPORT_H]; 2];
+        self.eye_rows.forget();
+    }
+
+    /// How many rows down each eye's picture is put. Before a left eye's picture is packed, never
+    /// between the two of a frame.
+    #[inline]
+    pub fn set_eye_rows(&mut self, left: i8, right: i8) {
+        self.eye_rows.set(left, right);
+    }
+
+    /// The same, as it is.
+    #[inline]
+    pub const fn eye_rows(&self) -> (i8, i8) {
+        self.eye_rows.wanted()
     }
 
     /// Update the active subpixel `(dx, dy)` translation offset mid-frame.
@@ -1542,45 +1558,28 @@ impl Gpu25DCanvas {
         self.last_eye_reusable =
             eye_slot == 0 && !self.cmd_buf_flushed_midframe && ws.stereo.valid;
 
-        if dither == DitherMode::Round {
-            if eye_slot == 0 {
-                let (y0, rows) = compute_dirty_row_span(
+        if eye_slot == 0 {
+            (self.last_scan_y0, self.last_scan_rows) = if dither == DitherMode::Round {
+                self.eye_rows.span(compute_dirty_row_span(
                     &ws.stereo.cur_tiles,
                     &ws.prev_eye_tiles[0],
                     &ws.prev_eye_tiles[1],
-                );
-                self.last_scan_y0 = y0;
-                self.last_scan_rows = rows;
-            }
-            pack_l8_to_gray4_tiled(
-                &ws.l8_fb,
-                GPU_L8_STRIDE,
-                gray4_buf,
-                gray4_stride,
-                margin_left_bytes,
-                GPU_VIEWPORT_W,
-                GPU_VIEWPORT_H,
-                dither,
-                &ws.stereo.cur_tiles,
-                &mut ws.prev_eye_tiles[eye_slot],
-            );
-        } else {
-            if eye_slot == 0 {
-                self.last_scan_y0 = 0;
-                self.last_scan_rows = GPU_VIEWPORT_H as u16;
-            }
-            pack_l8_to_gray4(
-                &ws.l8_fb,
-                GPU_L8_STRIDE,
-                gray4_buf,
-                gray4_stride,
-                margin_left_bytes,
-                GPU_VIEWPORT_W,
-                GPU_VIEWPORT_H,
-                dither,
-            );
-            ws.prev_eye_tiles[eye_slot].fill(ALL_TILES_MASK);
+                ))
+            } else {
+                (0, GPU_VIEWPORT_H as u16)
+            };
         }
+        self.eye_rows.pack(
+            eye_slot,
+            &ws.l8_fb,
+            GPU_L8_STRIDE,
+            gray4_buf,
+            gray4_stride,
+            margin_left_bytes,
+            dither,
+            &ws.stereo.cur_tiles,
+            &mut ws.prev_eye_tiles[eye_slot],
+        );
         let pack_us = io_local_hal::time::now_us().wrapping_sub(t_pack) as u32;
 
         Ok(GpuFrameStats {
@@ -1614,32 +1613,17 @@ impl Gpu25DCanvas {
 
         let t_pack = io_local_hal::time::now_us();
         let ws = self.gpu.workspace_mut();
-        if dither == DitherMode::Round {
-            pack_l8_to_gray4_tiled(
-                &ws.l8_fb,
-                GPU_L8_STRIDE,
-                gray4_buf,
-                gray4_stride,
-                margin_left_bytes,
-                GPU_VIEWPORT_W,
-                GPU_VIEWPORT_H,
-                dither,
-                &ws.stereo.cur_tiles,
-                &mut ws.prev_eye_tiles[1],
-            );
-        } else {
-            pack_l8_to_gray4(
-                &ws.l8_fb,
-                GPU_L8_STRIDE,
-                gray4_buf,
-                gray4_stride,
-                margin_left_bytes,
-                GPU_VIEWPORT_W,
-                GPU_VIEWPORT_H,
-                dither,
-            );
-            ws.prev_eye_tiles[1].fill(ALL_TILES_MASK);
-        }
+        self.eye_rows.pack(
+            1,
+            &ws.l8_fb,
+            GPU_L8_STRIDE,
+            gray4_buf,
+            gray4_stride,
+            margin_left_bytes,
+            dither,
+            &ws.stereo.cur_tiles,
+            &mut ws.prev_eye_tiles[1],
+        );
         let pack_us = io_local_hal::time::now_us().wrapping_sub(t_pack) as u32;
 
         Ok(GpuFrameStats {

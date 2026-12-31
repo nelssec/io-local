@@ -1,200 +1,120 @@
-# io-local — Architecture & Operations Guide
+# How the firmware is built up
 
-> Bare-metal Rust (`no_std`, Embassy async) AR smart-glasses operating system for **RayNeo iO / BEST1700** (Cortex-M55 + Vivante `GC265` 2.5D GPU + dual `IV654DSF` `540×220` emerald waveguides), paired with the **Android Companion (`com.rayneoorange.os`)**.
+This is for people who change the firmware. How to build, test and install it is in [the README of io-local](../../README.md).
+The firmware began as [RayNeoOrange](https://github.com/std-microblock/RayNeoOrange) by std-microblock. The Android app and the
+handing over from a phone at the ear that upstream describes are not part of io-local. Some code and comments for them are
+still in the crates, and Lens does not use them.
 
----
+## The parts
 
-## 1. System Overview & Design Philosophy
+The firmware is Rust without the standard library. It uses the async runtime Embassy and runs on the Cortex-M55 of a BEST1700
+chip. Each eye has 540 x 220 pixels with 16 levels. Black is clear, so everything that is not lit leaves the view free.
 
-- **Monochrome Emerald Waveguide Minimalism**: Native `540×220` per-eye (`1080×220` stereo) `Gray4` rendering engineered for additive green micro-LED waveguides—pure black (`0x00`) is optically transparent, so every unused pixel stays dark to preserve real-world see-through clarity and minimize LED current.
-- **De-Cardified Spatial UI**: No heavy bordered cards or opaque panels. Visual hierarchy relies on floating vector glyphs (`io-local-icons`), crisp TrueType CJK typography (`io-local-font`), subtle luminance gradients, and binocular stereo depth planes (`depth::SURFACE`, `ELEVATED`, `HOVER`, `CURSOR`).
-- **Nonlinear Spring Physics Everywhere**: All transitions (`SpatialZoom`, `Glance` split-slide, `QuickPanel`, `ToastOverlay`, `LongPressCharge` rebound, hover lift, lyric sweep) run on damped springs (`Spring1D`/`Spring2D`, `SpringPreset::Snappy`) and nonlinear easings (`EaseOutExpo`, `EaseOutCubic`) via `io-local-anim`.
-- **Zero-Redraw Power-Gating**: `DirtyTracker` hashes full OS + active-app visual state with 64-bit FNV-1a (`StateHasher`). Once animations settle and `continuous_render == false`, `display_ui_task` executes `gpu.sleep()` and `display.end_streaming()`, releasing refcounted `PLL1` (`CMU +0x0E8`) and gating GC265 + QSPI clocks to **zero redraws**. In `PowerState::Off`, `display.power_off()` cuts panel rails (`0x2B -> 1.8V -> 1.2V`) and blocks on `OS_EVENT_CH.receive()` with zero timer wakeups, while `imu_task` drops from `200 Hz` (active) -> `40 Hz` (asleep with pitch-wake) -> `20 Hz` (folded/wake-off).
-- **Phone-as-Hub Ear-Touch Handoff**: Compute-heavy services (Amap 3D navigation, QQ Music lyrics, TXT bookshelf, notifications) live on the phone; bringing the phone to the ear transfers the active task to the glasses over BLE `0xB81D` and locks the phone screen (`input keyevent 223`).
-
-```text
-+--------------------------------------------------+         BLE 0xB81D (ATT MTU 247, RNLink CRC-16)
-|  Android Companion (com.rayneoorange.os)         |<=================================================>+
-|  - ArtSeek v0.1.2 (Root NDJSON) : Amap / QQMusic |   0x0F System | 0x15 Notify | 0xF1 App | 0xF3 OTA |
-|  - EarTouchFusion (4-Gate) + HandoffLifecycle    |                                                   v
-|  - Bookshelf + NotificationListener + MiniMirror |   +---------------------------------------------------+
-+--------------------------------------------------+   |  BEST1700 Cortex-M55 (io-local-firmware, 5 Tasks)   |
-                                                       |  watchdog_task · bluetooth_task · imu_task (200Hz)|
-  SPI NAND (nand_font LittleFS v2.1) --1,916 KiB/s-->  |  sensors_task (Crown/Hall/Bat/ALS)                |
-  18 MiB Uncached AP PSRAM --> A8 GlyphAtlas (DTCM)    |  display_ui_task (IoLocalShell + 5 Apps + Dirty)   |
-                                                       +--------------------------+------------------------+
-                                                                                  | Gc265Backend (12,288-word cmdbuf)
-                                                                                  v Left->Right StereoTrack Replay
-                                                       +---------------------------------------------------+
-                                                       | Vivante GC265 2.5D GPU -> LCDC QSPI -> 2x IV654DSF|
-                                                       +---------------------------------------------------+
+```mermaid
+flowchart LR
+  L["Lens on the iPhone"] <-->|"Bluetooth LE, RNLink"| B["io-local-bt"]
+  B <--> S["io-local-shell"]
+  I["Crown, taps, head, temples"] --> S
+  S <--> A["The apps"]
+  A --> U["io-local-ui"]
+  U --> G["io-local-gpu"]
+  G --> D["io-local-display"]
 ```
 
----
+`Cargo.toml` has 30 crates. Those that begin with `io-local-app-`, but for the SDK, are in `crates/apps/`.
 
-## 2. Rust Firmware Workspace Architecture
+| Crate | What it does |
+|---|---|
+| `io-local-pac`, `io-local-hal` | Addresses and registers of the chip, and the drivers for its buses, clocks, microphone and timers. |
+| `io-local-boot` | The start of the firmware, memory protection, the watchdog, the way back to stock, and the write of an update. |
+| `io-local-mux` | The boot switcher. It is a program of its own, between stock and io-local. |
+| `io-local-bt` | The radio, Bluetooth LE, pairing, the link to Lens, and what iOS tells the glasses about notifications and music. |
+| `io-local-celt` | Opus, the format for sound that older builds used. Now only the simulator uses it. |
+| `io-local-display` | The two displays and their power. |
+| `io-local-gpu`, `io-local-gpu-backend` | Commands for the graphics unit, and the way from the drawing calls to them. |
+| `io-local-font`, `io-local-icons` | Letters from the font of the glasses, and icons made of lines. |
+| `io-local-imu`, `io-local-sensors` | Head and compass; crown, buttons, temples, batteries, light and temperature. |
+| `io-local-storage` | The storage chip: kept sound, saved settings, dashboards and scripts, and the read-only backup. |
+| `io-local-anim`, `io-local-ui` | Movement, and drawing for two eyes. |
+| `io-local-layout` | Reads dashboards made in Lens. See [creator/FORMAT.md](../../../creator/FORMAT.md). |
+| `io-local-protocol` | The messages between Lens and the glasses. |
+| `io-local-log-words` | Takes the sentences of the log out of the firmware. |
+| `io-local-app-sdk` | What an app is, and what it gets from the shell. |
+| `io-local-shell` | Which app is in front, where input goes, banners, alarms, and when the display is on. |
+| `io-local-firmware` | The program for the glasses. |
+| `io-local-desktop-sim` | The same shell and apps on a computer, for tests and pictures. |
 
-`Cargo.toml` defines **25 workspace crates**: 17 core firmware crates, 5 independent `crates/apps/io-local-app-*` apps, `io-local-firmware` (the 5-task Cortex-M55 Embassy binary), `io-local-desktop-sim` (host 60 fps simulator), and `io-local-mux` (`8 KiB` `1.0.8.13` fail-safe A/B trial mux). The core runtime forms a strict layered architecture (19 logical firmware modules when grouping the 5 apps + `io-local-desktop-sim`):
+## The apps
 
-| Layer | Crate | Role & Key Abstractions |
+| App | Id | What it is |
 |---|---|---|
-| **Silicon & Boot** | `io-local-pac` | BEST1700 MMIO bases, IRQ numbers, pins, `MEM`/`PSRAM`/`BOOT_RECORD` maps |
-| | `io-local-hal` | Non-IRQ-masking `BesI2c` (400 kHz), `UART0` (921600 + RAM ring), GPIO, ISPI, timers, `PLL1`/clock gates |
-| | `io-local-boot` | BES v5 header, VTOR, `MSPLIM`, 16-region MPU, SP805 WDT, `analog_boot`, `itcm_fast_ota_flash_and_reset`, rollback |
-| | `io-local-mux` | Standalone `8 KiB` `io-local boot mux` (`0x10A90000`): one-shot NOR trial latch (`0x30BF0000`) -> Stock `1.0.8.13` fallback |
-| **Peripherals** | `io-local-bt` | BEST1700 HCI/BTRD radio loader, ATT/GATT `0xB81D` server, RNLink framing, `0x10` Guest Auth, `0xF3` Diag/OTA |
-| | `io-local-display` | Dual `IV654DSF` + `MAX77713` (`0x70`) bring-up, `0x3D=0x31` safety gate, async LCDC QSPI scanout (NVIC 27) |
-| | `io-local-gpu` | Vivante `GC265` 2.5D vector/blit/gradient encoder (`12,288`-word cmdbuf), `StereoTrack` replay, `L8->Gray4` packer |
-| | `io-local-gpu-backend` | `RenderBackend` adapter bridging `io-local-ui` + `io-local-icons` + `io-local-font` to `Gpu25DRecorder` (batched `A8` runs) |
-| | `io-local-storage` | Read-only NOR/OTAV/Factory audit, SPI NAND driver, `nand_map` `NandBbt`, LittleFS `v2.0/v2.1` + `LfsFileStreamer` |
-| | `io-local-font` | Zero-heap `no_std` TrueType (`glyf`) rasterizer + 64B-aligned `GlyphAtlas<512,256,256>` `A8` Clock-LRU + ASCII fallback |
-| | `io-local-imu` | `LSM6DSO`/`ICM42688` driver, `MountMatrix` calibration, `SpatialStabilizer`, `GestureEngine` |
-| | `io-local-sensors` | `MixoOts` optical crown (`0x74`), button click/double/hold, Hall temple fold, dual fuel gauges, `W1160` ALS, `AW21104` LED |
-| **UI & Protocol** | `io-local-anim` | `no_std` `Spring1D`/`Spring2D`, easings, `Tween`, `DefaultAnimBank` |
-| | `io-local-icons` | Normalized `24×24` `no_std` vector icon library for HUD, nav maneuvers, media, status |
-| | `io-local-protocol` | `#![forbid(unsafe_code)]` little-endian binary codec (`<= 480 B`) for `0x0F`, `0x15`, `0xF1` |
-| | `io-local-ui` | `RenderBackend`, `StereoPainter`, `DirtyTracker` (`StateHasher`), `ImuPointer`, `HitTable`, spatial widgets |
-| | `io-local-app-sdk` | `IoLocalApp` trait, `AppId`, `AppCapabilities`, `AppInput`, `SystemSnapshot`, `ShellCmd` |
-| | `io-local-shell` | `PowerState` (`Off`/`Glance`/`Active`), `TransitionDirector`, `QuickPanel`, `ToastOverlay`, `LongPressCharge`, Handoff |
-| **5 OS Apps** | `io-local-app-hub` | Spatial Hub (`AppId::Hub = 0`): center clock + surrounding vector app ring |
-| `crates/apps/*` | `io-local-app-nav` | Amap 3D vector & Lite maneuver HUD (`AppId::Nav = 1`) with near-junction banner |
-| | `io-local-app-music` | QQ Music spring-scrolled char-by-char sweep lyrics & remote controls (`AppId::Music = 3`) |
-| | `io-local-app-settings` | System settings (`AppId::Settings = 4`): optics, gestures, diagnostics, Stock rollback |
-| **Binaries** | `io-local-firmware` | Cortex-M55 binary running 5 Embassy tasks: `watchdog_task`, `bluetooth_task`, `display_ui_task`, `imu_task`, `sensors_task` |
-| | `io-local-desktop-sim` | Host PC software `RenderBackend`, live 60 fps browser simulator (`--serve`), 15-PNG filmstrip dumper |
+| `io-local-app-hub` | 0 | The app menu |
+| `io-local-app-nav` | 1 | Navigation: the map or the route as Lens sends it, and the menu of the page |
+| `io-local-app-music` | 3 | The Music page, opened from a dashboard that shows music |
+| `io-local-app-settings` | 4 | Settings |
+| `io-local-app-dashboard` | 5 | The dashboard and its pages: To-dos, Live, Ask, Translate, Agents, Day and Notifications |
+| `io-local-app-hosted` | 6 | Apps whose script runs on the iPhone |
+| `io-local-app-prompter` | 7 | The teleprompter |
 
----
+2 was the reader of upstream. It is gone, and its number is not used.
 
-## 3. Complete Interaction & Power Grammar
+An app gets input from the shell, says what it shows, and draws when it is asked. It has no way to the radio or the storage. It
+gives the shell a request, and the firmware carries it out.
 
-### Hardware Inputs, Gestures & Power States
+## Input
 
-| Input / Gesture | Detection Parameters | Behavior Across `Off` / `Glance` / `Active` |
+| Input | What the shell does |
+|---|---|
+| Closed temples | The display goes off at once. Everything else is ignored until they are open. |
+| Crown turned | It wakes the display, or goes to the app. |
+| Crown pressed | It wakes the display, or goes to the app at once. |
+| Two quick presses | In the app menu and in Settings they go home, and what the first press did is taken back. In other places they are two presses, but the second does nothing where the first one did something that cannot be undone. |
+| Crown held for 0.85 s | It leaves the app. On the dashboard it goes back to the first page, and from there the display goes off. |
+| Tap on the temple | It wakes the display, or goes to the app. |
+| Head shaken | The display goes off, unless the app in front asks to stay, such as a translation or a route. |
+| Head turned | It goes to the app menu, the dashboard, Settings and the map. |
+
+In the app menu one item is 6.4 degrees of head, and either end is five items from the middle at most.
+
+## The display and power
+
+The shell is in one of three states: off, a short look, or active. It works out a number from everything that shows. If the
+number is the same and nothing moves, it draws nothing. An open app goes dark after 30 seconds with nothing touched. After a
+look up, the dashboard stays for 12 seconds as it comes. An app can ask to stay on, such as a route.
+
+One frame has room for 12,288 words of commands for an eye. The second eye uses the same commands with other places.
+
+## Memory
+
+These are the places for stock 1.0.8.22, from `link-mux-10822.ld`.
+
+| What | Where | Size |
 |---|---|---|
-| **Hall Temple Fold** | `gpio0` pin 0 (`TempleFolded(true)`) | Highest priority: immediate `sleep_immediate()` hard panel cut; all inputs ignored while folded |
-| **Crown Rotate** | `MixoOts` (`I2C0 0x74`) signed detents | `Off`/`Glance` -> wake `Active`; Quick Panel -> step grid focus; App -> `AppInput::CrownRotate` |
-| **Crown Short Press** | `gpio0` pin 1 single click | `Off`/`Glance` -> wake `Active`; Quick Panel / `imu_pointer` -> click hovered target; else `CrownPress` |
-| **Crown Double-Click** | `gpio0` pin 1 double click | Toggles `3×2` floating **Quick Control Panel** (wakes to `Active` first if `Off`/`Glance`) |
-| **Crown Long-Press** | `220 ms` hold delay -> **`0.85 s`** charge ring | `EaseOutCubic` radial gauge + `1.0 -> 0.92` screen shrink (elastic spring rebound on early release); triggers `EndHandoff` (if handoff active) -> `ExitToHub` (if in app) -> `Sleep` (on Hub/Glance) |
-| **200 Hz Temple Tap** | `< 45 ms` accel/jerk impulse, `‖gyro‖ < 40 dps`, `320 ms` debounce (`Low 1.05g / Med 0.75g / High 0.52g`) | `Off`/`Glance` -> wake `Active`; Quick Panel / `imu_pointer` -> click hovered widget; else `TempleTap` |
-| **Head-Shake Sleep** | Opposing yaw peaks `|gz| >= 115 dps` within `650 ms`, `|gz| > 1.3·|gx|`, `1.2 s` cooldown | **Unconditional sleep** from ANY screen, app, Quick Panel, or Toast; immediately ends active handoff |
-| **HeadUp / HeadDown** | Pitch past `±wake_angle_deg` (`12°..32°`, default `19°`), `8°` hysteresis, `|roll| < 20°`, `2.0 s` cooldown | Wakes `Off` -> split-slide **`Glance`** (`-48 px`/`+48 px` `EaseOutExpo`, `4.5 s` idle auto-sleep) |
-| **Nod Confirm** | Pitch `gx < -45 dps` then `> +35 dps` within `550 ms` | Dismisses active `ToastOverlay`; else routes to app if `AppCapabilities::allow_nod_confirm` |
+| Boot switcher | `0x10A9A000` | 8 KiB |
+| io-local, the part that an update writes | `0x10A9C000` to `0x10B59FFF` | 760 KiB |
+| Radio | `0x30B5A000` to `0x30BF9FFF` | 640 KiB |
+| Latch | `0x30BFA000` | 8 KiB |
+| Footer | `0x30BFC000` | 8 KiB |
+| Main memory with the stack | `0x20100500` to `0x202DFFFF` | about 1.9 MiB, of it 64 KiB of stack |
+| Log that outlasts a restart | `0x202E0000` | 24 KiB |
 
-### Spatial Pointer & Ear-Touch Handoff
+An update from Lens writes only the part of io-local and the latch. The code that does it runs from fast memory, because the
+flash cannot be read while it is written. `tools/speed_gate.sh` in `io-local/` checks the size of the firmware and the memory
+that is left.
 
-- **IMU Radial Dimming Pointer (`ImuPointer`)**: Disabled globally by default; activates on the **Quick Control Panel** (`3×2`: 亮度 `40%/70%/95%`, 焦距 `1.5m/2.5m/5.0m`, 自动亮屏 `抬头/低头/关闭`, 轻打扰, 设置, 立即熄屏) or apps setting `AppCapabilities::imu_pointer`. Uses a hysteretic angular micro-deadzone (`0.28°` wake / `0.06°` track / `300 ms` settle), magnetic pull (`0.48`), an `L8` radial dimming mask (`outer_r = 25 px`, `inner_factor = 0.20`), crisp cursor ring (`r = 7.2 px`, center dot `1.4 px`) on `depth::CURSOR`, and binocular hover parallax lift (`depth::SURFACE -> depth::HOVER`).
-- **Ear-Touch Handoff (`EarTouchFusionEngine` + `HandoffLifecycleController`)**:
-  - *4-Gate Trigger*: Proximity NEAR (`<= 2.0 cm`) **AND** upright phone-to-ear gravity (`gy > 5.5`, `|gz| < 6.5`) **AND** BLE RSSI EMA `>= threshold` (default `-54 dBm`, rising or `>= threshold + 3 dBm`) **AND** `2500 ms` cooldown -> haptic confirm -> `su -c input keyevent 223` sleeps phone -> sends `0x0F HandoffCmd::Start{Nav|Music|Reader}`.
-  - *All 3 Exit Paths*:
-    1. **Phone Wake Auto-Pause**: `ACTION_SCREEN_ON` / `USER_PRESENT` after `1200 ms` grace -> phone pauses collectors & sends `HandoffCmd::PauseByPhoneWake` -> glasses sleep (`Off`); companion banner offers `[恢复流转]` or full stop.
-    2. **Phone Stop / Target App Exit**: Notification shade 1-tap `"结束流转"` (**2a**), or live Amap/QQ Music exiting foreground for `2` consecutive `2.5 s` polls while screen ON & Root/ArtSeek online (**2b**) -> phone sends `HandoffCmd::StopProjection` -> glasses clear handoff and return to Hub.
-    3. **Glasses-Initiated Exit**: `0.85 s` Long-Press (`EndHandoff`), `ShakeSleep`, `CloseApp`, or `TempleFolded` -> glasses emit `0x0F GlassesStatus(handoff_active = false)` -> after `1500 ms` grace, phone stops collectors without echoing `StopProjection`.
+## The link
 
----
+The service is `0xB81D`. Each message has a number for its channel (`Biz` in `io-local-bt/src/rnlink.rs`). A message of
+`io-local-protocol` begins with the version 1 and a tag, and has at most 480 bytes.
 
-## 4. Memory, Stack & Hardware Safety Invariants
+| Channel | What it carries |
+|---|---|
+| `0x0F` | Time, state of the phone, settings, the settings that the glasses save, alarms, and the rules for alerts |
+| `0x10` | Sign-in |
+| `0x15` | A banner from the phone |
+| `0xF1` | Apps, by tag: 2 music, 4 hosted apps, 5 dashboards, 6 mirror, 7 teleprompter. 1 and 3 are not used any more. |
+| `0xF2` | The dashboard: words from Lens, and what the wearer did |
+| `0xF3` | Everything else, such as the log, updates, sound, the compass and the backup |
+| `0xF4` | Pieces of sound that the glasses send |
 
-### DTCM, ITCM & Stack Protection (`link-mux-10813.ld` / `io-local-firmware` Release ELF)
-
-| Region | Address Range | Actual / Limit | Key Invariants |
-|---|---|---|---|
-| **ITCM** | `0x00100000..0x001FFFFF` | `34.2 KiB` / `1 MiB` | Zero-wait-state `analog_boot()` and `itcm_fast_ota_flash_and_reset()` |
-| **DTCM `.data + .bss`** | `0x20100500..0x20226960` | `1,177.1 KiB` (`~1.15 MiB`) | `512 KiB` `FAST_OTA_BUF`, `146 KiB` `GlyphAtlas`, stereo `Gray4` FBs, GC265 workspace, `16 KiB` NAND LRU |
-| **Free DTCM Headroom** | `0x20226960..0x202D0000` | **`677.7 KiB`** (`~680 KiB`) | Worst-case Embassy task peak stacks `< 27 KiB` (`#[inline(never)] init_os_runtime`, `.bss` `ICON_PATH_SCRATCH`) |
-| **MSP Hardware Stack** | `0x202D0000..0x202E0000` | **`64 KiB`** | Protected by Armv8-M `MSPLIM` + linker `ASSERT(__ebss <= _stack_limit)` |
-| **Persistent RAM Log** | `0x202E0000..0x202E5FFF` | `24 KiB` | `BootRecord` + `"ORGL"` UART ring buffer; survives warm chip reset & Stock rollback |
-| **Uncached AP PSRAM** | `0x3A100000..0x3B5FFFFF` | `18 MiB` font / `21 MiB` | `3 MiB` clear of top `0x3B5F_FC00` probe tail; reversible non-aliasing probe before load |
-
-### Flash Layout, Zero-Brick Fast OTA & Hardware Safety Gates
-
-- **Dual-Payload `1.0.8.13` NOR Map** (8 KiB dual-chip sector-isolated):
-  - `0x10190000..0x10A82768`: Intact Stock Strix OS `1.0.8.13` (only `+0x64` points to `io-local boot mux`).
-  - `0x10A90000..0x10A91FFF` (`8 KiB`): `io-local boot mux` (**never erased**).
-  - `0x10A92000..0x10B4FFFF` (`760 KiB`): io-local Fast-OTA slot — current `io-local-payload.bin` is **`458,584 B` (`447.8 KiB` / `760 KiB`, 58.9%)**.
-  - `0x30B50000..0x30BEFFFF` (`640 KiB`): Static `BTRD` BT radio blob (**never erased by Fast OTA**).
-  - `0x30BF0000..0x30BF1FFF` (`8 KiB`): One-shot Trial Latch (burned `1 -> 0` by `io-local boot mux` before entry).
-  - `0x30BF2000..0x30BF3FFF` (`8 KiB`): BES v5 footer (**never erased**).
-- **100% ITCM Self-Contained Fast OTA (`itcm_fast_ota_flash_and_reset`)**: Validates `'ORNG'` + length + trampoline `0x10A92015` + CRC-32 + SHA-256 in DTCM RAM (`512 KiB` staging, rejects if battery `< 20%`). Executes exclusively in ITCM with zero NOR `.rodata` reads, opens **only** MPU Region 12 (`NOR_CTRL`) while keeping DTCM (Region 5) & `0x30000000` (Region 9) Non-Cacheable, hard-fences erases/writes to `[0x00A92000, 0x00B50000)`, feeds SP805 WDT (`8 s` IRQ / `16 s` reset) per sector and every `32 KiB` during full byte-for-byte + IEEE 802.3 CRC-32 uncached readback, and erases `0x30BF0000` (re-arming `0xFFFF_FFFF`) **only after 100% verification**. Power loss at any step boots cleanly into Stock `1.0.8.13`.
-- **Battery, Panel & IRQ Safety**:
-  - *Dual-Battery Rollback*: `min(batL, batR) <= 10%` or `min_mv < 3350 mV` across `3` consecutive `500 ms` watchdog beats (`1.5 s` debounce) triggers clean `end_trial_and_rollback()`.
-  - *Panel Overcurrent Gate*: `DisplayController::power_on()` programs and **reads back** `IV654DSF` reg `0x3D = 0x31` on both eyes and caps `MAX77713` reg `0x10 = 0x25` (`1850 mV`) before raising pixel supply (`GPIO 0x2B`).
-  - *Zero `PRIMASK=1` Bus Blackouts*: `BesI2c` synchronizes with per-bus `AtomicBool` locks (`I2C_LOCKS[5]`) and `UART0` uses non-IRQ-masking `UART_TX_LOCK`, keeping `BT_RX_READY`, `DISPLAY`, `GPU`, `SysTick`, and `WATCHDOG` live across `12–125 ms` I2C waits. 16-region Armv8-M MPU locks both NOR controllers (`0x40190000`, `0x50140000`) RO/XN.
-
-### SPI NAND Font Streaming & GC265 Stereo GPU Pipeline
-
-- **SPI NAND `nand_font` + PSRAM Streaming**: `NandBbt` loads Block 0 `nand_map` (32 rolling `4 KiB` slots, magic `0x4E414E44` v2; identity fallback when blank) and mounts read-only LittleFS `v2.0/v2.1` (`160 × 128 KiB` blocks). `LfsFileStreamer` copies the TTF (`<= 18 MiB`) into uncached PSRAM in a single linear pass (theoretical minimum NAND page reads, zero CTZ rewalks, up to `1,916 KiB/s` with `64 KiB` cooperative yield + WDT feed); falls back to `8 × 2 KiB` (`16 KiB` `.bss`) LRU `NandFontSource`, then built-in ASCII.
-- **Subpixel `GlyphAtlas` & Batched `A8` Runs**: `GlyphAtlas<512, 256, 256>` separates `48×48` hero cells and `24×24` body cells with 1 px `0x00` guard bands on all 4 sides for bleed-free `FilterMode::BiLinear` subpixel scaling (`draw_text_scaled`). `Gc265Backend` batches up to `32` `A8GlyphQuad` quads per shared-state `encode_a8_glyph_run_tracked` flush.
-- **GC265 Command Buffer & `StereoTrack` Replay**: `12,288`-word (`48 KiB`) 64-bit aligned command buffer eliminates overflow across worst-case triple-overlay scenes. Left eye (`+1.0`) records `StereoTrack` (`1024` word patches + `512` `TileOp`s); Right eye (`-1.0`) patches & replays the Left command buffer in place while overlapped (`embassy_futures::join`) with Left-eye QSPI scanout and 16-pixel dirty-tile `L8 -> Gray4` packing.
-
----
-
-## 5. BLE `0xB81D` / `io-local-protocol` Wire Channels
-
-Transport: BLE GATT Service `0xB81D` (Write `EA8B70D5-2BD3-49AB-9C31-9C38B2C3C4F9`, Notify `7DB3E235-3608-41F3-A03C-955FCBD2EA4B`, ATT MTU `247`), framed with RNLink (`0xAA55` data / `0x55AA` ACK + `LenBE` + `SeqBE` + `Flags` + `Biz` + payload + `CRC-16/XMODEM`). Sessions authenticate via `0x10` OpenRayneo Guest Auth (`cmd 17 -> 24 -> 25` mutual SHA-256). All `io-local-protocol` payloads start with version `0x01`, use little-endian fields, and stay `<= 480 B`.
-
-| Channel (`Biz`) | Envelope | Messages & Direction |
-|---|---|---|
-| **`0x0F` System** | `[0x01, tag]` | `0x01` `ClockSync` (P->G, 10 B) · `0x02` `PhoneState` (P->G, 6 B) · `0x03` `SettingsSync` (Bi-dir, 9 B) · `0x04` `HandoffCmd` (P->G, 3 B: `StartNav/Music`, `WakeHome`, `PauseByPhoneWake`, `StopProjection`) · `0x05` `GlassesStatus` (G->P, 10 B) |
-| **`0x15` Notify** | `[0x01, tag]` | `0x01` `NotificationToast` (P->G, `<= 181 B`, wakes `PowerState::Off` cleanly) · `0x02` `NotificationDismiss` (P->G, 6 B) |
-| **`0xF1` App** | `[0x01, app, tag]` | **`0x01` Nav**: `0x01` `NavSummary`, `0x02` `NavVectorFrame` (<=24 route pts, <=20 buildings, <=4 POIs, `<= 468 B`), `0x03` `Stop` · **`0x02` Music**: `0x01` `MusicMeta`, `0x02` `MusicLyricLine` (<=32 syllables), `0x03` `ClearLyrics`, `0x04` `MusicControl` (G->P) |
-| **`0xF3` Diag & Fast OTA** | Protobuf-lite (`kind`, JSON, raw) | `kind=1` LinkReport · `3` BootStatus · `4` RAM Log (`256 B` chunks) · `5` LiveTelemetry · `6` `{"end":1}` Stock Rollback · `10` Fast OTA Begin (`size/crc32/sha256`) · `11` Data (`200 B` chunks, window `8`) · `12` Commit & ITCM Flash |
-| **`0x09` OTA Preflight** | Protobuf-lite | `kind=1` `OsVersion` · `2` `BatteryLevel` · `3/4/11` rejected read-only during trial |
-
----
-
-## 6. Android Companion App (`D:\RayNeoOrange\companion-app\`, `com.rayneoorange.os`)
-
-Jetpack Compose (`minSdk 31`, `targetSdk 35`) foreground hub with **4 tabs**:
-
-1. **眼镜 (`GlassesTab`)**: BLE scan/connect, dual-battery & RSSI hero, **21:9 Waveguide Mini-Mirror** (live emerald preview of Nav/Music/Reader/Paused state), Phone-Wake Auto-Pause banner, quick optics/wake controls.
-2. **接力·书架 (`HubTab`)**: **ArtSeek `v0.1.2` Root engine** status & 1-tap Demo streams, **Bookshelf** (local `.txt` import, read-progress sync, `0xF1` chunk server), and **Notification Whitelist** (`0x15` `OrangeNotificationListener` per-app filter chips + test toast).
-3. **手感 (`TuningTab`)**: Instant `0x0F SettingsSync` tuning (Parallax `0–160%`, Wake Angle `12°–32°`, Tap Sensitivity `0/1/2`), Ear-Touch Handoff toggle, and **Live BLE RSSI Calibration Bar** (`(currentRssi - 3).coerceIn(-80, -35)`).
-4. **系统 (`SystemTab`)**: 5-second Fast Rust OTA (`io-local-payload.bin`), Stock-safe AP-only Trial OTA validator, `0xF3` BootRecord/Telemetry/RAM log puller, and one-tap Stock OS rollback (`kind=6`).
-
-> **KernelSU Root Setup (Required for Live ArtSeek & Auto-Sleep)**:
-> `ArtSeekClient` spawns `su -c /data/local/tmp/.artseek/artseek --cache-dir /data/local/tmp/.artseek --idle-ms 0` (NDJSON IPC) to inspect `com.autonavi.minimap` and `com.tencent.qqmusic`, and `RootPowerController` runs `su -c input keyevent 223` on Ear-Touch Handoff. After installing `com.rayneoorange.os`, open **KernelSU Manager -> Superuser** and explicitly grant Root to `com.rayneoorange.os` (without Root, collectors gracefully fall back to Android notifications and 1-tap Demo streams).
-
----
-
-## 7. Build, Simulation, E2E & Real-Device Fast-OTA Commands
-
-Run Rust commands from `D:\RayNeoOrange\RayNeoOrange` and Gradle commands from `D:\RayNeoOrange\companion-app`.
-
-```powershell
-# 1. Host unit tests (all platform-agnostic crates + storage LittleFS/BBT + GPU command encoder)
-cargo test --target x86_64-pc-windows-msvc `
-  -p io-local-anim -p io-local-icons -p io-local-font -p io-local-protocol -p io-local-ui `
-  -p io-local-gpu-backend -p io-local-app-sdk -p io-local-shell `
-  -p io-local-app-hub -p io-local-app-nav -p io-local-app-music -p io-local-app-settings `
-  -p io-local-desktop-sim -p io-local-storage
-cargo test --target x86_64-pc-windows-msvc -p io-local-gpu --no-default-features
-
-# 2. Clippy (firmware Cortex-M55 target + host simulator)
-cargo clippy -p io-local-firmware --target thumbv8m.main-none-eabihf -- -D warnings
-cargo clippy -p io-local-desktop-sim --target x86_64-pc-windows-msvc -- -D warnings
-
-# 3. PC Live 60 fps Interactive Simulator (http://127.0.0.1:8765) & 15-PNG Filmstrip Dumper
-cargo run -p io-local-desktop-sim --target x86_64-pc-windows-msvc -- --serve
-cargo run -p io-local-desktop-sim --target x86_64-pc-windows-msvc -- --out-dir target/sim_frames --scale 2
-# Produces 01_glance..11_long_press_exit (2x 1080x440), 12_nav_3d_stereo_lr (1080x220),
-# and 13_anim_glance_split..15_anim_charge_ring (540x880 4-panel filmstrips).
-
-# 4. 21-Check Hardware GC265 Renode E2E (boots default link.ld @ 0x10190000 ELF)
-#    Verifies NAND C8 81 C8 + PSRAM font, GC265 0x0265, LSM6DSO 0x6C, zero-redraw delta==0,
-#    zero GPU overflow, BLE 0xB81D Guest Auth + RAM log + SettingsSync, ShakeSleep, Toast wake,
-#    HeadUp Glance, Hall fold/unfold, 11 distinct stereo PNG frames, and zero UART/GPU faults.
-Remove-Item Env:IO_LOCAL_LINKER_SCRIPT, Env:IO_LOCAL_BT_RADIO_EXTERNAL -ErrorAction SilentlyContinue
-cargo build -p io-local-firmware --release --target thumbv8m.main-none-eabihf
-python tools/renode_e2e.py
-# Artifacts -> target/renode-e2e/{report.json, boot.log, ram_log.txt, frames/contact_sheet_2x.png}
-
-# 5. 5-Second BLE Fast Rust OTA to Real Glasses (sets IO_LOCAL_LINKER_SCRIPT=link-mux-10813.ld
-#    + IO_LOCAL_BT_RADIO_EXTERNAL=1 -> packs 0x10A92000 io-local-payload.bin, pushes via ADB, flashes & verifies)
-.\tools\fast_ota.ps1 -CompanionPkg com.rayneoorange.os
-.\tools\fast_ota.ps1 -CompanionPkg com.rayneoorange.os -WatchOnly   # Verify BootRecord/Telemetry only
-.\tools\fast_ota.ps1 -NoFlash                                       # Build & pack io-local-payload.bin only
-
-# 6. Android Companion App unit tests & Debug APK (from D:\RayNeoOrange\companion-app)
-.\gradlew testDebugUnitTest assembleDebug
-```
+[ios/README.md](../../../ios/README.md#how-the-app-talks-to-the-glasses) has the messages in detail.

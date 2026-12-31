@@ -23,7 +23,7 @@ LEAVE_OUT=(
 [ "$REVERSE_ENGINEERING_NOTES" = 1 ] || LEAVE_OUT+=(control/docs/REVERSE_ENGINEERING.md)
 
 # Values that are in the tree on purpose.
-PLACEHOLDER_HOST='(relay|computer)\.example\.ts\.net|desk\.tail1(234)?\.ts\.net'
+PLACEHOLDER_HOST='(relay|computer|ha)\.example\.ts\.net|desk\.tail1(234)?\.ts\.net|(home|lan|public|six|mixed)\.net-1\.ts\.net|ha\.tailnet-name\.ts\.net|home\.your-net\.ts\.net|home\.ts\.net'
 # Keys that the tests make up.
 MADE_UP_KEYS='sk-test-0123456789abcdef|sk-ant-api03-abcdefghij"'
 MADE_UP_ADDRESSES='02:00:00:4E:52:01|02:00:00:00:00:01'

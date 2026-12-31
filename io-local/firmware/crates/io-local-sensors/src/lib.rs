@@ -14,7 +14,7 @@ pub mod panel_heat;
 pub mod power;
 pub mod safety;
 
-pub use ambient::{AmbientLightSensor, DEFAULT_FALLBACK_LUX, auto_brightness, recommended_panel_brightness};
+pub use ambient::{AmbientLightSensor, AutoLevel, Chosen, DEFAULT_FALLBACK_LUX, auto_brightness, recommended_panel_brightness};
 pub use button::{
     ButtonConfig, ButtonInput, DOUBLE_CLICK_WINDOW_MS, HoldClickSuppressor, InputEvent,
     PinIrqFlags, is_button_pressed, is_temple_folded, is_temple_open, pin_irq_signal,

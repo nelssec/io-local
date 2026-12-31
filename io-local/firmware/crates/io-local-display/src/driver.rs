@@ -217,6 +217,8 @@ pub struct DisplayController {
     depth: Option<FactoryDepth>,
     /// The wearer asked for `depth` ("Factory depth"); off as it comes.
     factory_depth: bool,
+    /// This wearer's own, on top of the distance's (`set_eye_trim`).
+    eye_trim: (i16, i16),
     info: DisplayInfo,
     /// What each panel (left, right) read back at the last power-on: registers 0x35 and 0x18.
     offsets_read: [(u8, u8); 2],
@@ -254,6 +256,7 @@ impl DisplayController {
             offsets: PanelOffsets::default(),
             depth: load_factory_depth(),
             factory_depth: false,
+            eye_trim: (0, 0),
             info: DisplayInfo {
                 supply_bus: None,
                 left_panel_id: 0,
@@ -702,7 +705,8 @@ impl DisplayController {
     }
 
     fn shifts_at(&self, distance: DistancePreset) -> (i16, i16) {
-        shifts(self.depth, self.factory_depth, distance)
+        let (left, right) = shifts(self.depth, self.factory_depth, distance);
+        (left + self.eye_trim.0, right + self.eye_trim.1)
     }
 
     /// The same for near, medium and far, to be logged.
@@ -732,6 +736,17 @@ impl DisplayController {
             self.force_full_scanout = true;
         }
         !on || self.depth.is_some()
+    }
+
+    /// Move the two eyes' pictures sideways by so many pixels more, for this wearer, at every
+    /// distance: by where the sending starts in each row, like the distance itself. Within 8
+    /// each way it stays inside the margins with any distance (32 pixels, of which 16 are used).
+    pub fn set_eye_trim(&mut self, left: i16, right: i16) {
+        let trim = (left.clamp(-8, 8), right.clamp(-8, 8));
+        if self.eye_trim != trim {
+            self.eye_trim = trim;
+            self.force_full_scanout = true;
+        }
     }
 
     /// One line for the log: for each panel the rows and picture shift in use, and the column

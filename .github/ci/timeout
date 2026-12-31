@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# A Mac has no timeout command. The job's own time limit ends a run that hangs.
+shift
+exec "$@"

@@ -6,4 +6,5 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=link.ld");
     println!("cargo:rerun-if-env-changed=RECOVERY_RESTORE_APPROVAL");
+    println!("cargo:rerun-if-env-changed=RECOVERY_COPY_B_APPROVAL");
 }

@@ -11,6 +11,11 @@ struct ScriptFiles: Sendable {
         /// same place if that still holds it.
         var slot: Int?
         var sent: UInt32?
+        /// The glasses go along with the wearer's voice; and the language it is read in ("en-US"), nil for the one Lens takes it for.
+        var follow: Bool?
+        var language: String?
+        /// Followed one line at a time, and not on the scrolling page.
+        var lines: Bool?
     }
 
     static let maxFiles = 200, maxLetters = SharedScript.mostLetters

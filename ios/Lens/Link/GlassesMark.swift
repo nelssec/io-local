@@ -8,8 +8,9 @@ struct GlassesMark: Sendable, Equatable {
     /// How many seconds ago it was. Left out when they were off in between.
     var age: Int?
 
+    /// Also for a to-do added on the glasses, which has its time in the same way.
     init?(_ action: GlassesWire.Action) {
-        guard action.kind == .mark, let at = action.at, at >= 0 else { return nil }
+        guard action.kind == .mark || action.kind == .todoAdd, let at = action.at, at >= 0 else { return nil }
         self.at = at
         age = action.age
     }

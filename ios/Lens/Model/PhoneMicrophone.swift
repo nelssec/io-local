@@ -25,33 +25,29 @@ final class PhoneMicrophone: GlassesVoice {
     private var translation: Task<Void, Never>?
     /// A translation is taking the microphone up and has not started yet.
     private var preparing = false
-    /// The sentence a translation was last shown for, and the last one whose finished form arrived.
-    private var shownSentence = 0
-    private var finishedSentence = 0
-    /// Drafts sent and not yet answered, how many have been sent, and the last one shown.
+    /// Which words are on the glasses while sentences overlap.
+    private var page = LivePage()
+    /// Drafts sent and not yet answered, and how many have been sent.
     private var draftsOut = 0
     private var draftsSent = 0
-    private var draftShown = 0
     /// How far into the sentence being said the last draft was taken.
     private var draftAt = 0.0
     /// The first draft goes once this much is held, about half a second of speech after the quiet
     /// kept in front of it, and another follows every `draftEvery` seconds.
     private static let firstDraft = 0.9
     private static let draftEvery = 0.5
-    /// The draft on the lens, by itself, or "" when a finished line is there.
-    private var draftText = ""
-    /// A finished line that came after the next sentence had begun to show: kept in front of
-    /// that sentence's drafts, with what was heard under it, and the sentence it is in front of.
-    private var carried = ""
-    private var carriedHeard = ""
-    private var carriedBefore = 0
+    /// Without a relay: what listens to the sentence being said, and whether one is being asked for.
+    private var hearing: LiveHearing?
+    private var hearingAsked = false
+    private var hearingAt = 0.0
+    /// How long the stages of the last translations took, and how long the last one took to reach the glasses.
+    private var timing = LiveTiming()
+    private var lastShown: Int?
     /// How to say the wearer's own sentence is on the lens until then: a sentence still being
     /// said does not take its place before it can be read aloud. And which showing of it this
     /// is, so that its later screens are not shown once something else has been.
     private var sayUntil = ContinuousClock.now
     private var saying = 0
-    /// About what the glasses show of a translation before cutting it short: four lines.
-    private static let lensHolds = 150
     private var failures = 0
     private var cards: Task<Void, Never>?
     /// The microphone a voice sample is being recorded from, while one is.
@@ -87,10 +83,31 @@ final class PhoneMicrophone: GlassesVoice {
 
     // MARK: One thing said
 
-    func listen() async throws -> String {
+    func listen(_ told: @escaping @Sendable (Hearing) -> Void) async throws -> String {
         try agreed()
-        guard !busy, !samplePreparing else { throw RNLink.Failure("The phone is already listening.") }
+        // Known before anything is said, not after.
+        guard let brain = Brain.current else { throw RelayError.badURL }
+        // The one before was called off a moment ago, or is now: it lets go within a tenth of a second.
+        if listening {
+            ending = .cancelled
+            for _ in 0..<20 where listening { try? await Task.sleep(for: .milliseconds(50)) }
+        }
+        guard !busy, !samplePreparing else {
+            throw RNLink.Failure(sampling != nil || samplePreparing ? "Lens is recording a voice sample. Try again after that."
+                : "Translate is using the microphone. Stop it, then try again.")
+        }
+        return try await AskAwake.during {
+            let audio = try await self.gather(told)
+            told(.over)
+            do { return try await brain.transcribe(audio, type: "audio/wav") } catch { throw LensWords.short(error) }
+        }
+    }
+
+    /// The sound of one prompt. The microphone is given back before it is turned into text, so that the
+    /// cards go on and another prompt can begin.
+    private func gather(_ told: @escaping @Sendable (Hearing) -> Void) async throws -> Data {
         listening = true
+        ending = nil
         defer {
             listening = false
             matchCards()
@@ -98,28 +115,40 @@ final class PhoneMicrophone: GlassesVoice {
         pauseCards()
         let microphone = microphone
         microphone.capture(true)
-        ending = nil
-        var total = 0.0
-        var now = microphone.moment
-        // Until the speaker has paused, nobody has spoken for a while, or someone ends it.
+        defer { release() }
+        let began = ContinuousClock.now
+        var prompt = SpokenPrompt()
+        var state = SpokenPrompt.State.opening
         while ending == nil {
             try? await Task.sleep(for: .milliseconds(100))
-            total += 0.1
-            now = microphone.moment
-            if (now.spoke && now.quiet >= 1.6) || (!now.spoke && total >= 8) || total >= 40 { break }
+            guard GlassesLink.shared.connected else { throw CancellationError() }
+            let now = microphone.moment
+            let passed = ContinuousClock.now - began
+            let status = GlassesEars.shared.status
+            let before = state
+            state = prompt.look(at: Double(passed.components.seconds) + Double(passed.components.attoseconds) / 1e18,
+                                capturing: status?.want == true && status?.capturing == true, spoke: now.spoke, seconds: now.seconds, quiet: now.quiet)
+            if before == .opening, state != .opening, state != .closed { told(.open) }
+            if state != .opening, state != .listening { break }
         }
         let how = ending
         ending = nil
-        let audio = microphone.wav(clear: true)
-        release()
         if how == .cancelled { throw CancellationError() }
-        // A press to stop means "that was it", even if it was said too quietly to register.
-        guard now.spoke || how == .stopped else {
-            LinkJournal.note("heard nobody speak: nothing stood out from the room")
-            return ""
+        if state == .closed {
+            let why = GlassesEars.shared.status?.why
+            LinkJournal.note("a question: the glasses' microphone did not open (\(why ?? "no reason given"))")
+            throw SpokenPrompt.closed(why)
         }
-        guard let brain = Brain.current else { throw RelayError.badURL }
-        return try await brain.transcribe(audio, type: "audio/wav")
+        guard microphone.moment.spoke else {
+            LinkJournal.note("heard nobody speak: nothing stood out from the room")
+            throw SpokenPrompt.Nobody()
+        }
+        return microphone.wav(clear: true)
+    }
+
+    /// By what the glasses say of their microphone, not by the switch alone.
+    func listens() async -> Bool {
+        ProactiveCards.shared.on && !ListeningPause.shared.isPaused && GlassesEars.shared.status?.capturing == true
     }
 
     func stop() async { ending = .stopped }
@@ -188,23 +217,26 @@ final class PhoneMicrophone: GlassesVoice {
     /// Translate as people talk: the sentence so far is sent twice a second while it is being
     /// said, and once more, whole, when the speaker pauses. A draft does not wait for the one
     /// before it to be answered; an answer that comes back after a later one is dropped.
-    func startTranslating(line: @escaping @Sendable (String, String) -> Void) async throws {
+    ///
+    /// What was said is shown before its translation: with a relay as soon as the sentence is over, and
+    /// without one as it is being said.
+    func startTranslating(line show: @escaping @Sendable (TranslatedLine) -> Void) async throws {
+        let line: @Sendable (String, String) -> Void = { show(TranslatedLine(heard: $0, english: $1)) }
         try agreed()
         guard translation == nil else { return }
-        guard !listening, sampling == nil, !samplePreparing else { throw RNLink.Failure("The phone is already listening.") }
+        guard !listening, sampling == nil, !samplePreparing else { throw RNLink.Failure("The glasses are listening to something else. Try again in a moment.") }
         preparing = true
         defer { preparing = false }
         pauseCards()
         let microphone = microphone
         microphone.capture(true)
-        shownSentence = 0
-        finishedSentence = 0
+        page = LivePage()
         draftsOut = 0
         draftsSent = 0
-        draftShown = 0
         draftAt = 0
-        draftText = ""
-        carried = ""
+        dropHearing()
+        timing = LiveTiming()
+        lastShown = nil
         failures = 0
         sayUntil = .now
         saying += 1
@@ -222,6 +254,7 @@ final class PhoneMicrophone: GlassesVoice {
         LinkJournal.note("translation started (\(UIApplication.shared.applicationState == .active ? "Lens in front" : "Lens in the background"))")
         translation = Task { [weak self] in
             await self?.sentences(from: microphone, growing: { microphone, number, seconds in
+                self?.listen(to: microphone, number, seconds, from: from, session: session, show: show)
                 // Two out at once at most: with the desktop out of reach they would only pile up.
                 guard let self, self.draftsOut < 2, seconds >= Self.firstDraft, seconds - self.draftAt >= Self.draftEvery else { return }
                 // Still talking: show what there is so far.
@@ -229,36 +262,44 @@ final class PhoneMicrophone: GlassesVoice {
                 self.draftsOut += 1
                 self.draftsSent += 1
                 let order = self.draftsSent
-                let audio = microphone.wav(clear: false)
+                // What is listening already has the sound.
+                let audio = self.hearing == nil ? microphone.wav(clear: false) : Data()
+                let how = Translating(from: from, partial: true, hearing: self.hearing)
                 Task {
-                    let result = try? await Brain.current?.translate(audio, from: from, partial: true, say: false, session: nil, own: nil)
+                    let result = try? await Brain.current?.translate(audio, how) { _ in }
                     self.draftsOut -= 1
-                    guard let result, !result.english.isEmpty, number > self.finishedSentence, number >= self.shownSentence,
-                          order > self.draftShown, ContinuousClock.now >= self.sayUntil else { return }
-                    self.draftShown = order
-                    self.shownSentence = number
-                    self.draftText = result.english
-                    // The finished line before it stays in front for as long as the lens has room for both.
-                    if self.carriedBefore != number || self.carried.count + 1 + result.english.count > Self.lensHolds {
-                        self.carried = ""
-                    }
-                    line(self.carried.isEmpty ? result.heard : self.carriedHeard,
-                         self.carried.isEmpty ? result.english : self.carried + " " + result.english)
+                    guard let result, ContinuousClock.now >= self.sayUntil,
+                          let next = self.page.draft(heard: result.heard, result.english, of: number, order: order) else { return }
+                    show(next)
                 }
-            }, ended: { audio, number, seconds in
+            }, ended: { audio, number, moment in
                 guard let self else { return }
                 self.draftAt = 0
+                let hearing = self.hearing
+                self.hearing = nil
+                self.hearingAt = 0
+                let own = auto || BrainMode.isPhone ? microphone.own(of: audio) : nil
+                let waited = LiveStages.waited(since: moment.saidUntil, now: Int64(Date().timeIntervalSince1970 * 1000), quiet: moment.quiet)
+                let how = Translating(from: from, say: say, session: session, own: own, waited: waited, shown: self.lastShown, hearing: hearing)
+                let ended = ContinuousClock.now
                 Task {
-                    LinkJournal.note("sentence \(number) ended (\(String(format: "%.1f", seconds)) s)")
-                    let own = auto || BrainMode.isPhone ? microphone.own(of: audio) : nil
+                    defer { hearing?.cancel() }
+                    LinkJournal.note("sentence \(number) ended (\(String(format: "%.1f", moment.seconds)) s)")
                     let result: Relay.Translation
                     do {
                         guard let brain = Brain.current else { throw RelayError.badURL }
-                        result = try await brain.translate(audio, from: from, partial: false, say: say, session: session, own: own)
+                        result = try await brain.translate(audio, how) { words in
+                            Task { @MainActor in
+                                guard ContinuousClock.now >= self.sayUntil, let next = self.page.words(words, of: number, whole: true) else { return }
+                                show(next)
+                            }
+                        }
                     } catch {
                         LinkJournal.note("sentence \(number): the desktop did not answer")
                         // Said on the glasses, so silence is never mistaken for nothing being said.
                         self.failures += 1
+                        // Its words do not go on waiting for a translation.
+                        if let next = self.page.finish(heard: "", english: "", of: number), ContinuousClock.now >= self.sayUntil { show(next) }
                         // By itself the phone knows at once what is the matter.
                         if BrainMode.isPhone, !RelayCall.calledOff(error) {
                             line("", (error as? AIError)?.lens ?? error.localizedDescription)
@@ -269,7 +310,17 @@ final class PhoneMicrophone: GlassesVoice {
                         return
                     }
                     self.failures = 0
-                    self.finishedSentence = max(self.finishedSentence, number)
+                    // Only of a sentence that was translated: the others would make it look quicker than it is.
+                    let came = ContinuousClock.now
+                    var stages = LiveStages(waited: waited, heard: result.ms?.heard, translated: result.ms?.translated)
+                    if !BrainMode.isPhone, let ms = result.ms, let heard = ms.heard, let translated = ms.translated {
+                        stages.network = max(0, Int((came - ended) / .milliseconds(1)) - heard - translated)
+                    }
+                    let known = stages
+                    let onGlasses: @Sendable () -> Void = {
+                        let shown = Int((ContinuousClock.now - came) / .milliseconds(1))
+                        Task { @MainActor in self.timed(known, shown: shown, sentence: number) }
+                    }
                     // The pair the desktop has worked out goes in the dim line, in front of what
                     // was heard, and on the phone.
                     var heard = result.heard
@@ -281,24 +332,23 @@ final class PhoneMicrophone: GlassesVoice {
                         if result.command == true, !pair.isEmpty {
                             // The wearer named the language: said back, and nothing translated.
                             self.saying += 1
-                            self.shownSentence = max(self.shownSentence, number)
-                            self.carried = ""
-                            self.draftText = ""
+                            self.page.taken(by: number)
                             self.sayUntil = .now + .seconds(3)
                             line("Say it in English to hear it in \(pair)", TranslateSaid.lens(pair))
                             return
                         }
                     }
-                    guard !result.english.isEmpty else { return }
+                    guard !result.english.isEmpty else {
+                        if let next = self.page.finish(heard: result.heard, english: "", of: number), ContinuousClock.now >= self.sayUntil { show(next) }
+                        return
+                    }
                     if result.spoken == "en", result.native != nil, say || auto {
                         // The wearer's own sentence, to say in the other language. It takes the
                         // lens whatever is there, a screen at a time when it is long, and the
                         // phone shows it whole, in its own script.
                         self.saying += 1
                         let turn = self.saying
-                        self.shownSentence = max(self.shownSentence, number)
-                        self.carried = ""
-                        self.draftText = ""
+                        self.page.taken(by: number)
                         TranslateSaid.shared.show(native: result.native ?? result.english, say: result.say ?? "",
                                                   gloss: result.gloss ?? result.heard)
                         guard let cards = result.cards, !cards.isEmpty else {
@@ -306,12 +356,12 @@ final class PhoneMicrophone: GlassesVoice {
                             // Hindi and Marathi are in a script the glasses cannot draw.
                             let drawn = !(from.hasPrefix("hi") || from.hasPrefix("mr"))
                             let shown = auto ? GlassesWire.text(result.english, bytes: 240).count * 2 > result.english.count : drawn
-                            line(heard, shown ? result.english : "How to say that did not come. Say it again.")
+                            show(TranslatedLine(heard: heard, english: shown ? result.english : "How to say that did not come. Say it again.", onGlasses: onGlasses))
                             return
                         }
                         self.sayUntil = .now + .seconds(cards.reduce(0) { $0 + TranslateSaid.hold($1) })
                         for (index, card) in cards.enumerated() {
-                            line(card.under, card.top)
+                            show(TranslatedLine(heard: card.under, english: card.top, onGlasses: index == 0 ? onGlasses : nil))
                             guard index < cards.count - 1 else { break }
                             try? await Task.sleep(for: .seconds(TranslateSaid.hold(card)))
                             guard turn == self.saying, self.translation != nil else { return }
@@ -319,21 +369,9 @@ final class PhoneMicrophone: GlassesVoice {
                         return
                     }
                     self.saying += 1
-                    guard number >= self.shownSentence else {
-                        // The next sentence is already on the lens. Rather than be lost, the finished
-                        // line goes in front of that sentence's draft, if the two fit together.
-                        guard number == self.shownSentence - 1, !self.draftText.isEmpty,
-                              result.english.count + 1 + self.draftText.count <= Self.lensHolds else { return }
-                        self.carried = result.english
-                        self.carriedHeard = heard
-                        self.carriedBefore = number + 1
-                        line(heard, result.english + " " + self.draftText)
-                        return
-                    }
-                    self.shownSentence = number
-                    self.carried = ""
-                    self.draftText = ""
-                    line(heard, result.english)
+                    guard var next = self.page.finish(heard: heard, english: result.english, of: number) else { return }
+                    next.onGlasses = onGlasses
+                    show(next)
                 }
             })
         }
@@ -346,19 +384,71 @@ final class PhoneMicrophone: GlassesVoice {
         running.cancel()
         await running.value
         translation = nil
+        dropHearing()
+        if let words = timing.words { LinkJournal.note(words) }
         release()
         matchCards()
+    }
+
+    /// Without a relay the words are made out while they are being said, and shown as they come.
+    private func listen(to microphone: LiveMicrophone, _ number: Int, _ seconds: Double, from: String, session: String?,
+                        show: @escaping @Sendable (TranslatedLine) -> Void) {
+        guard BrainMode.isPhone else { return }
+        if let hearing {
+            hearing.feed(microphone.held(after: hearing.taken))
+            return
+        }
+        // In a conversation it has to be known first whose voice it is, and so in which language to
+        // listen. That can be told from a second of it.
+        guard !hearingAsked, seconds >= (from == "auto" || from.contains("-") ? 1 : 0.5), seconds - hearingAt >= Self.draftEvery else { return }
+        hearingAsked = true
+        hearingAt = seconds
+        let how = TranslateOptions(from: from, session: session ?? ""), own = microphone.ownSoFar
+        let sentence = GlassesEars.shared.sentencesCut
+        Task {
+            let made = await PhoneBrain.shared.mind.listen(how, own: own) { words in
+                Task { @MainActor in
+                    guard self.translation != nil, ContinuousClock.now >= self.sayUntil,
+                          let next = self.page.words(words, of: number, whole: false) else { return }
+                    show(next)
+                }
+            }
+            hearingAsked = false
+            // The sentence may have ended meanwhile, or Translate.
+            guard translation != nil, sentence == GlassesEars.shared.sentencesCut, hearing == nil else {
+                made?.cancel()
+                return
+            }
+            hearing = made
+        }
+    }
+
+    private func dropHearing() {
+        hearing?.cancel()
+        hearing = nil
+        hearingAsked = false
+        hearingAt = 0
+    }
+
+    /// One translation is on the glasses: how long each stage of it took, for the journal. Numbers only.
+    private func timed(_ stages: LiveStages, shown: Int, sentence: Int) {
+        var stages = stages
+        stages.shown = shown
+        lastShown = shown
+        timing.add(stages)
+        LinkJournal.note("sentence \(sentence) translated: \(stages.words)")
+        if timing.count % 25 == 0, let words = timing.words { LinkJournal.note(words) }
     }
 
     // MARK: Sentences
 
     /// Watches the microphone until cancelled and hands over each sentence as it ends: its audio,
-    /// its number and how long it ran. `growing` is called while one is still being said. Both
+    /// its number and how it ended. `growing` is called while one is still being said. Both
     /// translation and cards are cut this way.
     private func sentences(
         from microphone: LiveMicrophone,
         growing: (LiveMicrophone, Int, Double) -> Void,
-        ended: (Data, Int, Double) -> Void
+        ended: (Data, Int, LiveMicrophone.Moment) -> Void
     ) async {
         var sentence = 1
         while !Task.isCancelled {
@@ -368,7 +458,7 @@ final class PhoneMicrophone: GlassesVoice {
             guard now.spoke else { continue }
             if now.endsSentence {
                 GlassesEars.shared.sentenceCut()
-                ended(microphone.wav(clear: true), sentence, now.seconds)
+                ended(microphone.wav(clear: true), sentence, now)
                 sentence += 1
             } else {
                 growing(microphone, sentence, now.seconds)

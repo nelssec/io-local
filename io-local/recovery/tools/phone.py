@@ -38,7 +38,32 @@ def number(value):
 
 def envelope(kind, facts, binary=b""):
     text = json.dumps(facts, separators=(",", ":")).encode()
-    return b"\x08\x01\x10" + number(kind) + b"\x1a" + number(len(text)) + text + b"\x22" + number(len(binary)) + binary
+    return b"\x08\x01\x10" + number(kind) + b"\x1a" + number(len(text)) + text + (b"\x22" + number(len(binary)) + binary if binary else b"")
+
+
+def frame(sequence, business, payload):
+    body = struct.pack(">HBB", sequence, 0, business) + payload
+    return b"\xaa\x55" + struct.pack(">H", len(body)) + body + struct.pack(">H", binascii.crc_hqx(body, 0))
+
+
+# --- what Lens sends, byte for byte (ios/Lens/OnPhone/Install/Recovery.swift; lens_vectors.py compares) ---
+def order(what, number=0, data=b""):
+    return bytes([what]) + struct.pack("<I", number) + data
+
+
+def begin(image, announced=None):
+    return envelope(10, dict(size=len(image), crc32=struct.unpack_from("<I", image, 0x20)[0], sha256=hashlib.sha256(announced or image).hexdigest()))
+
+
+def pieces(image, chunk=200, window=8):
+    """(payload, whether it is answered). One answer for `window` pieces, and one at the end."""
+    for number, at in enumerate(range(0, len(image), chunk), 1):
+        answered = number % window == 0 or at + chunk >= len(image)
+        yield envelope(11, {"o": at, **({"a": 1} if answered else {})}, image[at:at + chunk]), answered
+
+
+COMMIT = envelope(12, dict(commit=1))
+STATUS = envelope(3, {})
 
 
 class Phone(Radio):
@@ -66,10 +91,9 @@ class Phone(Radio):
 
     def send(self, business, payload):
         self.sequence += 1
-        body = struct.pack(">HBB", self.sequence, 0, business) + payload
-        frame = b"\xaa\x55" + struct.pack(">H", len(body)) + body + struct.pack(">H", binascii.crc_hqx(body, 0))
-        for at in range(0, len(frame), 240):
-            self.write_attribute(b"\x52\x12\x00" + frame[at:at + 240])
+        whole = frame(self.sequence, business, payload)
+        for at in range(0, len(whole), 240):
+            self.write_attribute(b"\x52\x12\x00" + whole[at:at + 240])
 
     # --- whole conversations, on a running machine ---
     def wait(self, machine, business, seconds=120):
@@ -94,7 +118,7 @@ class Phone(Radio):
 
     def order(self, machine, what, number=0, data=b""):
         """One of the recovery's messages. Its answer as a number, or None if the glasses restarted."""
-        self.send(ORDERS, bytes([what]) + struct.pack("<I", number) + data)
+        self.send(ORDERS, order(what, number, data))
         answer = self.wait(machine, ORDERS, 600)
         return None if answer is None else struct.unpack("<I", answer)[0]
 

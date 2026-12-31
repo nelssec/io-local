@@ -5,10 +5,11 @@
 use io_local_app_sdk::tilt::{TiltConfig, TiltSelect};
 
 /// Degrees of yaw from one item to the next, and the slack round each item's middle.
-/// The menu opens in the middle of the row, and the head moves the choice four items at most
-/// from where it last rested: so both ends are one turn from the Dashboard (28 degrees to the
-/// left and to the right, 21 to the right where the row has no Agents), and a head that looks far away does not run the row out.
-pub const ROW: TiltConfig = TiltConfig { deg_per_item: 7.0, dead_deg: 1.5, reach: 4 };
+/// The menu opens in the middle of the row, and the head moves the choice five items at most
+/// from where it last rested: so both ends are one turn from the Dashboard, 32 degrees to the left
+/// and to the right (25.6 to the right where the row has no Agents), which is as far as a head turns
+/// with ease. A head that looks far away does not run the row out.
+pub const ROW: TiltConfig = TiltConfig { deg_per_item: 6.4, dead_deg: 1.5, reach: 5 };
 /// Left alone this long, the menu goes back to the dashboard.
 pub const IDLE_HOME_S: f32 = 8.0;
 /// "Hold to open": the head rests this long on an item before the ring starts,
@@ -73,6 +74,11 @@ impl Menu {
 
     pub const fn selected(&self) -> u8 {
         self.tilt.selected()
+    }
+
+    #[cfg(test)]
+    pub const fn count(&self) -> u8 {
+        self.tilt.count()
     }
 
     /// Where the head is along the row, in items.

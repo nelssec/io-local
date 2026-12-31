@@ -16,6 +16,9 @@ final class WakePhrase {
 
     /// The phrase in force.
     private(set) var phrase = WakePhrase.kept
+    /// What may be said, to stand between quotation marks: "Hey Claude" calls an assistant that goes by no name
+    /// of its own as well (`wake` in shared/prompts/rules.mjs).
+    var spoken: String { phrase == AssistantName.otherPhrase ? "\(phrase)\u{201D} or \u{201C}\(AssistantName.claudePhrase)" : phrase }
     /// What came of the last change, for under the field: saved, or why not.
     private(set) var status = ""
     private(set) var saving = false

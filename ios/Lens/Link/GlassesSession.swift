@@ -67,6 +67,9 @@ actor GlassesSession {
     private let alarmSink: AsyncStream<WakeAlarmsTold>.Continuation
     /// How the alarms stand, whenever the glasses say so unasked. Ends when the link drops.
     nonisolated let alarmNews: AsyncStream<WakeAlarmsTold>
+    private let settingsSink: AsyncStream<Data>.Continuation
+    /// The settings record, when the wearer changed something in it on the glasses. Ends when the link drops.
+    nonisolated let settingsNews: AsyncStream<Data>
     private let mirrorSink: AsyncStream<Data>.Continuation
     /// The mirror's messages (`MirrorWire`). Ends when the link drops.
     nonisolated let mirror: AsyncStream<Data>
@@ -86,6 +89,7 @@ actor GlassesSession {
         (dashboardNews, dashboardSink) = AsyncStream.makeStream(of: DashboardWire.Half.self, bufferingPolicy: .bufferingNewest(8))
         (prompterNews, prompterSink) = AsyncStream.makeStream(of: PrompterWire.Place.self, bufferingPolicy: .bufferingNewest(8))
         (alarmNews, alarmSink) = AsyncStream.makeStream(of: WakeAlarmsTold.self, bufferingPolicy: .bufferingNewest(8))
+        (settingsNews, settingsSink) = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingNewest(4))
         (mirror, mirrorSink) = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingNewest(256))
         (opened, openedSink) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
         (hosted, hostedSink) = AsyncStream.makeStream(of: HostedWire.Reply.self, bufferingPolicy: .bufferingNewest(64))
@@ -144,6 +148,8 @@ actor GlassesSession {
                 updateSink.yield(envelope)
             } else if frame.business == RNLink.Business.system.rawValue, let told = WakeAlarmsTold(frame.payload) {
                 alarmSink.yield(told)
+            } else if Self.isSettings(frame) {
+                settingsSink.yield(frame.payload)
             } else if let message = MirrorWire.body(of: frame) {
                 mirrorSink.yield(message)
             } else if let half = DashboardWire.half(in: frame) {
@@ -178,6 +184,7 @@ actor GlassesSession {
         dashboardSink.finish()
         prompterSink.finish()
         alarmSink.finish()
+        settingsSink.finish()
         mirrorSink.finish()
     }
 
@@ -316,8 +323,10 @@ actor GlassesSession {
     }
 
     /// Set one text field of the dashboard.
-    func put(_ field: GlassesWire.Field, _ value: String) async throws {
-        try await put(json: "{\"field\":\"\(field.rawValue)\"}", value: value, what: field.rawValue)
+    /// `along` says that it will change (`TranslatedLine.Along`); older firmware does not look at it.
+    func put(_ field: GlassesWire.Field, _ value: String, along: TranslatedLine.Along = .finished) async throws {
+        let interim = along == .finished ? "" : ",\"interim\":\(along.rawValue)"
+        try await put(json: "{\"field\":\"\(field.rawValue)\"\(interim)}", value: value, what: field.rawValue)
     }
 
     /// Set row `index` of a list that has `count` rows at revision `rev`. `count` 0 empties the list.

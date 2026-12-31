@@ -426,6 +426,9 @@ impl LiveSimulator {
                     .handle_input(ShellInput::CrownShortPress, &mut self.apps);
             }
             "crown_double_click" => {
+                // As the glasses' button tells it.
+                self.shell
+                    .handle_input(ShellInput::CrownFirstPress, &mut self.apps);
                 self.shell
                     .handle_input(ShellInput::CrownDoubleClick, &mut self.apps);
             }
@@ -545,9 +548,8 @@ impl LiveSimulator {
         let power = power_name(self.shell.power_state());
         let app = app_name(self.shell.active_app());
         let body = format!(
-            r#"{{"ok":true,"power":"{power}","app":"{app}","display_on":{display_on},"stereo":{},"quick_panel":{},"pointer_active":{},"toast_visible":{}}}"#,
+            r#"{{"ok":true,"power":"{power}","app":"{app}","display_on":{display_on},"stereo":{},"pointer_active":{},"toast_visible":{}}}"#,
             self.stereo,
-            self.shell.quick_panel().is_open(),
             self.shell.pointer().enabled,
             self.shell.toast().is_visible(),
         );
@@ -559,10 +561,6 @@ impl LiveSimulator {
     }
 
     fn open_settings_app(&mut self) {
-        if self.shell.quick_panel().is_open() {
-            self.shell
-                .handle_input(ShellInput::CrownDoubleClick, &mut self.apps);
-        }
         if self.shell.active_app() == AppId::Settings
             && self.shell.power_state() == PowerState::Active
         {
@@ -718,14 +716,6 @@ impl LiveSimulator {
                 String::from(if self.backend.has_ttf() { "1" } else { "0" }),
             ),
             (
-                String::from("X-Quick-Panel"),
-                String::from(if self.shell.quick_panel().is_open() {
-                    "1"
-                } else {
-                    "0"
-                }),
-            ),
-            (
                 String::from("X-Pointer-Active"),
                 String::from(if self.shell.pointer().enabled {
                     "1"
@@ -781,7 +771,7 @@ pub fn serve_live_simulator(port: u16, font_path: Option<&Path>) -> io::Result<(
     println!("=========================================================================");
     println!(" Open in browser : http://127.0.0.1:{actual_port}");
     println!(" Font            : {font_desc}");
-    println!(" Controls        : Wheel=Crown | Click=Press | DblClick/Q=QuickPanel");
+    println!(" Controls        : Wheel=Crown | Click=Press | DblClick/Q=two presses");
     println!("                   Hold Space=0.85s Exit | T=Temple | W=Wake | S=Sleep");
     println!("                   N=WeChat Toast | B=Stereo L/R | Mouse=3DoF IMU");
     println!(" Press Ctrl+C to stop.");
@@ -1003,7 +993,6 @@ fn make_live_seeded_os(font_ready: bool, use_system_clock: bool) -> (IoLocalShel
             NotifyAppKind::Generic,
             NotifyAppKind::Generic,
         ];
-        sys.live_nav_hint = hstr("Turn right 200m - Fuxing Rd");
     }
 
     // Boot directly into Active Spatial Hub so opening http://127.0.0.1:8765 immediately

@@ -87,7 +87,7 @@ pub enum Icon {
     MusicNote,
     Volume,
 
-    // --- Status / Quick Panel (24) ---
+    // --- Status (24) ---
     Bluetooth,
     BluetoothOff,
     Phone,
@@ -142,7 +142,7 @@ pub const ALL_ICONS: &[Icon] = &[
     Icon::SkipNext,
     Icon::MusicNote,
     Icon::Volume,
-    // Status / Quick Panel
+    // Status
     Icon::Bluetooth,
     Icon::BluetoothOff,
     Icon::Phone,

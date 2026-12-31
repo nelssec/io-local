@@ -61,11 +61,19 @@ class Plans(unittest.TestCase):
                 self.refused(why, 2, [*steps[:at], step, *steps[at:]])
 
     def test_an_approval_from_the_owner(self):
-        step = ["erase nor 0xe0000 0x2000"]
-        self.refused("slot B", 3, step)
-        self.may(3, step, "nor 0xe0000 0x180000 owner, a day: slot B")
-        self.refused("Approval", 3, step, "nor 0xe0000 0x180000")
+        step = ["erase nor 0x192000 0x2000"]
+        self.refused("main program", 8, step)
+        self.may(8, step, "nor 0x192000 0x1d2000 owner, a day: recovery B")
+        self.refused("Approval", 8, step, "nor 0x192000 0x1d2000")
         self.refused("Approval", 3, step, "nor 0 0x1000000 owner, a day: everything")
+
+    def test_no_approval_opens_what_cannot_be_put_right_again(self):
+        for start, end in ((0, 0x4_0000), (0x4_0000, 0xE_0000), (0xE_0000, 0x18_0000), (0xFF_2000, 0xFF_4000), (0xFF_8000, 0x100_0000)):
+            for stage in range(9):
+                for kind in ("erase", "program"):
+                    step = [f"{kind} nor {start:#x} 0x2000"]
+                    self.assertNotEqual(ask(stage, step)[0], 0)
+                    self.refused("Approval", stage, step, f"nor {start:#x} {end:#x} owner, a day: this very place")
 
     def test_a_text_that_is_no_plan(self):
         for text in (["erase nor 0x190000"], ["erase nor 0x190000 0x2000 0x2000"], ["wipe nor 0 1"], ["stage 3"], ["erase nand -1"]):

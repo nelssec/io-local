@@ -76,7 +76,7 @@ impl Glasses {
     }
 
     /// Out of a page at its top: one turn asks, a second leaves.
-    fn out(&mut self) -> std::vec::Vec<DashboardAction> {
+    pub(crate) fn out(&mut self) -> std::vec::Vec<DashboardAction> {
         let view = self.app.view();
         assert_eq!(self.up(), []);
         assert_eq!((self.app.view(), self.footer().as_str()), (view, "Turn again to go back"));
@@ -86,7 +86,7 @@ impl Glasses {
     /// From the resting dashboard, open what was once row `row` of the dashboard's own menu:
     /// 1 Live, 2 To-dos, 3 the day and its meetings, 4 Agents as the app menu opens them, and
     /// 5 Translate, 6 Ask, 7 Notifications, 8 Pause from the list a turn of the crown brings up.
-    fn open(&mut self, row: u8) {
+    pub(crate) fn open(&mut self, row: u8) {
         assert_eq!(self.app.view(), View::Glance);
         let view = match row {
             1 => DashboardView::Live,
@@ -132,7 +132,7 @@ pub(crate) fn rows(field: u8, rev: u8, rows: &[&str]) {
     }
 }
 
-fn action(kind: Kind, index: u8, rev: u8, arg: u8) -> DashboardAction {
+pub(crate) fn action(kind: Kind, index: u8, rev: u8, arg: u8) -> DashboardAction {
     DashboardAction { kind, index, rev, arg }
 }
 
@@ -232,6 +232,22 @@ fn the_crown_reaches_every_view_and_turning_up_past_the_top_goes_back() {
             }
         }
         assert_eq!(glasses.app.view(), View::Glance);
+    }
+    // Ask and Translate opened from the app menu go home from it too, and say so; opened from
+    // the list after that, they go back to the list again.
+    for (view, row, shown) in [(DashboardView::Translate, 5, View::Translate), (DashboardView::Ask, 6, View::Ask)] {
+        glasses.sys.launch_view = Some(view);
+        glasses.app.on_enter(&glasses.sys);
+        glasses.sys.launch_view = None;
+        assert_eq!(glasses.app.view(), shown);
+        assert!(glasses.footer().ends_with("turn: home"), "{}", glasses.footer());
+        glasses.out();
+        assert_eq!(glasses.app.view(), View::Glance);
+        glasses.open(row);
+        assert_eq!(glasses.app.view(), shown);
+        assert!(glasses.footer().ends_with("turn: menu"), "{}", glasses.footer());
+        glasses.out();
+        assert_eq!(glasses.app.view(), View::Menu);
     }
     // The app menu's own view of the day is not the resting one.
     glasses.sys.launch_view = Some(DashboardView::Live);
@@ -377,7 +393,7 @@ fn speaking_to_an_agent_goes_listen_draft_send() {
 fn turning_the_crown_throws_a_draft_away_and_a_tap_on_the_temple_does_not() {
     let mut glasses = Glasses::new();
     glasses.open(6);
-    assert_eq!(glasses.press(), [action(Kind::Listen, 0, 0, 0)]);
+    assert_eq!(glasses.press(), [action(Kind::Listen, 1, 0, 0)]);
     update_feed(FIELD_DRAFT, b"What is on my calendar tomorrow?");
     assert_eq!(glasses.screen().header, "SPEAK - ASK");
     assert_eq!(glasses.down(), [action(Kind::DiscardDraft, 0, 0, 0)]);
@@ -401,7 +417,7 @@ fn turning_the_crown_throws_a_draft_away_and_a_tap_on_the_temple_does_not() {
 fn ask_shows_the_last_question_and_answer() {
     let mut glasses = Glasses::new();
     glasses.open(6);
-    assert_eq!(glasses.body(), ["Ask a question out loud. Your phone listens."]);
+    assert_eq!(glasses.body(), ["Ask a question out loud."]);
     update_feed(FIELD_LAST_QUESTION, b"What is on my calendar tomorrow?");
     update_feed(FIELD_LAST_ANSWER, b"Two things: standup at 10 and the roadmap review at 4.");
     assert_eq!(
@@ -425,6 +441,41 @@ fn translate_is_switched_on_and_off_by_a_press_and_off_by_leaving() {
     // Still translating while it asks.
     assert_eq!(glasses.out(), [action(Kind::Translate, 0, 0, 0)]);
     assert_eq!(glasses.app.view(), View::Menu);
+}
+
+#[test]
+fn what_is_being_said_shows_quietly_and_nothing_moves_when_its_translation_comes() {
+    let say = |field: u8, interim: u8, words: &str| update(field, interim, 0, 0, words.as_bytes());
+    let mut glasses = Glasses::new();
+    glasses.open(5);
+    update_feed(FIELD_TRANSLATION, b"");
+    update_feed(FIELD_VOICE, b"translating");
+    assert_eq!(glasses.body(), ["Waiting for speech..."]);
+    let seen = |glasses: &mut Glasses| -> std::vec::Vec<(std::string::String, Tone)> {
+        glasses.screen().lines.iter().map(|line| (line.text.as_str().into(), line.tone)).collect()
+    };
+    let row = |words: &str, tone: Tone| (std::string::String::from(words), tone);
+    // Still being said, then said, then translated: one place for each of the two.
+    say(FIELD_HEARD, 1, "Wo ist");
+    assert_eq!(seen(&mut glasses)[2..], [row("Wo ist", Tone::Dim)]);
+    say(FIELD_HEARD, 2, "Wo ist der Bahnhof?");
+    assert_eq!(seen(&mut glasses)[2..], [row("Wo ist der Bahnhof?", Tone::Normal)]);
+    say(FIELD_TRANSLATION, 0, "Where is the station?");
+    say(FIELD_HEARD, 0, "Wo ist der Bahnhof?");
+    let done = [row("Where is the station?", Tone::Bright), row("", Tone::Bright), row("Wo ist der Bahnhof?", Tone::Dim)];
+    assert_eq!(seen(&mut glasses), done);
+    // The next one begins beneath it, and the translation stays to be read.
+    say(FIELD_HEARD, 1, "Und das");
+    assert_eq!(seen(&mut glasses)[0], done[0]);
+    assert_eq!(seen(&mut glasses)[2], row("Und das", Tone::Dim));
+    // English so far is quieter than English that is finished.
+    say(FIELD_TRANSLATION, 1, "And the");
+    assert_eq!(seen(&mut glasses)[0], row("And the", Tone::Normal));
+    // Over: the page is as an older Lens has it.
+    update_feed(FIELD_VOICE, b"idle");
+    update_feed(FIELD_TRANSLATION, b"Where is the station?");
+    update_feed(FIELD_HEARD, b"Wo ist der Bahnhof?");
+    assert_eq!(glasses.body(), ["Where is the station?", "Wo ist der Bahnhof?"]);
 }
 
 #[test]
@@ -578,17 +629,26 @@ fn the_map_turns_so_the_way_the_wearer_faces_is_up() {
     let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.2 && (a.1 - b.1).abs() < 0.2;
     // Facing north: a point 50 m north is straight up, one 50 m east is to the right.
     let north = Pose { at: here, cos: 127, sin: 0 };
-    assert!(near(on_lens((128, 138), north, 100.0, 100.0), (100.0, 88.0)));
-    assert!(near(on_lens((138, 128), north, 100.0, 100.0), (112.0, 100.0)));
+    assert!(near(map::on_lens((128, 138), north.at, north.way(), MAP_SCALE, (100.0, 100.0)), (100.0, 88.0)));
+    assert!(near(map::on_lens((138, 128), north.at, north.way(), MAP_SCALE, (100.0, 100.0)), (112.0, 100.0)));
     // Facing east: the point to the east is now straight up, and north is to the left.
     let east = Pose { at: here, cos: 0, sin: 127 };
-    assert!(near(on_lens((138, 128), east, 100.0, 100.0), (100.0, 88.0)));
-    assert!(near(on_lens((128, 138), east, 100.0, 100.0), (88.0, 100.0)));
+    assert!(near(map::on_lens((138, 128), east.at, east.way(), MAP_SCALE, (100.0, 100.0)), (100.0, 88.0)));
+    assert!(near(map::on_lens((128, 138), east.at, east.way(), MAP_SCALE, (100.0, 100.0)), (88.0, 100.0)));
 }
 
 /// Draw the current view through the glasses' own command encoder and report how many of the
 /// command buffer's words one eye takes, and whether it ran out.
 fn encoded(glasses: &mut Glasses, font: &[u8]) -> (usize, bool) {
+    encoded_page(font, |painter| {
+        let mut hits = HitTable::<32>::new();
+        glasses.app.render(painter, &glasses.sys, &mut glasses.anim, &mut hits);
+    })
+}
+
+type Encoder<'a, 'b> = io_local_gpu_backend::Gc265Backend<'a, 'b, [u8], 512, 512, 512>;
+
+fn encoded_page(font: &[u8], draw: impl FnOnce(&mut StereoPainter<'_, Encoder<'_, '_>>)) -> (usize, bool) {
     use io_local_font::{GlyphAtlas, TtfFont};
     use io_local_gpu::cmdbuf::{CommandBuffer, StereoTrack, TessConfig};
     use io_local_gpu::{GPU_CMD_WORDS, GPU_GRAD_SLOTS, GPU_L8_STRIDE, GPU_VIEWPORT_H, GPU_VIEWPORT_W, Gpu25DRecorder, SurfaceDesc, TargetFormat};
@@ -622,14 +682,53 @@ fn encoded(glasses: &mut Glasses, font: &[u8]) -> (usize, bool) {
         .with_font(&ttf, font);
         backend.clear(0);
         {
-            let mut painter = StereoPainter::new(&mut backend);
-            let mut hits = HitTable::<32>::new();
-            glasses.app.render(&mut painter, &glasses.sys, &mut glasses.anim, &mut hits);
+            draw(&mut StereoPainter::new(&mut backend));
         }
         backend.had_overflow()
     };
     let _ = rec.finish_commands();
     (rec.cmd_buf().len_words(), overflow)
+}
+
+#[test]
+fn the_map_with_no_route_is_not_a_route() {
+    let mut glasses = Glasses::new();
+    assert_eq!((map::mark(&glasses.sys, map::Look::Flat), map::heading(&glasses.sys), map::problem(&glasses.sys)), (Some(0), None, None));
+    rows(FIELD_NAV_ROAD, 1, &["180809080", "380808090"]);
+    update_feed(FIELD_NAV_POSE, b"8090007f");
+    // The road lines alone are not a map: the words that say so come last.
+    assert_eq!((map::mark(&glasses.sys, map::Look::Flat), map::heading(&glasses.sys)), (Some(0), None));
+    update_feed(FIELD_NAV, b"\x1fMain St\x1f\x1f\x1f\x1fmap");
+    assert_eq!(board().nav(), "", "the dashboard shows no driving screen for it");
+    assert_eq!(doing(&glasses.sys) & io_local_protocol::alerts::HOLD_NAVIGATION, 0);
+    assert_eq!(glasses.screen().header, "3:04 - BEACON");
+    let first = map::mark(&glasses.sys, map::Look::Flat);
+    assert!(first > Some(0));
+    // As the phone says they go, and as the head faces once the compass counts from true north.
+    assert_eq!(map::heading(&glasses.sys), Some(90.0));
+    glasses.sys.compass_deg = Some(200);
+    assert_eq!(map::heading(&glasses.sys), Some(90.0));
+    glasses.sys.compass_true = true;
+    assert_eq!(map::heading(&glasses.sys), Some(200.0));
+    assert_ne!(map::mark(&glasses.sys, map::Look::Flat), first, "what turns it is said on the page");
+    // Neither known: north is up. And back.
+    update_feed(FIELD_NAV_POSE, b"80900000");
+    assert_eq!(map::heading(&glasses.sys), Some(200.0));
+    glasses.sys.compass_deg = None;
+    assert_eq!(map::heading(&glasses.sys), Some(0.0));
+    update_feed(FIELD_NAV_POSE, b"8090007f");
+    glasses.sys.compass_deg = Some(200);
+    // A new set of roads is not looked at until all of it is there.
+    update(FIELD_NAV_ROAD, 0, 2, 2, b"180809080");
+    assert_eq!(map::mark(&glasses.sys, map::Look::Flat), None);
+    update(FIELD_NAV_ROAD, 1, 2, 2, b"180809080");
+    assert!(map::mark(&glasses.sys, map::Look::Flat).is_some_and(|mark| Some(mark) != first && mark != 0));
+    // Why there is none, in place of a map.
+    update_feed(FIELD_NAV_POSE, b"");
+    update_feed(FIELD_NAV, b"\x1fOpen Lens\x1f\x1f\x1f\x1fmap");
+    assert_eq!((map::heading(&glasses.sys), map::problem(&glasses.sys)), (None, Some("Open Lens")));
+    glasses.sys.ble_connected = false;
+    assert_eq!((map::mark(&glasses.sys, map::Look::Flat), map::problem(&glasses.sys)), (Some(0), None));
 }
 
 #[test]
@@ -722,7 +821,7 @@ fn every_view_at_its_fullest_fits_the_glasses_command_buffer() {
 
     drop(glasses);
     let mut glasses = Glasses::new();
-    update_feed(FIELD_NAV, b"670 ft\x1fTurn left onto Northwest Something Boulevard\x1f2.7 mi - 8 min - ETA 10:53 PM\x1fright onto Oak Ave\x1fto City Library\x1fleft");
+    update_feed(FIELD_NAV, b"670 ft\x1fTurn left onto Northwest Something Boulevard\x1f2.7 mi - 8 min - ETA 10:53 PM\x1fright onto Oak Ave\x1fto City Library\x1fleft\x1f\x1fd88 km/h");
     update_feed(FIELD_NAV_POSE, b"80807f00");
     let zigzag = |kind: char, row: usize, points: usize| -> std::string::String {
         let mut text = std::string::String::from(kind);
@@ -737,6 +836,17 @@ fn every_view_at_its_fullest_fits_the_glasses_command_buffer() {
     let route = zigzag(' ', 20, 64);
     update_feed(FIELD_NAV_ROUTE, route.trim().as_bytes());
     check(&mut glasses, "driving, 60 roads of 32 points");
+    // The Navigation page with the same, and without the route.
+    update_feed(FIELD_NAV_MARKS, b"f7070h7780t8870e9080t9a70f7090h8890f9890");
+    update_feed(FIELD_NAV_AHEAD, b"r3 300 ft\x1fl3 1000 ft");
+    for text in ["670 ft\x1fTurn left onto Northwest Something Boulevard\x1f2.7 mi - 8 min - ETA 10:53 PM\x1f\x1f\x1fleft\x1f\x1fd88 km/h", "d88 km/h\x1fNorthwest Something Boulevard Extension\x1f\x1f\x1f\x1fmap"] {
+        update_feed(FIELD_NAV, text.as_bytes());
+        for (look, zoom) in [(map::Look::Flat, 0), (map::Look::Flat, 1), (map::Look::Flat, 4), (map::Look::Speed, 0), (map::Look::Road, 0), (map::Look::Road, 1), (map::Look::Road, 4)] {
+            let (words, overflow) = encoded_page(&font, |painter| assert!(map::draw(painter, &glasses.sys, 37.0, look, zoom)));
+            eprintln!("map, {look:?} {zoom}: {words} words");
+            assert!(!overflow, "the map overflowed the command buffer");
+        }
+    }
     eprintln!("fullest: {} at {} words", worst.1, worst.0);
 }
 
@@ -837,9 +947,9 @@ fn an_agent_that_is_waiting_comes_before_the_todos_and_new_notifications_before_
     assert_eq!(glasses.body()[0], "> Notifications (2)");
     glasses.press();
     assert_eq!(glasses.screen().header, "NOTIFICATIONS - 2");
-    assert_eq!(glasses.body(), ["> Teams - Priya - 2 min", "Can you join the 4pm early?", "  Outlook - Dana Wu - 14 min"]);
+    assert_eq!(glasses.body(), ["> Teams - Priya - 2 min", "Can you join the 4pm early?", "  Outlook - Dana Wu - 14 min", "  Clear all"]);
     glasses.down();
-    assert_eq!(glasses.body(), ["  Teams - Priya - 2 min", "> Outlook - Dana Wu - 14 min", "Re: budget"]);
+    assert_eq!(glasses.body(), ["  Teams - Priya - 2 min", "> Outlook - Dana Wu - 14 min", "Re: budget", "  Clear all"]);
     glasses.press();
     assert_eq!(glasses.app.view(), View::Notice);
     let sys = glasses.sys.clone();
@@ -920,7 +1030,7 @@ fn an_empty_live_page_says_what_will_show_there_and_how_to_leave() {
     assert_eq!(screen.header, "LIVE");
     assert_eq!(
         glasses.body(),
-        ["Nothing heard yet.", "What is said near your phone shows here, and cards as they", "come up."]
+        ["Nothing heard yet.", "What the glasses hear shows here, and cards as they come up."]
     );
     assert_eq!(screen.footer, "Press: home");
     // Nothing to go back through: the crown does nothing, and a press leaves.
@@ -1366,6 +1476,45 @@ fn a_live_line_as_long_as_the_phone_sends_is_shown_whole() {
     hear(0, "h", 54_000, &"x".repeat(100));
     let rows = live::rows(board().live(), &heard, &card, TEXT_WIDTH, TEXT_WIDTH - 18.0);
     assert_eq!((rows.len(), rows[0].text.len()), (1, 41));
+}
+
+#[test]
+fn hey_claude_gets_a_box_that_is_no_line_of_the_live_page() {
+    let _glasses = Glasses::new();
+    let live = |seq: u8, kind: &str, words: &str| {
+        update_for_banner(FIELD_LIVE, 0, 0, 0, format!("{seq}\x1f{kind}\x1f54000\x1f{words}").as_bytes())
+    };
+    live(0, "h", "so anyway");
+    let before = board().revision();
+    let banner = live(1, "w", "Listening...").unwrap();
+    assert_eq!((banner.title, banner.words.as_str(), banner.ms), ("Ask", "Listening...", CALLED_MS));
+    let banner = live(2, "q", "how far is the moon?").unwrap();
+    assert_eq!((banner.words.as_str(), banner.ms), ("how far is the moon? \n Thinking...", ASKED_MS));
+    // The longest question the phone sends has room for what goes under it.
+    assert!(live(3, "q", &"x".repeat(120)).unwrap().words.ends_with(" \n Thinking..."));
+    assert_eq!((board().live().len(), board().revision()), (1, before));
+    // The answer is a card like any other, and is kept.
+    assert_eq!(live(4, "c", "384,400 km.").unwrap().title, "Card");
+    assert_eq!(board().live().len(), 2);
+}
+
+#[test]
+fn the_microphone_mark_stays_on_home_for_as_long_as_the_phone_says_that_it_listens() {
+    let mut glasses = Glasses::new();
+    let mut cmds = ShellCmdQueue::new();
+    glasses.app.on_enter(&glasses.sys);
+    update_feed(FIELD_MODE, b"LISTENING");
+    // With nobody speaking, for an hour, and with speech and after it: it goes by this line and by no sound.
+    for minute in 0..60 {
+        glasses.sys.minute = minute;
+        glasses.sys.speech_level = if minute == 30 { 200 } else { 0 };
+        glasses.app.tick(1.0, &glasses.sys, &mut glasses.anim, &mut cmds);
+        assert_eq!(focus::focus(board(), &glasses.sys, focus::Ticked::None).listening, Some(false));
+    }
+    let with = hash(&glasses.app);
+    update_feed(FIELD_MODE, b"");
+    glasses.app.tick(1.0, &glasses.sys, &mut glasses.anim, &mut cmds);
+    assert_ne!(hash(&glasses.app), with, "it is drawn again without the mark");
 }
 
 #[test]
@@ -2301,6 +2450,8 @@ fn the_agents_page_is_not_opened_where_there_are_no_agents_to_show() {
         (DashboardView::Todos, View::Todos),
         (DashboardView::Live, View::Live),
         (DashboardView::Day, View::Meetings),
+        (DashboardView::Ask, View::Ask),
+        (DashboardView::Translate, View::Translate),
     ] {
         glasses.sys.launch_view = Some(view);
         glasses.app.on_enter(&glasses.sys);
@@ -2471,4 +2622,39 @@ fn a_page_of_old_things_says_how_old_they_are() {
     glasses.sys.launch_view = Some(DashboardView::Agents);
     glasses.app.on_enter(&glasses.sys);
     assert_eq!(glasses.screen().header.as_str(), "AGENTS - 1 - 30 min old");
+}
+
+#[test]
+fn a_route_goes_on_while_the_wearer_is_back_on_the_dashboard_and_its_turns_come_as_banners() {
+    let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    reset();
+    let nav = |near: &str, words: &str| std::format!("670 ft\x1f{words}\x1f2.7 mi\x1f\x1fto Costco\x1fleft\x1f\x1fd{near}");
+    let come = |near: &str, words: &str| update_for_banner(FIELD_NAV, 0, 0, 0, nav(near, words).as_bytes());
+    assert_eq!(come("", "Turn left"), None);
+    let mut app = DashboardApp::new();
+    let sys = SystemSnapshot { ble_connected: true, ..SystemSnapshot::default() };
+    assert!(app.drives() && app.stays_awake());
+    // Held once it is the dashboard; held again there it is what it always was.
+    assert!(app.held() && !app.held());
+    assert!(!app.drives() && !app.stays_awake() && !app.go_home(&sys, &mut ShellCmdQueue::new()));
+    assert!(!board().nav().is_empty(), "the route goes on");
+    // A banner for each turn that comes near, once.
+    let banner = come("\x1f1", "Turn left").unwrap();
+    assert_eq!((banner.title, banner.words.as_str()), ("670 ft", "Turn left"));
+    assert_eq!(come("\x1f1", "Turn left"), None);
+    assert_eq!(come("", "Turn right"), None);
+    assert!(come("\x1f1", "Turn right").is_some() && !app.drives());
+    // The route over, and another begun: that one is in front again.
+    assert_eq!(update_for_banner(FIELD_NAV, 0, 0, 0, b""), None);
+    assert_eq!(come("", "Turn left"), None);
+    assert!(app.drives());
+    // Two turns of the crown back are the way back too, and turns on are not.
+    let mut turn = |step: i16, at: u32| {
+        let sys = SystemSnapshot { now_ms: at, ble_connected: true, ..SystemSnapshot::default() };
+        app.on_input(AppInput::CrownRotate(step), &sys, &mut DefaultAnimBank::new(), &mut ShellCmdQueue::new());
+        app.drives()
+    };
+    assert!(turn(-1, 5_000));
+    assert!(!turn(-1, 5_600));
+    reset();
 }

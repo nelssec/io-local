@@ -13,10 +13,10 @@
 //! - `F <n>`    read dashboard text field `n`
 //! - `B`        power-cycle: drop the BLE session and re-read the package store from flash
 //! - `I <what>` the wearer does something: `open` (start the dashboard from the home screen),
-//!   `up`, `down`, `press`, `tap`, `double`, `long` (press), `shake`, `wake`, `fold`, `unfold`, or
+//!   `up`, `down`, `turn` (a click down that begins a turn), `press`, `tap`, `double`, `long` (press), `shake`, `wake`, `fold`, `unfold`, or
 //!   `apps` (the menu's list of hosted apps), or `prompter` (the teleprompter)
 //! - `T <ms>`   let that much time pass (timers count down only by this)
-//! - `A <new|changed|gone> <number> <category> <app>|<title>|<message>|<yes button>|<no button>`
+//! - `A <new|changed|gone> <number> <category> <app>|<title>|<message>|<yes button>|<no button>|<second line>`
 //!   a notification on the phone; replies with `A` and the banner that shows
 //! - `C <0|1>`  the phone link goes down or comes up
 //! - `S`        read the words on the lens: the open app and view, then top line, body, bottom line
@@ -826,6 +826,35 @@ fn send_action(action: &io_local_app_sdk::DashboardAction, link: &mut LinkServic
     writeln!(out, "N {}", hex(&frame[..n])).unwrap();
 }
 
+thread_local! {
+    /// Who the notifications of the pretend phone are from, as it writes them.
+    static SENDERS: std::cell::RefCell<Vec<io_local_bt::ancs::PhoneNotification>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The to-do list and what was added to it, as the firmware's `todo_list.rs` does.
+fn todo_round(dashboards: &mut Dashboards, store: Option<&mut SimStore>, shell: &IoLocalShell, up_ms: u32, link: &mut LinkService, out: &mut impl Write) {
+    use io_local_app_dashboard::{Keeping, YEAR_2020, keep_list, list_keeping, load_list};
+    use io_local_storage::dash_log::TODO_LIST;
+    if let Some(add) = io_local_app_dashboard::late_add() {
+        let mut body = [0u8; 128];
+        let len = io_local_bt::dashboard_wire::encode_add(add.tag, add.at, &mut body).unwrap();
+        let mut frame = [0u8; MAX_LINK_REPLY_BYTES];
+        let n = rnlink::encode_data_frame(link.next_sequence(), Business::AppUpdate, false, &body[..len], &mut frame).unwrap();
+        writeln!(out, "N {}", hex(&frame[..n])).unwrap();
+    }
+    let sys = shell.system();
+    let time = io_local_protocol::system::ClockSync { year: sys.year, month: sys.month, day: sys.day, weekday: 0, hour: sys.hour, minute: sys.minute, second: sys.second };
+    let clock = io_local_protocol::time::seconds(&time).filter(|_| sys.clock_known).map_or(0, |count| count.saturating_sub(YEAR_2020));
+    if dashboards.early {
+        return;
+    }
+    dashboards.with(store, |_, shelf| {
+        while list_keeping(up_ms) != Keeping::Nothing {
+            if list_keeping(up_ms) == Keeping::Load { load_list(shelf, TODO_LIST, clock) } else { keep_list(shelf, TODO_LIST, clock) }
+        }
+    });
+}
+
 /// Send what the shell wants sent to the phone, as `send_ble_outbound` does on the device.
 fn send_outbound(shell: &mut IoLocalShell, clock: &mut SimClock, up_ms: u32, link: &mut LinkService, out: &mut impl Write) {
     let shell_head = shell.system().imu_pitch_x10;
@@ -857,6 +886,19 @@ fn send_outbound(shell: &mut IoLocalShell, clock: &mut SimClock, up_ms: u32, lin
                 )
                 .ok(),
             ),
+            // The phone says at once whom it is from, as `main.rs` hears it from its notification service.
+            ShellOutbound::Reply { uid, .. } => {
+                let from = SENDERS.with_borrow(|all| all.iter().find(|one| one.uid == *uid).cloned());
+                if !from.is_some_and(|from| io_local_app_dashboard::reply_from(&from)) {
+                    continue;
+                }
+                let mut body = [0u8; 224];
+                let len = io_local_app_dashboard::reply_frame(&mut body);
+                let mut frame = [0u8; MAX_LINK_REPLY_BYTES];
+                let n = rnlink::encode_data_frame(link.next_sequence(), Business::AppUpdate, false, &body[..len], &mut frame).unwrap();
+                writeln!(out, "N {}", hex(&frame[..n])).unwrap();
+                continue;
+            }
             ShellOutbound::SendMark(mark) => (Business::AppUpdate, io_local_bt::dashboard_wire::encode_mark(mark.at, mark.age_s, &mut body).ok()),
             ShellOutbound::SendHosted(reply) => (Business::NativeAppData, reply.encode(&mut body).ok()),
             ShellOutbound::SendPrompter(place) => {
@@ -908,7 +950,12 @@ fn prompter_words(apps: &IoLocalAppSet) -> std::string::String {
     match app.open_slot() {
         Some(slot) => {
             let (line, words) = app.line();
-            format!("Prompter open={slot} {} wpm={} line={line}\n{words}\n", if app.running() { "scrolling" } else { "by hand" }, app.wpm())
+            format!("Prompter open={slot} {} wpm={} line={line}\n{words}\n", match app.following() {
+                Some(true) => "following",
+                Some(false) => "waiting",
+                None if app.running() => "scrolling",
+                None => "by hand",
+            }, app.wpm())
         }
         None => app.listed().fold("Prompter list\n".into(), |text, (name, chosen)| format!("{text}{}{name}\n", if chosen { "> " } else { "  " })),
     }
@@ -1094,7 +1141,7 @@ impl SimMirror {
             self.mirror.drew();
         }
         if !self.picture.is_empty() && shell.should_power_display() {
-            self.mirror.make(&mut self.frame, ms, Picture { bytes: &self.picture, first: 0, stride: ROW }, || false);
+            self.mirror.make(&mut self.frame, ms, Picture { bytes: &self.picture, first: 0, stride: ROW, down: 0 }, || false);
         }
         let mut piece = [0u8; 234];
         loop {
@@ -1123,13 +1170,12 @@ fn send_dashboards(body: &[u8], link: &mut LinkService, out: &mut impl Write) {
 
 /// The hosted app's screen in words: the list of apps with the chosen one marked, or the open
 /// app's texts in the order they are drawn.
-fn hosted_words(shell: &IoLocalShell, apps: &IoLocalAppSet) -> std::string::String {
+fn hosted_words(apps: &IoLocalAppSet) -> std::string::String {
     use io_local_protocol::hosted::{Op, Ops};
     let host = &apps.hosted;
-    let over = if shell.quick_panel().is_open() { " panel" } else { "" };
     let mut text = match host.open_session() {
-        Some((session, rev)) => format!("Hosted open session={session} rev={rev}{over}\n"),
-        None => format!("Hosted list{over}\n"),
+        Some((session, rev)) => format!("Hosted open session={session} rev={rev}\n"),
+        None => std::string::String::from("Hosted list\n"),
     };
     if let Some(frame) = host.frame() {
         for op in Ops::new(frame) {
@@ -1320,15 +1366,17 @@ fn main() {
                     "todos" => &[Press, Turn(1), Press],
                     "live" => &[Press, Turn(2), Press],
                     // Only where the menu has it, and then the day is one further.
-                    "agents" if shell.system().agents => &[Press, Turn(3), Press],
-                    "day" if shell.system().agents => &[Press, Turn(4), Press],
-                    "day" => &[Press, Turn(3), Press],
+                    "agents" if shell.system().agents => &[Press, Turn(4), Press],
+                    "day" if shell.system().agents => &[Press, Turn(5), Press],
+                    "day" => &[Press, Turn(4), Press],
                     // What the app menu has no item for: on the resting dashboard, a turn of
                     // the crown past the to-dos that have a row (done below, as many as it takes).
                     "more" => &[],
-                    "apps" => &[Press, Turn(-3), Press],
-                    "prompter" => &[Press, Turn(-2), Press],
-                    "double" => &[ShellInput::CrownDoubleClick],
+                    "apps" => &[Press, Turn(-4), Press],
+                    "prompter" => &[Press, Turn(-3), Press],
+                    // Its Navigation page, as on the glasses: with no demonstration drive (done below).
+                    "map" | "speed" | "end" | "find" | "travel" => &[],
+                    "double" => &[ShellInput::CrownFirstPress, ShellInput::CrownDoubleClick],
                     "shake" => &[ShellInput::ShakeSleep],
                     "wake" => &[ShellInput::WakeGesture],
                     // Held well past the charge ring's time (below).
@@ -1336,6 +1384,8 @@ fn main() {
                     "up" => &[Turn(-1)],
                     "down" => &[Turn(1)],
                     "press" => &[Press],
+                    // A click that begins a turn, as the crown's own sensor tells it.
+                    "turn" => &[ShellInput::CrownTurnBegins, Turn(1)],
                     "tap" => &[ShellInput::TempleTap],
                     // Two quick taps, and quiet after them (below): the moment is marked.
                     "mark" => &[],
@@ -1388,6 +1438,33 @@ fn main() {
                     shell.tick(0.05, &mut apps);
                     prompter_round(&mut scripts, &mut dashboards, provider.store.as_mut(), &mut apps);
                 }
+                // Along the page's menu to the row that says so, and a press.
+                if matches!(word, "speed" | "end" | "find" | "travel") {
+                    let wanted = match word {
+                        "speed" => "Speed and bends",
+                        "find" => "Find a place",
+                        "travel" if io_local_app_dashboard::map::travel().starts_with('d') => "I am on foot",
+                        "travel" => "I am in a car",
+                        _ => "End the route",
+                    };
+                    shell.handle_input(Press, &mut apps);
+                    let steps = apps.nav.menu_rows().iter().position(|row| *row == wanted).expect("a row");
+                    for _ in 0..steps {
+                        shell.handle_input(Turn(1), &mut apps);
+                    }
+                    shell.handle_input(Press, &mut apps);
+                    rest(&mut shell, &mut apps);
+                    rest(&mut shell, &mut apps);
+                }
+                if word == "map" {
+                    apps.nav = io_local_app_nav::NavApp::new_standby();
+                    shell.open_menu(&mut apps);
+                    shell.tick(0.05, &mut apps);
+                    assert!(apps.hub.focus(io_local_app_hub::MenuTarget::App(io_local_app_sdk::AppId::Nav)));
+                    shell.handle_input(Press, &mut apps);
+                    rest(&mut shell, &mut apps);
+                    rest(&mut shell, &mut apps);
+                }
                 if word == "mark" {
                     // (now that the crown has been still for a while)
                     for _ in 0..4 {
@@ -1418,6 +1495,9 @@ fn main() {
                         shell.tick(0.05, &mut apps);
                     }
                 }
+                if let Some(place) = apps.prompter.farewell() {
+                    send_dashboards(&place.encode(), &mut link, &mut out);
+                }
                 send_outbound(&mut shell, &mut clock, uptime_ms, &mut link, &mut out);
             }
             "T" => {
@@ -1427,6 +1507,9 @@ fn main() {
                     uptime_ms = uptime_ms.wrapping_add(step);
                     // As the firmware's sensors task does: a timer that has run out gets a banner.
                     io_local_app_dashboard::uptime(uptime_ms);
+                    if let Some(banner) = io_local_app_dashboard::reply_overdue() {
+                        shell.on_notify_message(io_local_protocol::notify::NotifyMessage::Toast(io_local_shell::own_card_toast(banner.title, banner.words.as_str(), banner.ms)));
+                    }
                     while let Some(label) = io_local_app_dashboard::timer_rings() {
                         shell.on_notify_message(io_local_protocol::notify::NotifyMessage::Toast(io_local_protocol::notify::NotificationToast {
                             id: io_local_app_sdk::OWN_TOAST_ID,
@@ -1455,18 +1538,23 @@ fn main() {
                 if let Some(action) = io_local_app_dashboard::late_tick() {
                     send_action(&action, &mut link, &mut out);
                 }
+                todo_round(&mut dashboards, provider.store.as_mut(), &shell, uptime_ms, &mut link, &mut out);
                 dashboards.settle(provider.store.as_mut(), uptime_ms, &mut shell, &mut apps, &mut link, &mut out);
+                if let Some(place) = apps.prompter.farewell() {
+                    send_dashboards(&place.encode(), &mut link, &mut out);
+                }
                 send_outbound(&mut shell, &mut clock, uptime_ms, &mut link, &mut out);
             }
             // A notification on the phone, as its own service tells of it: "new", "changed" or
-            // "gone", its number, its category, and then the app, title, message and two buttons.
+            // "gone", its number, its category, and then the app, title, message, two buttons and second line.
             "A" => {
                 use io_local_bt::ancs::{PhoneAlert, PhoneNotification};
                 let mut words = rest.trim_start().splitn(4, ' ');
                 let what = words.next().unwrap_or("");
                 let uid = words.next().and_then(|word| word.parse().ok()).unwrap_or(0);
                 let category = words.next().and_then(|word| word.parse().ok()).unwrap_or(0);
-                let mut parts = words.next().unwrap_or("").split('|').map(str::trim);
+                let words_of_title = words.next().unwrap_or("");
+                let mut parts = words_of_title.split('|').map(str::trim);
                 let mut part = || parts.next().unwrap_or("");
                 let one = PhoneNotification {
                     uid,
@@ -1477,6 +1565,14 @@ fn main() {
                     positive: part().try_into().unwrap_or_default(),
                     negative: part().try_into().unwrap_or_default(),
                 };
+                // As the service itself says who it is from: the name as written, and whether to a group.
+                let mut raw = words_of_title.split('|').map(str::trim);
+                let (app, title, group) = (raw.next().unwrap_or(""), raw.next().unwrap_or(""), raw.nth(3).is_some_and(|line| !line.is_empty()));
+                let sender = PhoneNotification { uid, app: app.try_into().unwrap_or_default(), title: title.try_into().unwrap_or_default(), message: if group { "+" } else { "" }.try_into().unwrap(), ..Default::default() };
+                SENDERS.with_borrow_mut(|all| {
+                    all.retain(|one| one.uid != uid);
+                    all.push(sender);
+                });
                 let said = match what {
                     "new" => PhoneAlert::New(one),
                     "changed" => PhoneAlert::Changed(one),
@@ -1503,10 +1599,15 @@ fn main() {
             // About dashboards made in Lens: the glasses start again ("start"; "hung", the last run
             // ended while one was drawn), the crown is held as the temples open ("held"), frames
             // take too long ("slow") or no time ("drawn"), the chip may not be written yet ("early") or may
-            // again ("late"), the next in the settings ("next"); and always, how things stand.
+            // again ("late"), the next in the settings ("next"), what the phone has told is forgotten as by
+            // a start ("todos"; the list comes back at the next `T`); and always, how things stand.
             "D" => {
                 use io_local_app_dashboard::made;
                 match rest.trim() {
+                    "todos" => {
+                        io_local_app_dashboard::reset();
+                        io_local_app_dashboard::uptime(uptime_ms);
+                    }
                     word @ ("start" | "hung") => {
                         for turn in dashboards.start(provider.store.as_mut(), word == "hung") {
                             dashboards.act(turn, &mut shell, &mut apps, &mut link, &mut out);
@@ -1544,7 +1645,7 @@ fn main() {
             "S" => {
                 let app = shell.active_app();
                 if matches!(app, io_local_app_sdk::AppId::Hosted | io_local_app_sdk::AppId::Prompter) {
-                    let words = if app == io_local_app_sdk::AppId::Hosted { hosted_words(&shell, &apps) } else { prompter_words(&apps) };
+                    let words = if app == io_local_app_sdk::AppId::Hosted { hosted_words(&apps) } else { prompter_words(&apps) };
                     writeln!(out, "S {}", hex(words.as_bytes())).unwrap();
                     writeln!(out, ".").unwrap();
                     out.flush().unwrap();
@@ -1569,6 +1670,22 @@ fn main() {
                         board.route().len(),
                         board.pose().map(|pose| (pose.at, pose.cos, pose.sin)),
                         board.nav().replace('\u{1f}', " | "),
+                    ));
+                }
+                if app == io_local_app_sdk::AppId::Nav {
+                    use io_local_app_dashboard::map;
+                    text.push_str(&format!(
+                        " map={} roads={} route={} pose={:?} words={:?} travel={} ahead={} near={:?}/{} marks={}",
+                        map::mark(shell.system(), map::Look::Flat).map_or("coming", |mark| if mark == 0 { "none" } else { "there" }),
+                        board.roads().len(),
+                        board.route().len(),
+                        board.pose().map(|pose| (pose.at, pose.cos, pose.sin)),
+                        map::problem(shell.system()),
+                        map::travel(),
+                        board.nav_ahead().replace('\u{1f}', "/"),
+                        board.voice(),
+                        board.nav_near().replace('\u{1f}', "/"),
+                        board.nav_marks(),
                     ));
                 }
                 if board.wants_notifications() {
@@ -1613,7 +1730,7 @@ fn main() {
                     text.push_str(&format!(" timer={}", screen.timer));
                 }
                 if let Some(toast) = shell.toast().active_toast().filter(|_| shell.toast().is_presenting()) {
-                    text.push_str(&format!(" banner={}|{}", toast.sender, toast.preview));
+                    text.push_str(&format!(" banner={}|{}", toast.sender, toast.preview.replace(" \n ", " / ")));
                 }
                 text.push_str(&format!("\n{}\n", screen.header));
                 for line in &screen.lines {

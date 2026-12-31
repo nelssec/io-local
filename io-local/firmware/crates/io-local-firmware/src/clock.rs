@@ -166,6 +166,12 @@ pub fn tell_dashboard() {
     }
 }
 
+/// The time by the clock on the wall in seconds from the start of 2020, 0 while it is not known.
+pub fn since_2020() -> u32 {
+    let time = with(|now| now.clock.local(now_ms()));
+    time.and_then(|time| seconds(&time)).map_or(0, |count| count.saturating_sub(io_local_app_dashboard::YEAR_2020))
+}
+
 /// Calendar seconds, if the registers hold a date.
 fn calendar_seconds(words: Option<[u16; 4]>) -> Option<u32> {
     let CalendarTime { year, month, day, weekday, hour, minute, second } = calendar::decode(words?)?;

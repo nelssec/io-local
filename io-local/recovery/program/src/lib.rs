@@ -17,6 +17,8 @@ mod charger;
 mod nand;
 #[cfg(feature = "radio")]
 mod radio;
+#[cfg(feature = "replace")]
+mod replace;
 #[cfg(feature = "restore")]
 mod restore;
 #[cfg(feature = "update")]
@@ -29,6 +31,18 @@ const APPROVED: &str = match option_env!("RECOVERY_RESTORE_APPROVAL") {
     Some(words) => words,
     None => "",
 };
+
+/// The same for copy B's place, which lies in that area too (`RECOVERY_COPY_B_APPROVAL`): without it copy A
+/// does not write copy B.
+#[cfg(feature = "replace")]
+const COPY_B_APPROVED: &str = match option_env!("RECOVERY_COPY_B_APPROVAL") {
+    Some(words) => words,
+    None => "",
+};
+
+/// One sector on its way to the flash. Only [`jobs`] uses it, for one job at a time.
+#[cfg(any(feature = "restore", feature = "replace"))]
+static mut SECTOR: [u8; 8192] = [0; 8192];
 
 /// Longest message: 5 bytes of head, 200 of a NAND page.
 /// As long as the radio passes one on.
@@ -61,6 +75,10 @@ enum Answer {
     NotApproved = 5,
     /// The package on the NAND is not right.
     Package = 6,
+    /// What was sent is not a whole recovery made for the other copy's place, or not the one asked for.
+    Image = 7,
+    /// The flash does not take what is written to it. The other copy is not whole now: send it again.
+    Broken = 8,
 }
 
 impl From<bool> for Answer {
@@ -102,7 +120,7 @@ fn flash<R>(change: impl FnOnce() -> R) -> R {
     io_local_boot::mpu::with_nor_ctrl_writable(change)
 }
 
-#[cfg(feature = "nand")]
+#[cfg(any(feature = "nand", feature = "replace"))]
 fn alive() {
     io_local_boot::watchdog_feed();
     #[cfg(feature = "charger")]
@@ -168,7 +186,8 @@ async fn jobs() {
 
 /// `[what, u32, bytes]`: 1 open the NAND for writing, 2 erase a block, 3 bytes of a page, 4 write the page,
 /// 5 check the package, 6 the same and let the maker's updater install it, 7 the same and write it back
-/// ourselves, 8 start io-local again.
+/// ourselves, 8 start io-local again, 9 write what was sent over the other recovery copy (the number is its
+/// CRC-32), 10 start the other copy, once.
 async fn message_is(data: &[u8]) -> Answer {
     let Some((&what, rest)) = data.split_first() else { return Answer::No };
     let Some((number, bytes)) = rest.split_first_chunk::<4>() else { return Answer::No };
@@ -181,6 +200,9 @@ async fn message_is(data: &[u8]) -> Answer {
         #[cfg(feature = "restore")]
         7 => restore::begin(),
         8 => asked(Request::StartIoLocal),
+        #[cfg(feature = "replace")]
+        9 => replace::the_other(u32::from_le_bytes(*number)).await,
+        10 => asked(Request::StartOther),
         _ => Answer::No,
     }
 }
@@ -197,6 +219,7 @@ fn asked(request: Request) -> Answer {
             (!recovery_choice::restoring(&NOW) || recovery_chip::restoring_is_over()) && recovery_chip::forget(place::IO_LOCAL_TRIES)
         }
         Request::BackToStock => recovery_chip::give_up_program_area(),
+        Request::StartOther => recovery_chip::give_turn(running.other()),
         Request::WriteStock | Request::Replace(_) => false,
     });
     if done {

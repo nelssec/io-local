@@ -134,10 +134,6 @@ let (mut sender, mut preview) = (heapless::String::new(), heapless::String::new(
         rig.shell.on_notify_message(NotifyMessage::Toast(NotificationToast { id: 7, app: NotifyAppKind::Calendar, ttl_ms: 5_000, sender, preview, icon_16x16: None }));
         check("a banner over it", rig.go(1_000));
         rig.go(8_000);
-        rig.shell.handle_input(ShellInput::CrownDoubleClick, &mut rig.apps);
-        check("the quick panel", rig.go(1_000));
-        rig.shell.handle_input(ShellInput::CrownDoubleClick, &mut rig.apps);
-        rig.go(1_000);
         rig.shell.handle_input(ShellInput::CrownLongPressStart, &mut rig.apps);
         check("a long press", rig.go(500));
         rig.shell.handle_input(ShellInput::CrownLongPressEnd, &mut rig.apps);
@@ -192,7 +188,7 @@ let (mut sender, mut preview) = (heapless::String::new(), heapless::String::new(
     rig.apps.prompter.look(&mut desk);
     rig.shell.open_menu(&mut rig.apps);
     rig.go(500);
-    for input in [ShellInput::CrownRotate(-2), ShellInput::CrownShortPress] {
+    for input in [ShellInput::CrownRotate(-3), ShellInput::CrownShortPress] {
         rig.shell.handle_input(input, &mut rig.apps);
     }
     rig.go(500);
@@ -216,7 +212,5 @@ let (mut sender, mut preview) = (heapless::String::new(), heapless::String::new(
     preview.push_str("The street is closed from Monday to Friday next week for the new water main").unwrap();
     rig.shell.on_notify_message(NotifyMessage::Toast(NotificationToast { id: 8, app: NotifyAppKind::Calendar, ttl_ms: 5_000, sender, preview, icon_16x16: None }));
     check("under a banner", rig.go(1_500));
-    rig.shell.handle_input(ShellInput::CrownDoubleClick, &mut rig.apps);
-    check("under the quick panel", rig.go(1_000));
     assert!(bad.is_empty(), "{bad:#?}");
 }

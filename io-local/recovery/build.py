@@ -4,7 +4,8 @@
     build.py [folder]        writes switcher.bin, recovery-a.bin, recovery-b.bin (default: target/images)
 
 `skeleton()` builds the small stand-in for the recovery (image/) that the switcher's tests use.
-The owner's approval for writing stock back goes in with RECOVERY_RESTORE_APPROVAL; without it that part refuses.
+The owner's approval for writing stock back goes in with RECOVERY_RESTORE_APPROVAL, the one for copy A writing
+copy B with RECOVERY_COPY_B_APPROVAL; without them those parts refuse.
 
 Uses only what is installed (cargo --offline). Writes nothing to any device.
 """
@@ -69,10 +70,11 @@ def skeleton():
     return {"switcher": flat(folder, "switcher"), **small}
 
 
-def program(*features, approval="", codes=True):
+def program(*features, approval="", copy_b="", codes=True):
     """Both copies of the real program: {"recovery-a": (image, ELF), ...}. No features: all of them."""
     what = ["--no-default-features", "--features", ",".join(features)] if features else []
-    more = {"IO_LOCAL_BT_RADIO_EXTERNAL": "1", "RECOVERY_RESTORE_APPROVAL": approval, **({"IO_LOCAL_LOG_ID": "RECOVR"} if codes else {})}
+    more = {"IO_LOCAL_BT_RADIO_EXTERNAL": "1", "RECOVERY_RESTORE_APPROVAL": approval, "RECOVERY_COPY_B_APPROVAL": copy_b,
+            **({"IO_LOCAL_LOG_ID": "RECOVR"} if codes else {})}
     folder = cargo(HERE / "program", *what, *(["--features", "log-codes"] if codes and not features else []), **more)
     out = {}
     for name in ("recovery-a", "recovery-b"):
@@ -82,9 +84,22 @@ def program(*features, approval="", codes=True):
     return out
 
 
+def io_local(*features):
+    """io-local's program alone, as `build-candidate.sh` builds it and with these features: (image, ELF). In a folder of its own."""
+    where = HERE / "target" / "io-local"
+    more = {"IO_LOCAL_BT_RADIO_EXTERNAL": "1", "IO_LOCAL_LOG_ID": "RECOVR", "IO_LOCAL_OS_VERSION": "io-local 000000.0000",
+            "IO_LOCAL_LINKER_SCRIPT": "link-mux-10822.ld", "CARGO_TARGET_DIR": str(where)}
+    subprocess.run(["cargo", "build", "--offline", "--locked", "--release", "--quiet", "--target", TARGET, "-p", "io-local-firmware",
+                    "--features", ",".join(["log-codes", *features])], cwd=HERE.parent / "firmware", env={**os.environ, **more}, check=True)
+    elf = where / TARGET / "release" / "io-local-firmware"
+    image = bytearray(flatten(elf, 0x10A9_C000, 0xB_E000))
+    struct.pack_into("<I", image, 0, 0x4F52_4E47)
+    return seal(image), elf.read_bytes()
+
+
 def build():
-    approval = os.environ.get("RECOVERY_RESTORE_APPROVAL", "")
-    return {"switcher": skeleton()["switcher"], **{name: image for name, (image, _) in program(approval=approval).items()}}
+    approval, copy_b = (os.environ.get(name, "") for name in ("RECOVERY_RESTORE_APPROVAL", "RECOVERY_COPY_B_APPROVAL"))
+    return {"switcher": skeleton()["switcher"], **{name: image for name, (image, _) in program(approval=approval, copy_b=copy_b).items()}}
 
 
 def main():

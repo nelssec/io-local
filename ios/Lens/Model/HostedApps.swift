@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import UIKit
 import UniformTypeIdentifiers
+import UserNotifications
 
 /// The apps the owner has put into Lens for the glasses: their files, what each was allowed,
 /// and the one that is running. An app comes from a file on this phone or from the owner's own
@@ -42,7 +43,12 @@ final class HostedApps {
     private static let allowedKey = "hostedAppsAllowed"
     private let folder: URL
     private let calendar = NextEntries()
-    private let values = HostedValues(defaults: .standard, vault: HostedKeychain())
+    /// What apps have left to be shown when they are closed.
+    let notices = HostedNotices { HostedApps.show($0) }
+    @ObservationIgnored private lazy var values = HostedValues(defaults: .standard, vault: HostedKeychain()) { [unowned self] in lists($0) }
+    @ObservationIgnored private var listed: [String: HostedLists] = [:]
+    /// Goes up when an app has filled a list or said something about its form.
+    private(set) var formChange = 0
     @ObservationIgnored private var storages: [String: HostedStorage] = [:]
     private var runner: HostedRunner?
     private var running: Task<Void, Never>?
@@ -61,6 +67,7 @@ final class HostedApps {
             apps.append(App(package: package, allowed: allowed, settings: values.settings(package.id, package.fields)))
         }
         sort()
+        if files != nil { notices.keepOnly(Set(apps.filter { $0.package.wantsNotice && $0.allowed.notices }.map(\.id))) }
         // What apps saved a moment ago is written before iOS may put Lens to sleep.
         NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { for storage in HostedApps.shared.storages.values { storage.flush() } }
@@ -115,8 +122,9 @@ final class HostedApps {
         if let old { apps.remove(at: old) }
         apps.append(App(package: package, allowed: HostedAllowed(file: hash), settings: values.settings(package.id, package.fields)))
         (trouble[package.id], printed[package.id]) = (nil, nil)
+        notices.cancel(package.id)
         let lost = package.fields.contains { $0.kind == .secret } ? "what it was allowed has been cleared, and secrets have to be typed again unless the same key signed it" : "what it was allowed has been cleared"
-        message = "\(package.name) \(old == nil ? "added" : "replaced; \(lost)")."
+        message = "\(package.name) \(old == nil ? "added" : "replaced; \(lost)")." + (package.homeRefused.isEmpty ? "" : " It names \(package.homeRefused.joined(separator: ", ")). \(HostedPackage.homeWords)")
         LinkJournal.note("app \(package.id) \(package.version): \(old == nil ? "added" : "replaced")")
         sort()
         changed()
@@ -125,13 +133,14 @@ final class HostedApps {
     func remove(_ id: String) {
         try? FileManager.default.removeItem(at: file(id))
         apps.removeAll { $0.id == id }
+        notices.cancel(id)
         (trouble[id], printed[id]) = (nil, nil)
         homeSays = homeSays.filter { !$0.key.hasPrefix(id + " ") }
         do {
             try values.remove(id)
             try storage(id).remove()
         } catch { message = "The app is gone, but not all it kept: \(error.localizedDescription)" }
-        storages[id] = nil
+        (storages[id], listed[id]) = (nil, nil)
         changed()
     }
 
@@ -147,8 +156,34 @@ final class HostedApps {
             apps[at].allowed.keepOnly(package.named(apps[at].settings))
             changed()
         }
+        lists(id).forgetStatus()
         try values.keep(new, app: id, package.fields)
     }
+
+    /// What the app offers for its form, and what was chosen of it.
+    func lists(_ id: String) -> HostedLists {
+        if let there = listed[id] { return there }
+        let new = HostedLists(storage: HostedStorage(folder: folder.appending(path: "Forms", directoryHint: .isDirectory).appending(path: id, directoryHint: .isDirectory))) {
+            Task { @MainActor in HostedApps.shared.formChange += 1 }
+        }
+        listed[id] = new
+        return new
+    }
+
+    /// Have the app do what its form asks, here on the phone and only because the owner tapped it.
+    func errand(_ id: String, _ what: HostedErrand.What, _ key: String) async -> HostedErrand.Outcome {
+        guard let app = apps.first(where: { $0.id == id }) else { return .init(text: "The app is gone.", went: false) }
+        LinkJournal.note("app \(id): \(what.rawValue) \(key)")
+        return await HostedErrand.run(what, key, package: app.package, grants: grants(app)) { event in
+            switch event {
+            case .log(let words): LinkJournal.note(words)
+            case .console(let words): Task { @MainActor in HostedApps.shared.keepPrinted(id, words) }
+            default: break
+            }
+        }
+    }
+
+    private func keepPrinted(_ id: String, _ words: String) { printed[id] = (printed[id] ?? []).suffix(29) + [words] }
 
     /// How much an app has saved for itself.
     func saved(_ id: String) -> Int { storage(id).bytes }
@@ -208,6 +243,25 @@ final class HostedApps {
 
     func allowCalendar(_ id: String, _ on: Bool) { change(id) { $0.calendar = on } }
 
+    func allowNotices(_ id: String, _ on: Bool) {
+        if !on { notices.cancel(id) }
+        change(id) { $0.notices = on }
+        LinkJournal.note("app \(id): notices \(on ? "allowed" : "no longer allowed")")
+    }
+
+    /// In the glasses' own line on the dashboard; and as a notification of Lens, which they show like any other app's
+    /// also with the display off. iOS is not asked for leave for that here: only leave given before is used.
+    private static func show(_ notice: HostedNotice) {
+        GlassesLink.shared.post(.note("\(notice.name): \(notice.text)"))
+        Task {
+            let center = UNUserNotificationCenter.current()
+            guard await center.notificationSettings().authorizationStatus == .authorized else { return }
+            let content = UNMutableNotificationContent()
+            (content.title, content.body, content.sound) = (notice.name, notice.text, .default)
+            try? await center.add(UNNotificationRequest(identifier: "hosted-\(notice.app)", content: content, trigger: nil))
+        }
+    }
+
     private func change(_ id: String, _ how: (inout HostedAllowed) -> Void) {
         guard let at = apps.firstIndex(where: { $0.id == id }) else { return }
         how(&apps[at].allowed)
@@ -235,19 +289,21 @@ final class HostedApps {
         // Secrets could not be read if Lens was started before the phone was first unlocked.
         for at in apps.indices { apps[at].settings = values.settings(apps[at].id, apps[at].package.fields) }
         let runner = HostedRunner(session: session, note: { LinkJournal.note($0) }, console: { id, words in
-            Task { @MainActor in HostedApps.shared.printed[id] = (HostedApps.shared.printed[id] ?? []).suffix(29) + [words] }
+            Task { @MainActor in HostedApps.shared.keepPrinted(id, words) }
         }) { state in
             Task { @MainActor in HostedApps.shared.now(state) }
         }
         self.runner = runner
         running = Task { await runner.run() }
         offer()
+        notices.connected()
     }
 
     /// The link ended, and the app with it.
     func disconnected() {
         running?.cancel()
         (running, runner, state) = (nil, nil, .none)
+        notices.disconnected()
     }
 
     private func now(_ state: HostedRunner.State) {
@@ -261,22 +317,24 @@ final class HostedApps {
 
     private func offer() {
         guard let runner else { return }
-        let calendar = calendar
-        let next: @Sendable (Int) -> [HostedSandbox.Entry] = { calendar.next($0) }
-        var offers: [HostedRunner.App] = []
-        for (at, app) in apps.enumerated() {
-            let package = app.package
-            let sees = package.wantsCalendar && app.allowed.calendar
-            offers.append(.init(
-                offer: .init(id: UInt16(at + 1), icon: HostedCanvas.iconID(package.icon) ?? 0, name: package.name),
-                package: package, grants: .init(
-                    hosts: app.allowed.hosts,
-                    homes: Dictionary(uniqueKeysWithValues: package.named(app.settings).compactMap { home in app.allowed.home[home.origin].map { (home, $0) } }),
-                    settings: app.settings, storage: storage(app.id), calendar: sees ? next : nil
-                )
-            ))
+        let offers = apps.enumerated().map { at, app in
+            HostedRunner.App(offer: .init(id: UInt16(at + 1), icon: HostedCanvas.iconID(app.package.icon) ?? 0, name: app.package.name), package: app.package, grants: grants(app))
         }
         Task { await runner.offer(offers) }
+    }
+
+    /// What the app has been given, wherever it runs.
+    private func grants(_ app: App) -> HostedSandbox.Grants {
+        let package = app.package, calendar = calendar
+        let next: @Sendable (Int) -> [HostedSandbox.Entry] = { calendar.next($0) }
+        let (notices, id, name) = (notices, package.id, package.name)
+        let leaves: @MainActor @Sendable (String) -> String = { notices.ask(id, name: name, $0) }
+        return .init(
+            hosts: app.allowed.hosts,
+            homes: Dictionary(uniqueKeysWithValues: package.named(app.settings).compactMap { home in app.allowed.home[home.origin].map { (home, $0) } }),
+            settings: app.settings, storage: storage(app.id), lists: lists(app.id), calendar: package.wantsCalendar && app.allowed.calendar ? next : nil,
+            notice: package.wantsNotice && app.allowed.notices ? leaves : nil
+        )
     }
 }
 

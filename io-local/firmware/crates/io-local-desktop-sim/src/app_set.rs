@@ -46,7 +46,7 @@ impl IoLocalAppSet {
     pub fn new() -> Self {
         Self {
             hub: HubApp::new(),
-            nav: NavApp::new(),
+            nav: NavApp::new_standby(),
             music: MusicApp::new(),
             settings: SettingsApp::new(),
             dashboard: DashboardApp::new(),
@@ -62,6 +62,7 @@ impl AppRegistry for IoLocalAppSet {
         match id {
             AppId::Dashboard => self.dashboard.stays_awake(),
             AppId::Prompter => self.prompter.stays_awake(),
+            AppId::Nav => self.nav.stays_awake(),
             _ => false,
         }
     }
@@ -72,22 +73,34 @@ impl AppRegistry for IoLocalAppSet {
     }
 
     fn held(&mut self, id: AppId) -> bool {
-        id == AppId::Dashboard && self.dashboard.held()
+        match id {
+            AppId::Dashboard => self.dashboard.held(),
+            AppId::Nav => self.nav.held(),
+            _ => false,
+        }
     }
 
     fn takes_mark(&self, id: AppId) -> bool {
         id == AppId::Dashboard && self.dashboard.takes_mark()
     }
 
-    fn press_waits(&self, id: AppId, sys: &SystemSnapshot) -> bool {
+    fn map_page(&self, id: AppId) -> u8 {
         match id {
-            AppId::Hub => self.hub.press_waits(sys),
-            AppId::Nav => self.nav.press_waits(sys),
-            AppId::Music => self.music.press_waits(sys),
-            AppId::Settings => self.settings.press_waits(sys),
-            AppId::Dashboard => self.dashboard.press_waits(sys),
-            AppId::Hosted => self.hosted.press_waits(sys),
-            AppId::Prompter => self.prompter.press_waits(sys),
+            AppId::Nav => self.nav.map_page(),
+            AppId::Dashboard if self.dashboard.drives() => 3,
+            _ => 0,
+        }
+    }
+
+    fn press_stays(&self, id: AppId, sys: &SystemSnapshot) -> bool {
+        match id {
+            AppId::Hub => self.hub.press_stays(sys),
+            AppId::Nav => self.nav.press_stays(sys),
+            AppId::Music => self.music.press_stays(sys),
+            AppId::Settings => self.settings.press_stays(sys),
+            AppId::Dashboard => self.dashboard.press_stays(sys),
+            AppId::Hosted => self.hosted.press_stays(sys),
+            AppId::Prompter => self.prompter.press_stays(sys),
         }
     }
 
@@ -123,6 +136,7 @@ impl AppRegistry for IoLocalAppSet {
             AppId::Prompter => self.prompter.look_in_ms(),
             AppId::Dashboard => self.dashboard.look_in_ms(),
             AppId::Music => self.music.look_in_ms(),
+            AppId::Nav => self.nav.look_in_ms(),
             _ => None,
         }
     }
@@ -181,7 +195,6 @@ impl AppRegistry for IoLocalAppSet {
         cmds: &mut ShellCmdQueue,
     ) {
         match payload {
-            AppPayload::Nav(_) => self.nav.on_protocol(payload, sys, cmds),
             AppPayload::Music(_) => self.music.on_protocol(payload, sys, cmds),
             AppPayload::Hosted(_) => self.hosted.on_protocol(payload, sys, cmds),
             AppPayload::Prompter(_) => self.prompter.on_protocol(payload, sys, cmds),

@@ -118,7 +118,7 @@ extern "C" fn main() -> ! {
             let done = match request {
                 Request::StartIoLocal => forget(place::IO_LOCAL_TRIES),
                 Request::BackToStock => give_up_program_area(),
-                Request::WriteStock | Request::Replace(_) => false,
+                Request::WriteStock | Request::Replace(_) | Request::StartOther => false,
             };
             if done {
                 restart()

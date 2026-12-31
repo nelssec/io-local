@@ -42,12 +42,7 @@ struct HostedAppsView: View {
             }
         }
         .sheet(item: $filling) { HostedSetupView(app: $0) }
-        .alert("A certificate this phone does not know", isPresented: Binding(get: { store.question != nil }, set: { if !$0 { store.question = nil } }), presenting: store.question) { question in
-            Button("Accept only this one") { store.agree(question) }
-            Button("Cancel", role: .cancel) {}
-        } message: { question in
-            Text("\(question.home.origin) made its certificate itself. If you can, compare this SHA-256 fingerprint with the one on the device:\n\n\(question.fingerprint.uppercased())")
-        }
+        .asksForCertificate(store, when: filling == nil)
         .onDisappear { store.message = nil }
     }
 
@@ -74,14 +69,26 @@ struct HostedAppsView: View {
                     Text("The calendar is off in Lens's Settings, so the app gets no entries.").font(.footnote).foregroundStyle(Theme.dim)
                 }
             }
+            if package.wantsNotice {
+                Toggle("Show a notice when it is closed", isOn: Binding(get: { app.allowed.notices }, set: { store.allowNotices(app.id, $0) }))
+                if let notice = store.notices.waiting(app.id) {
+                    LabeledContent(notice.at.map { "Waiting until \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "Waiting for your glasses to come back", value: notice.text)
+                    Button("Take the notice back") { store.notices.cancel(app.id) }
+                } else {
+                    Text("It can leave one short notice, for a time or for when your glasses connect again. The app does not run for it. All apps together show \(HostedNotices.anHour) an hour at most.").font(.footnote).foregroundStyle(Theme.dim)
+                }
+            }
             ForEach(package.hosts, id: \.self) { host in
                 Toggle("Reach \(host)", isOn: Binding(get: { app.allowed.hosts.contains(host) }, set: { store.allow(app.id, host: host, $0) }))
+            }
+            if package.named(app.settings).contains(where: { app.allowed.home[$0.origin] == nil }) {
+                Text("The app cannot reach an address until you switch it on here.").font(.footnote).foregroundStyle(.orange)
             }
             ForEach(package.named(app.settings).sorted { $0.origin < $1.origin }, id: \.self) { home in
                 Toggle(isOn: Binding(get: { app.allowed.home[home.origin] != nil }, set: { store.allowHome(app.id, home, $0) })) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Talk to \(home.origin)")
-                        Text("This app can talk to this device on your home network.\(home.secure ? "" : " Nothing sent there is encrypted.")").font(.footnote).foregroundStyle(Theme.dim)
+                        Text("Talk to \(home.origin)\(home.overTailscale ? " over Tailscale" : "")")
+                        Text(home.overTailscale ? "This app can talk to this device over your Tailscale, wherever you are. It works only while Tailscale is on on this iPhone." : "This app can talk to this device on your home network.\(home.secure ? "" : " Nothing sent there is encrypted.")").font(.footnote).foregroundStyle(Theme.dim)
                         if let says = store.homeSays[app.id + " " + home.origin] { Text(says).font(.footnote).foregroundStyle(Theme.dim) }
                     }
                 }
@@ -89,8 +96,12 @@ struct HostedAppsView: View {
             if app.settings.holdsSecret, !package.hosts.isEmpty || !package.named(app.settings).isEmpty {
                 Text("It holds a secret you typed, and can send it to any address you switch on here.").font(.footnote).foregroundStyle(Theme.dim)
             }
-            if !package.refusedHosts.isEmpty {
-                Text("It asks for \(package.refusedHosts.joined(separator: ", ")), which Lens always refuses.").font(.footnote).foregroundStyle(Theme.dim)
+            if !package.homeRefused.isEmpty {
+                Text(verbatim: "It names \(package.homeRefused.joined(separator: ", ")). \(HostedPackage.homeWords)").font(.footnote).foregroundStyle(Theme.alarm)
+            }
+            let refused = package.refusedHosts.filter { !package.homeRefused.contains($0) }
+            if !refused.isEmpty {
+                Text("It asks for \(refused.joined(separator: ", ")), which Lens always refuses.").font(.footnote).foregroundStyle(Theme.dim)
             }
             if !package.notOffered.isEmpty {
                 Text("It asks for \(package.notOffered.joined(separator: ", ")), which Lens does not give to apps.").font(.footnote).foregroundStyle(Theme.dim)
@@ -122,6 +133,18 @@ struct HostedAppsView: View {
             desktop = try await store.onDesktop()
             desktopSays = desktop?.isEmpty == true ? "Your computer has none. They go into build/hosted there." : nil
         } catch { (desktop, desktopSays) = (nil, RelayCall.problem(error)) }
+    }
+}
+
+extension View {
+    /// A device made its certificate itself: the owner looks at its fingerprint once.
+    func asksForCertificate(_ store: HostedApps, when: Bool = true) -> some View {
+        alert("A certificate this phone does not know", isPresented: Binding(get: { when && store.question != nil }, set: { if !$0 { store.question = nil } }), presenting: store.question) { question in
+            Button("Accept only this one") { store.agree(question) }
+            Button("Cancel", role: .cancel) {}
+        } message: { question in
+            Text("\(question.home.origin) made its certificate itself. If you can, compare this SHA-256 fingerprint with the one on the device:\n\n\(question.fingerprint.uppercased())")
+        }
     }
 }
 

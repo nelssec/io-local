@@ -1,4 +1,4 @@
-//! Status bar & Quick Panel HUD icons (`-12.0..=12.0` centered grid).
+//! Status bar HUD icons (`-12.0..=12.0` centered grid).
 
 use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 

@@ -54,30 +54,32 @@ const fn view(view: DashboardView, icon: MenuIcon, label: &'static str) -> MenuI
     MenuItem { target: MenuTarget::View(view), icon, label }
 }
 
-/// The one menu. The dashboard in the middle, where the menu opens: the apps to its left, its four
-/// views to its right, so no item is more than four along and one turn of the head reaches
-/// either end. Agents is left out where there is nothing behind it (`SystemSnapshot::agents`):
-/// then there are three to the right. No Music: the glasses have no speaker, and the launcher this replaces had no
+/// The one menu. The dashboard in the middle, where the menu opens: Ask and the apps to its left,
+/// its other views to its right, Translate beside Live as both listen. So no item is more than five
+/// along and one turn of the head reaches either end. Agents is left out where there is nothing
+/// behind it (`SystemSnapshot::agents`): then there are four to the right. No Music: the glasses have no speaker, and the launcher this replaces had no
 /// tile for it either.
-pub const MENU_ITEMS: [MenuItem; 9] = [
+pub const MENU_ITEMS: [MenuItem; 11] = [
     app(AppId::Nav, MenuIcon::Navigation, "Navigation"),
     app(AppId::Hosted, MenuIcon::Apps, "Apps"),
     app(AppId::Prompter, MenuIcon::Teleprompter, "Teleprompter"),
     app(AppId::Settings, MenuIcon::Settings, "Settings"),
+    view(DashboardView::Ask, MenuIcon::Ask, "Ask"),
     app(AppId::Dashboard, MenuIcon::Dashboard, "Dashboard"),
     view(DashboardView::Todos, MenuIcon::Todos, "To-dos"),
     view(DashboardView::Live, MenuIcon::Live, "Live"),
+    view(DashboardView::Translate, MenuIcon::Translate, "Translate"),
     view(DashboardView::Agents, MenuIcon::Agents, "Agents"),
     view(DashboardView::Day, MenuIcon::Day, "Day"),
 ];
 
 /// Where Agents stands in [`MENU_ITEMS`].
-const AGENTS_AT: usize = 7;
+const AGENTS_AT: usize = 9;
 const _: () = assert!(matches!(MENU_ITEMS[AGENTS_AT].target, MenuTarget::View(DashboardView::Agents)));
 
 /// The item the menu opens on, always, the dashboard: so everything else is in a known place from
 /// it, and a press too many goes home, not somewhere new.
-pub const MENU_START: u8 = 4;
+pub const MENU_START: u8 = 5;
 
 // The four brightness tiers of the design: 15, 11, 7 and 4 of the display's 15.
 const PEAK: u8 = luma::BRIGHT;
@@ -92,9 +94,9 @@ const COLUMN_R: f32 = 484.0;
 const ICON_Y: f32 = 70.0;
 const LABEL_Y: f32 = 132.0;
 const RAIL_Y: f32 = 186.0;
-/// The stops of the rail reach from edge to edge of the column: 60 pixels apart with eight, 53
-/// with nine.
-const RAIL_GAPS: [f32; 2] = [60.0, 53.0];
+/// The stops of the rail reach from edge to edge of the column: 46 pixels apart with ten, 42
+/// with eleven.
+const RAIL_GAPS: [f32; 2] = [46.0, 42.0];
 // The mock-up has 213, which cuts the descenders at the foot of the 220 px display.
 const HINT_Y: f32 = 210.0;
 /// The row and the caret follow the head through a low-pass filter: two stages of this long
@@ -235,7 +237,7 @@ impl IoLocalApp for HubApp {
     }
 
     /// Opening an app or a view can be taken back by the shell, which knows where from.
-    fn press_waits(&self, _sys: &SystemSnapshot) -> bool {
+    fn press_stays(&self, _sys: &SystemSnapshot) -> bool {
         false
     }
 
@@ -343,7 +345,10 @@ impl IoLocalApp for HubApp {
             if !on && (ring.is_some() || !(COLUMN_L..=COLUMN_R).contains(&x)) {
                 tone = TRACE;
             }
-            draw_menu_icon(painter, item.icon, x, ICON_Y, size, if on { 3.0 } else { 2.4 }, tone, 255);
+            // Two along, only the end of a long word is on the display: the icon would be drawn unseen.
+            if (-28.0..=VIEWPORT_W + 28.0).contains(&x) {
+                draw_menu_icon(painter, item.icon, x, ICON_Y, size, if on { 3.0 } else { 2.4 }, tone, 255);
+            }
             painter.draw_text(item.label, x, LABEL_Y, if on { 22 } else { 19 }, tone, 255, TextAlign::Center);
             if !on {
                 continue;

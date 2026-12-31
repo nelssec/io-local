@@ -2,10 +2,10 @@
 // and the one check both go through. FORMAT.md says the same in words. No dependencies: the creator
 // page has this file inside it, and the tests run it in Node.
 
-export const VERSION = 2;
-/// What version 2 brought: the music widget and the fields about music. Without them a layout is
-/// written as version 1, which older glasses take as well.
-const newer = (id, kind) => (kind ? id >= 18 : id >= 120);
+export const VERSION = 3;
+/// The version that brought a kind of widget or a field: 2 the music, 3 the data cards. A layout is
+/// written as the lowest that has all of it, which older glasses take as well.
+const since = (id, kind) => (id >= (kind ? 19 : 130) ? 3 : id >= (kind ? 18 : 120) ? 2 : 1);
 export const SCREEN = { w: 540, h: 220 };
 /// Where a widget may be. The display is dim and soft outside it.
 export const SAFE = { l: 56, t: 12, r: 484, b: 212 };
@@ -39,6 +39,9 @@ export const FIELDS = {
   "notification.app": [93, "text"], "notification.from": [94, "text"], "notification.age": [95, "text"], "notification.age_min": [96, "number"],
   "live.all": [110, "live"], "live.agents": [111, "live"],
   "music.title": [120, "text"], "music.artist": [121, "text"], "music.state": [122, "text"], "music.app": [123, "text"], "music.playing": [124, "flag"], "music.album": [125, "text"],
+  // The data cards set up in Lens: a label and a value the phone fetched. The file and the glasses know
+  // only which of the three it is, never where the value is from. Only for the widget `data`.
+  "data.1": [130, "data"], "data.2": [131, "data"], "data.3": [132, "data"],
 };
 /// The icons, by the glasses' own numbers plus one. `sky` is the weather's icon, whatever it is.
 export const ICONS = { sun: 1, moon: 2, partly: 3, cloud: 4, rain: 5, snow: 6, calendar: 7, timer: 8, bell: 9, mic: 10, pause: 11, battery: 12, linklost: 13, todo: 14, spark: 15, left: 16, right: 17, sky: 64 };
@@ -71,6 +74,7 @@ export const KINDS = {
   weather: { id: 15, w: 64, h: 24, props: { words: yes, tier, align } },
   notes: { id: 16, w: 160, h: (w) => LINE[w.size] * (w.rows + (w.show_text ? 1 : 0)), props: { ...rows(3, 5), size, show_text: yes, skip_next: yes, within: { int: [0, 255], default: 0 }, tier, press: { oneOf: ["item"], default: null } } },
   music: { id: 18, w: 160, h: (w) => LINE[w.size] * w.lines, props: { size, lines: { int: [1, 2], default: 2 }, player: yes, tier, press: { oneOf: ["item"], default: null } } },
+  data: { id: 19, w: 96, h: (w) => 20 + LINE[w.size], props: { field: { field: ["data"], needed: true }, size, tier } },
   note: { id: 17, w: 160, h: 52, props: { show_text: yes, within: { int: [0, 255], default: 0 }, tier, press: { oneOf: ["item"], default: null } } },
 };
 const FLAGS = { date: 1, words: 2, skip_next: 4, show_text: 8, player: 16 };
@@ -139,7 +143,7 @@ export function parseCondition(text) {
     const m = /^([a-z._]+) +(?:(<=|>=|>|==) *(\d{1,5})|(missing|present))$/.exec(t);
     if (!m || !own(FIELDS, m[1])) throw Error(`"${t.slice(0, 40)}" is not a test`);
     const type = FIELDS[m[1]][1];
-    if (type === "list" || type === "live" || (m[2] && !["number", "time", "flag"].includes(type))) throw Error(`"${m[1]}" cannot be tested so`);
+    if (type === "list" || type === "live" || type === "data" || (m[2] && !["number", "time", "flag"].includes(type))) throw Error(`"${m[1]}" cannot be tested so`);
     const value = m[2] ? Number(m[3]) : 0;
     if (value > 65535) throw Error("the number is too large");
     return { field: m[1], op: m[2] || m[4], value };
@@ -254,8 +258,8 @@ export function normalize(doc) {
   }
   const fields = (text) => parseTemplate(text).flatMap((p) => p.field ?? []);
   const asks = [...Object.values(pages).flat().flatMap((w) => (w.text ? fields(w.text) : [])), ...Object.values(when).flatMap((c) => parseCondition(c).map((t) => t.field))];
-  const isNew = Object.values(pages).flat().some((w) => newer(KINDS[w.kind].id, true)) || asks.some((f) => newer(FIELDS[f][0]));
-  return { format: isNew ? VERSION : 1, name: doc.name, pages, when };
+  const format = Math.max(1, ...Object.values(pages).flat().map((w) => since(KINDS[w.kind].id, true)), ...asks.map((f) => since(FIELDS[f][0])));
+  return { format, name: doc.name, pages, when };
 }
 
 /// The file's text: a widget a line, so two versions can be compared by eye.
@@ -376,7 +380,7 @@ export function unpack(bytes) {
   if (bytes.length > LIMITS.bytes) no("too large");
   if (bytes.length < 32 || bytes[0] !== 0x44 || bytes[1] !== 0x4c) no("not a layout");
   if (bytes[2] < 1 || bytes[2] > VERSION) no("another version");
-  const known = (id, kind) => { if (bytes[2] < 2 && newer(id, kind)) no("something of a later version"); };
+  const known = (id, kind) => { if (bytes[2] < since(id, kind)) no("something of a later version"); };
   const u16 = (at) => bytes[at] | bytes[at + 1] << 8, [pages, widgets, conds, strings] = bytes.subarray(4, 8), textBytes = u16(8);
   if (bytes[3] || bytes[10] || bytes[11]) no("a spare byte is set");
   if (pages < 1 || pages > 3 || widgets > LIMITS.widgets || conds > LIMITS.conditions || strings > LIMITS.strings) no("too many parts");

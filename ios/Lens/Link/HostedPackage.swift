@@ -38,23 +38,30 @@ struct HostedPackage: Sendable, Equatable {
     let hosts: [String]
     /// Hosts it names that are always refused, to show.
     let refusedHosts: [String]
+    /// Those of them that are only addresses at home, or on a Tailscale, in the wrong place: the owner is to type such a one.
+    let homeRefused: [String]
+    static let homeWords = "An app cannot name a home address. Add a field of kind address, and the person types it."
     /// Addresses on the home network the manifest names. Others come from its settings.
     let homes: [HostedHome]
     /// What the owner fills in for it on the phone.
     let fields: [HostedField]
+    /// The cards of that form, and a line under its title.
+    let sections: [HostedSection]
+    let subtitle: String
     let permissions: [String]
     /// The icon on the glasses, by the glasses' own name for it.
     let icon: String
     let script: String
     let signer: Signer
 
-    /// The one permission there is to give so far: the next calendar entries.
-    static let calendar = "iolocal.calendar"
+    /// The two permissions there are to give: the next calendar entries, and a notice shown when it is closed.
+    static let calendar = "iolocal.calendar", notice = "iolocal.notice"
     var wantsCalendar: Bool { permissions.contains(Self.calendar) }
+    var wantsNotice: Bool { permissions.contains(Self.notice) }
     /// Every address at home the owner may let it reach: the manifest's, and those filled in.
     func named(_ settings: HostedSettings) -> Set<HostedHome> { settings.homes.union(homes) }
     /// Permissions asked for that Lens does not offer: the app runs without them.
-    var notOffered: [String] { permissions.filter { $0 != Self.calendar } }
+    var notOffered: [String] { permissions.filter { $0 != Self.calendar && $0 != Self.notice } }
 
     init(_ file: Data) throws {
         let zip = try HostedZip(file)
@@ -80,10 +87,13 @@ struct HostedPackage: Sendable, Equatable {
         name = GlassesWire.text(name, bytes: HostedWire.maxNameBytes)
         self.name = name.isEmpty ? String(id.split(separator: ".").last ?? "App").prefix(HostedWire.maxNameBytes).description : name
 
-        var hosts: [String] = [], refused: [String] = [], homes: [HostedHome] = []
+        var hosts: [String] = [], refused: [String] = [], atHome: [String] = [], homes: [HostedHome] = []
         for raw in ((manifest["networkHosts"] as? [Any]) ?? []).prefix(16) {
             guard let raw = raw as? String else { continue }
-            if let host = HostedNet.plainHost(raw), !HostedNet.isDenied(host), !HostedHome.isHomeName(host) {
+            if HostedHome.isHome(raw) {
+                refused.append(String(raw.prefix(80)))
+                atHome.append(String(raw.prefix(80)))
+            } else if let host = HostedNet.plainHost(raw), !HostedNet.isDenied(host) {
                 if !hosts.contains(host) { hosts.append(host) }
             } else {
                 refused.append(String(raw.prefix(80)))
@@ -91,14 +101,18 @@ struct HostedPackage: Sendable, Equatable {
         }
         for raw in ((manifest["homeHosts"] as? [Any]) ?? []).prefix(16) {
             guard let raw = raw as? String else { continue }
-            if let home = try? HostedHome.read(raw) {
+            // Where the owner's Tailscale leads is for the owner to type, not for a manifest to name.
+            if let home = try? HostedHome.read(raw), !home.overTailscale {
                 if !homes.contains(home) { homes.append(home) }
             } else {
                 refused.append(String(raw.prefix(80)))
+                if HostedHome.isHome(raw) { atHome.append(String(raw.prefix(80))) }
             }
         }
-        (self.hosts, self.homes, refusedHosts) = (hosts, homes, refused)
+        (self.hosts, self.homes, refusedHosts, homeRefused) = (hosts, homes, refused, atHome)
         fields = try HostedField.list(manifest["settings"])
+        sections = try HostedSection.list(manifest["sections"], fields)
+        subtitle = HostedItem.line(manifest["subtitle"] as? String ?? "", HostedField.maxLabel)
         permissions = ((manifest["permissions"] as? [Any]) ?? []).compactMap { ($0 as? String).map { String($0.prefix(64)) } }.prefix(32).map { $0 }
         // Our own word in the manifest; RayNeo's `icon` names a picture, which is not drawn.
         let icon = manifest["iolocalIcon"] as? String ?? "apps"
