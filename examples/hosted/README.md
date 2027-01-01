@@ -367,6 +367,18 @@ iolocal.motion.stop();
 - The app is told only of what it asks for: nods, looks up, raw samples, or more than one of them.
 - Walking can look like a nod. Do not use a nod for something that cannot be undone. If a banner is on the display, the nod answers the banner.
 - A sample is `[ax, ay, az, gx, gy, gz]`: acceleration in g and turning in degrees a second, for the axes right, ahead and up. At rest `az` is about 1.
+- The signs, with the glasses on your head:
+
+  | Value | Positive when |
+  |---|---|
+  | `gx` | You turn your head up (chin up) |
+  | `gy` | You tilt your head to the right (right ear down) |
+  | `gz` | You turn your head to the left |
+  | `ay` | You look up and hold still. It is about the sine of the angle: 0 level, 0.5 at 30 degrees up, negative when you look down |
+  | `ax` | You hold your head tilted to the left. It is negative when tilted to the right |
+
+- On the display `x` grows to the right and `y` grows down. So a mark that follows the head moves by `-gz` in `x` and by `-gx` in `y`. Many apps get this the wrong way round at first.
+- The angle up or down, in degrees, from a head that is still: `Math.atan2(ay, Math.hypot(ax, az)) * 180 / Math.PI`. The tilt to the right: `Math.atan2(-ax, az) * 180 / Math.PI`. While the head moves fast these are not exact. Add up `gx` over time for the fast part.
 - `time` is in milliseconds on the clock of the glasses, at the last sample. Samples can be missing. Then `time` goes up by more than five samples take.
 - Raw samples use more battery. Stop them when you do not need them.
 - A shake turns the display off, and the app gets no event for it.
