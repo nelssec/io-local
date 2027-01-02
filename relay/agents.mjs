@@ -98,6 +98,17 @@ export function agentRows(list, tabs = "{}") {
   });
 }
 
+// The glasses hold sixteen agents. With more, the first sixteen are to have every one that waits for the wearer, if
+// there is room. Both parts keep their order, so that the servers' tabs on the glasses keep theirs.
+const AGENT_ROWS = 16;
+export function firstRows(rows) {
+  if (rows.length <= AGENT_ROWS) return rows;
+  const waiting = rows.filter((row) => row.status === "blocked").slice(0, AGENT_ROWS);
+  const others = rows.filter((row) => !waiting.includes(row)).slice(0, AGENT_ROWS - waiting.length);
+  const first = new Set([...waiting, ...others]);
+  return [...rows.filter((row) => first.has(row)), ...rows.filter((row) => !first.has(row))];
+}
+
 // How many there are, for Lens. Numbers only: no title, folder or word from a terminal.
 export function agentCounts(rows) {
   const count = (status) => rows.filter((row) => row.status === status).length;

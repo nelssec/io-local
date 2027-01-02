@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { KNOWN, agentCounts, agentRows, findHerdr, known, tailOf } from "../agents.mjs";
+import { KNOWN, agentCounts, agentRows, findHerdr, known, tailOf, firstRows } from "../agents.mjs";
 import { promptOn } from "../approvals.mjs";
 import { startRelay } from "./support/every-call.mjs";
 
@@ -109,7 +109,7 @@ after(async () => {
 test("Lens is told what is missing, step by step, and nothing of what the agents say", async () => {
   const none = { agents: 0, needsYou: 0, working: 0 };
   const look = async () => (await relay.get("/api/agents/state")).body;
-  assert.deepEqual(await look(), { herdr: false, running: false, ...none });
+  assert.deepEqual(await look(), { herdr: false, running: false, orca: false, ...none });
   // Installed a moment ago, and not started yet.
   fs.writeFileSync(herdr, `#!${process.execPath}
 const fs = require("node:fs");
@@ -125,11 +125,11 @@ else if (found) fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args)
 else process.exit(1);
 `, { mode: 0o755 });
   await new Promise((resolve) => setTimeout(resolve, 3100));
-  assert.deepEqual(await look(), { herdr: true, running: false, ...none });
+  assert.deepEqual(await look(), { herdr: true, running: false, orca: false, ...none });
   panes();
-  assert.deepEqual(await look(), { herdr: true, running: true, ...none });
+  assert.deepEqual(await look(), { herdr: true, running: true, orca: false, ...none });
   panes(row("w1:p1", "codex", "blocked", { terminal_title: "secret plan", screen: screen("codex-command") }), row("w1:p2", "claude", "working", { screen: "" }));
-  assert.deepEqual(await look(), { herdr: true, running: true, agents: 2, needsYou: 1, working: 1 });
+  assert.deepEqual(await look(), { herdr: true, running: true, orca: false, agents: 2, needsYou: 1, working: 1 });
 });
 
 test("a program that is not in the table shows its last lines, and takes words but no yes", async () => {
@@ -162,4 +162,14 @@ test("words are not typed into a dialog that Herdr did not notice", async () => 
     assert.equal((await post("/api/agents/w1%3Ap1/prompt", { text: "Go on" })).status, 200, shown);
   }
   assert.equal(typed().length, 2);
+});
+
+test("with more agents than the glasses hold, all that wait are among the first, and no server's agents are mixed up", () => {
+  const rows = ["a", "b", "c"].flatMap((server) => Array.from({ length: 8 }, (_, n) => ({ server, n, status: n === 7 ? "blocked" : "idle" })));
+  const first = firstRows(rows).slice(0, 16);
+  assert.equal(firstRows(rows).length, 24);
+  assert.equal(first.filter((row) => row.status === "blocked").length, 3);
+  assert.deepEqual([...new Set(first.map((row) => row.server))], ["a", "b", "c"]);
+  assert.deepEqual(first, rows.filter((row) => first.includes(row)));
+  assert.equal(firstRows(rows.slice(0, 16))[15], rows[15]);
 });

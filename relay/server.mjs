@@ -17,8 +17,9 @@ import { CARD_MAX, cardKind, cardMaterial, fitCard, isNone, lookupIn } from "./c
 import { Voices, listener, attribute, chunks, turnsIn, MIN_SPEECH } from "./voices.mjs";
 import { alarmSaid, timerSaid } from "./timers.mjs";
 import { digestText, dueSaid, findLines, fitAnswer, lastLines, nowWords, whenOf, withoutAsides, wordsOf } from "./recall.mjs";
-import { fingerprint, promptOn } from "./approvals.mjs";
-import { PANE, agentCounts, agentRows, findHerdr, known, tailOf } from "./agents.mjs";
+import { fingerprint, fitBytes, promptOn } from "./approvals.mjs";
+import { PANE, agentCounts, agentRows, findHerdr, firstRows, known, tailOf } from "./agents.mjs";
+import { HERE, isChat, isOrca, orcaDesk } from "./orca.mjs";
 import { fitLine, openPromises, prepMaterial, sameJob } from "./ahead.mjs";
 import {
   HINT, SAID, TONGUE_KEPT, autoRules, echoes, enoughSaid, learnTongue, likeliest, pairOf, plainWav, sayCards, sayParsed, sayRules,
@@ -73,7 +74,7 @@ for (const dir of [DATA, MEETINGS, RUN]) fs.mkdirSync(dir, { recursive: true, mo
 
 function run(file, args, options = {}) {
   return new Promise((resolve) => {
-    execFile(file, args, { timeout: 15000, maxBuffer: 8 << 20, ...options }, (error, stdout) =>
+    execFile(file, args, { timeout: 15000, maxBuffer: 8 << 20, windowsHide: true, ...options }, (error, stdout) =>
       resolve({ ok: !error, out: String(stdout || "").trim() }),
     );
   });
@@ -1587,11 +1588,14 @@ async function summarize(meeting, overheard = false) {
   return { title: kept.title, summary: rules.meetingText(kept), writeUp: kept };
 }
 
-// --- coding agents in Herdr -----------------------------------------------------------------------------------
+// --- coding agents in Herdr and Orca --------------------------------------------------------------------------
 // Voice prompts from the glasses go to a Herdr pane; the pane's reply comes back cut down to lens size.
+// Agents in Orca, here and on the servers it is paired with, are in the same list: orca.mjs.
 // The herdr command is run directly with an argument list (no shell). Pane ids are checked against PANE.
 
 let HERDR = findHerdr();
+const orca = orcaDesk({ run, problem: httpError });
+orca.here();
 // `pair` is the conversation's other language when the relay works it out itself (see `learnTongue`), and
 // `session` the run of Translate on the phone it was learnt in.
 const spoken = { lines: [], at: 0, language: "", from: null, session: "", pair: { tongue: null, rival: null, at: 0 } };
@@ -1633,19 +1637,25 @@ async function hasHerdr() {
   return herdrSeen.here;
 }
 
-// For the page in Lens about adding an agent: is Herdr here, does it run, and how many agents are there. Counts
-// and yes or no only. Somebody who has just installed Herdr does not wait ten minutes to be told it was found.
-async function agentsState() {
-  if (!(await hasHerdr()) && Date.now() - herdrSeen.at >= 3000) await lookForHerdr();
-  if (!herdrSeen.here) return { herdr: false, running: false, agents: 0, needsYou: 0, working: 0 };
-  try {
-    return { herdr: true, running: true, ...agentCounts(await agents()) };
-  } catch {
-    return { herdr: true, running: false, agents: 0, needsYou: 0, working: 0 };
-  }
+// Whether the glasses have an Agents page at all.
+async function hasAgents() {
+  const [inHerdr, inOrca] = await Promise.all([hasHerdr(), orca.here()]);
+  return inHerdr || inOrca;
 }
 
-async function agents() {
+// For the page in Lens about adding an agent: is Herdr here, does it run, is Orca here, and how many agents are
+// there in both. Counts and yes or no only. Somebody who has just installed one does not wait ten minutes to be
+// told it was found.
+async function agentsState() {
+  if (!(await hasHerdr()) && Date.now() - herdrSeen.at >= 3000) await lookForHerdr();
+  const [inHerdr, inOrca] = await Promise.all([
+    herdrSeen.here ? herdrAgents().catch(() => null) : null,
+    orca.here(true).then((here) => (here ? orca.rows().catch(() => []) : null)),
+  ]);
+  return { herdr: herdrSeen.here, running: Boolean(inHerdr), orca: Boolean(inOrca), ...agentCounts([...(inHerdr || []), ...(inOrca || [])]) };
+}
+
+async function herdrAgents() {
   const [list, tabs] = await Promise.all([herdr(["agent", "list"]), herdr(["tab", "list"]).catch(() => "{}")]);
   try {
     return agentRows(list, tabs);
@@ -1654,7 +1664,14 @@ async function agents() {
   }
 }
 
-// Who needs the wearer, for the dashboard. Herdr is asked at most every 15 seconds, and is optional.
+// The agents of Herdr and of Orca. Either may be missing; it fails only when neither answers.
+async function agents() {
+  const [inHerdr, inOrca] = await Promise.allSettled([herdrAgents(), orca.here().then((here) => (here ? orca.rows() : Promise.reject(null)))]);
+  if (inHerdr.status === "rejected" && inOrca.status === "rejected") throw inOrca.reason || inHerdr.reason;
+  return firstRows([...(inHerdr.value || []).map((row) => ({ ...row, server: HERE })), ...(inOrca.value || [])]);
+}
+
+// Who needs the wearer, for the dashboard. Asked at most every 15 seconds; agents are optional.
 let board = { at: 0, value: null };
 async function agentBoard() {
   if (Date.now() - board.at < 15000) return board.value;
@@ -1678,14 +1695,16 @@ function agentLine(board) {
 }
 
 async function agent(pane) {
+  if (isOrca(pane)) return orca.agent(pane);
   if (!PANE.test(pane)) throw httpError(404, "No such agent.");
-  const found = (await agents()).find((a) => a.pane === pane);
+  const found = (await herdrAgents()).find((a) => a.pane === pane);
   if (!found) throw httpError(404, "No such agent.");
   return found;
 }
 
 // The pane as it stands, lines drawn across it included: those say where a dialog begins.
 async function paneScreen(pane) {
+  if (isOrca(pane)) return orca.screen(pane);
   const args = ["--source", "recent-unwrapped", "--lines", "120", "--format", "text"];
   let read = await run(HERDR, ["agent", "read", pane, ...args]);
   if (!read.ok) read = await run(HERDR, ["agent", "read", pane, "--source", "visible", "--lines", "120", "--format", "text"]);
@@ -1705,7 +1724,10 @@ async function paneText(pane) {
 // agent is not waiting on the wearer.
 function needsOf(found, screen) {
   if (found.status !== "blocked") return null;
-  const asked = promptOn(screen, found.agent);
+  // What a chat in Orca asks has no keys: it is shown, and answered there.
+  const asked = isChat(found.pane)
+    ? { text: fitBytes(tailOf(orca.said(found.pane) || screen) || "Answer it in Orca."), options: [], keys: {}, kind: "unknown", block: [orca.said(found.pane)] }
+    : promptOn(screen, found.agent);
   if (!asked) return null;
   return { text: asked.text, options: asked.options, kind: asked.kind, id: fingerprint(found.pane, found.seq, asked.block), keys: asked.keys };
 }
@@ -1725,7 +1747,8 @@ async function approve(pane, body) {
   if (!needs || !seen || seen !== needs.id) throw httpError(409, "That agent is asking something else now. Look again before answering.");
   const keys = needs.keys[choice];
   if (!keys) throw httpError(409, "That prompt can't be answered from the glasses. Answer it on the desktop.");
-  await herdr(["agent", "send-keys", found.pane, ...keys]);
+  if (isOrca(found.pane)) await orca.keys(found.pane, keys);
+  else await herdr(["agent", "send-keys", found.pane, ...keys]);
   replies.delete(found.pane);
   watch(found.pane);
   // Who was answered and how, never what was asked.
@@ -1737,7 +1760,9 @@ async function approve(pane, body) {
 async function agentReply(pane) {
   const found = await agent(pane);
   const screen = await paneScreen(pane);
-  const text = withoutFrames(screen);
+  // Orca keeps the last message itself; a window shows only the end of a long one.
+  const last = isOrca(pane) && ["done", "idle"].includes(found.status) ? orca.said(pane) : "";
+  const text = last ? last.slice(-6000) : withoutFrames(screen);
   const { keys: _keys, ...asked } = needsOf(found, screen) || {};
   const needs = asked.id ? asked : null;
   const key = `${found.seq}:${found.status}:${text.length}:${text.slice(-200)}`;
@@ -2302,6 +2327,7 @@ setInterval(async () => {
   for (const [pane, seen] of watching) {
     const found = all.find((a) => a.pane === pane);
     const age = Date.now() - seen.since;
+    if (!found && age < 4 * 3600000 && isOrca(pane) && orca.silent(pane)) continue;
     if (!found || age > 4 * 3600000) watching.delete(pane);
     else if (found.status === "working") seen.worked = true;
     else if (seen.worked || age > 30000) {
@@ -2430,7 +2456,7 @@ async function glanceFeed() {
       lastQuestion: last?.question || "",
       lastAnswer: last?.answer || "",
       agents: agentLine(await agentBoard()),
-      hasAgents: await hasHerdr(),
+      hasAgents: await hasAgents(),
       // When the phone looked at the weather, and when it last sent its calendar: the lens marks what is old.
       told: { weather: feedWeather?.at || "", calendar: fed.updatedAt || "" },
     };
@@ -3531,6 +3557,22 @@ const routes = [
   // Is there anything for the Agents page of the glasses, and if not, what is missing. No names and no text.
   ["GET", /^\/api\/agents\/state$/, async () => agentsState()],
 
+  // The Orca servers: { orca, servers: [{ id, name, local, online, agents, needsYou, working }] }. A new one is added
+  // with { name, link }, where the link is what `orca pair` prints on that server. Removing one also takes it out of
+  // Orca on this computer, which keeps the list.
+  ["GET", /^\/api\/agents\/servers$/, async () => orca.overview()],
+  ["POST", /^\/api\/agents\/servers$/, async (request) => {
+    const body = await json(request);
+    const added = await orca.add(body.name, body.link);
+    console.log("orca server added");
+    return added;
+  }],
+  ["DELETE", /^\/api\/agents\/servers\/([0-9A-Za-z-]{1,64})$/, async (_request, [id]) => {
+    const left = await orca.remove(id);
+    console.log("orca server removed");
+    return left;
+  }],
+
   // The agent's window as it is, for scrolling through on the glasses.
   ["GET", /^\/api\/agents\/([^/]+)\/output$/, async (request, [pane]) => {
     const found = await agent(decodeURIComponent(pane));
@@ -3551,11 +3593,12 @@ const routes = [
     if (text.startsWith("-")) text = " " + text;
     // Words typed into a dialog would be taken for something else: an approval has its own route, above.
     if (found.status === "blocked") throw httpError(409, "That agent is waiting on an approval. Answer it on the phone or desktop.");
-    // Nor into one Herdr did not notice: the Enter after the words would take the choice that is marked there.
-    if (["permission", "confirm"].includes(promptOn(await paneScreen(found.pane), found.agent)?.kind)) {
+    // Nor into one Herdr or Orca did not notice: the Enter after the words would take the choice that is marked there.
+    if (!isChat(found.pane) && ["permission", "confirm"].includes(promptOn(await paneScreen(found.pane), found.agent)?.kind)) {
       throw httpError(409, "That agent seems to be asking for a yes or no. Answer it on the desktop.");
     }
-    await herdr(["agent", "prompt", found.pane, text]);
+    if (isOrca(found.pane)) await orca.speak(found.pane, text);
+    else await herdr(["agent", "prompt", found.pane, text]);
     replies.delete(found.pane);
     fs.writeFileSync(path.join(DATA, "last-pane.txt"), found.pane, { mode: 0o600 });
     watch(found.pane);

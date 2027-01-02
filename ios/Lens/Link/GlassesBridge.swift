@@ -74,6 +74,8 @@ struct AgentInfo: Decodable, Sendable, Equatable {
     var title: String?
     var folder: String?
     var agent: String?
+    /// The name of the computer it runs on. An older relay does not say it of every agent.
+    var server: String?
 
     var name: String { [title, folder, agent].compactMap { $0 }.first { !$0.isEmpty } ?? "agent" }
 }
@@ -803,7 +805,7 @@ actor GlassesBridge {
                 if agent.pane == openPane, agents.contains(where: { $0.pane == agent.pane }) { readSummary(agent) }
             }
             agents = list
-            if try await put(.agent, list.map { row([($0.status ?? "", 12), ($0.name, 48)]) }) {
+            if try await put(.agent, list.map { row([($0.status ?? "", 12), ($0.name, 48), ($0.server ?? "", GlassesWire.serverBytes)]) }) {
                 // The glasses drop what an agent said when its row changes hands; send what is known again.
                 for agent in list where summaries[agent.pane] != nil {
                     try await sendSummary(agent.pane)

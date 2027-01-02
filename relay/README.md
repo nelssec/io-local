@@ -221,6 +221,7 @@ reports.
 | File | What it is |
 | --- | --- |
 | `server.mjs` | The service. |
+| `agents.mjs`, `orca.mjs`, `approvals.mjs` | Coding agents in Herdr, those in Orca and on its servers, and which key answers what they ask. |
 | `llm.mjs`, `llm-config.mjs`, `llm-http.mjs`, `llm-claude.mjs`, `llm-openai.mjs`, `llm-gemini.mjs` | The one way the relay asks a language model anything, and one file for each way of asking. |
 | `marks.mjs`, `media.mjs`, `own.mjs`, `voices.mjs` | Marked moments, television and radio, which words are the wearer's, and voices. |
 | `turns.mjs`, `work-queue.mjs`, `handover.mjs` | Sentences gathered into a turn, the work that waits for the model, and what waits for the phone. |
@@ -423,18 +424,59 @@ provider. The relay's own to-dos do go there: see [Where your words go](#where-y
 
 ## Coding agents
 
-The Agents page on the glasses shows the coding agents that run on this computer. It shows the name of each one
-and whether it works, is done or needs you. Open one to read what it said last or the text in its terminal. You can
-answer it, or speak a prompt.
+The Agents page on the glasses shows the coding agents that run on this computer, and on other computers that you use
+through Orca. It shows the name of each one and whether it works, is done or needs you. Open one to read what it said
+last or the text in its terminal. You can answer it, or speak a prompt.
 
-This part is optional. The relay needs the `herdr` program on the same computer. Herdr runs coding agents in
-terminal panes. Its home page is https://herdr.dev. The relay looks for it at `~/.local/bin/herdr`. If yours is
-somewhere else, put the path in `GLASSES_HERDR`.
+This part is optional. The relay needs Herdr or Orca on the same computer. With both, the agents of both are in one list.
 
-The glasses show Agents in the menu only when the relay finds Herdr. `GET /api/glance` says so in `hasAgents`.
+### Herdr
+
+Herdr runs coding agents in terminal panes. Its home page is https://herdr.dev. The relay looks for it at
+`~/.local/bin/herdr`. If yours is somewhere else, put the path in `GLASSES_HERDR`.
+
+The glasses show Agents in the menu only when the relay finds Herdr or Orca. `GET /api/glance` says so in `hasAgents`.
 The relay runs `herdr --version` when it starts, and again at most every ten minutes. `hasAgents` is true when that
 works, also when no agent runs. If you remove Herdr, Agents goes after the second look that fails. The text in the
 agent's terminal goes to your AI provider, which makes it short enough for the glasses.
+
+### Orca
+
+If Orca is installed on this computer, there is nothing to set up. Orca runs on Linux, macOS and Windows, and its servers
+can be any of them. The relay looks for the command in your `PATH`, and then here:
+
+| System | Command | Where else the relay looks |
+| --- | --- | --- |
+| Linux | `orca-ide`, then `orca` | `~/.local/bin`, `/usr/local/bin`, `/usr/bin`, `/opt/Orca/resources/bin` |
+| macOS | `orca` | `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, the app in `/Applications` |
+| Windows | `orca.exe` | `%LOCALAPPDATA%\Programs\Orca\resources\bin`, `%ProgramFiles%\Orca\resources\bin` |
+
+On a Linux desktop the command is `orca-ide`, because `orca` is also the name of a screen reader. A Linux server without
+a screen has `orca`. Put another path in `GLASSES_ORCA`. On Windows that must be an `.exe`: the relay does not run a
+`.cmd` file, because that goes through a shell. The relay itself has not been tried on Windows.
+
+- The list has the agents that are open in Orca on this computer, and on every Orca server that this computer is paired
+  with (`orca environment list`). Each row has the name of its computer in `server`, and the glasses make a tab of each.
+  Agents in Herdr are under "This computer". The title of an agent on a server also starts with the name of the server,
+  for glasses and a Lens from before the tabs.
+- The glasses hold sixteen agents in all. With more, those that wait for you are kept first. A server without an agent has no tab.
+- To add a server, type `orca pair --address <its Tailscale address>` on the server (`orca-ide pair` on a Linux desktop). Then give the link in Lens under
+  Settings > Coding agents > Add a server. Leave out `--mobile`. You can also add it
+  in the Orca app on this computer, under Settings > Remote Orca Servers > Add Server, or with `orca environment add`. All three
+  write to the same list.
+- The link holds the address of the server. If that address changes, the server shows "No answer": remove it and add it with a new link.
+- Orca on this computer keeps the list and the keys. The relay does not store the link or write it to the journal. While a server
+  is added, the link is an argument of the `orca` command, which other users of this computer can see in the list of processes.
+- Removing a server in Lens also removes it from Orca on this computer.
+- A server that is off does not hold up the others. Its agents stay in the list for a minute and then go. The relay asks it
+  again after 30 seconds.
+- An agent that is a chat in Orca, not a terminal, can be read and spoken to. What it asks is answered in Orca.
+- A key is pressed only when Orca can show the window as it is drawn now, and the same rules as for Herdr apply.
+
+`GET /api/agents/servers` gives `{ orca, servers }`, each server with `id`, `name`, `local`, `online`, `agents`, `needsYou`
+and `working`. `POST` with `{ name, link }` adds one. `DELETE /api/agents/servers/<id>` removes one.
+
+### One answer for all
 
 Lens asks for `/api/glance?with=agents,recent`, which adds the agents and the latest meetings. The answer has a `mark`.
 If Lens sends that back as `&mark=` and nothing changed, the relay answers only `{ same: true, mark }`.

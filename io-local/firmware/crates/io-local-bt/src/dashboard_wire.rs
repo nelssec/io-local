@@ -39,8 +39,11 @@ pub const FIELD_TODO: u8 = 11;
 pub const FIELD_MEETING: u8 = 12;
 /// The action items of meeting `index`. Sent after the meeting rows.
 pub const FIELD_MEETING_ACTIONS: u8 = 13;
-/// List row: `status SEP title`.
+/// List row: `status SEP title SEP server`. The server is the name of the computer the agent runs on,
+/// at most [`SERVER_BYTES`] bytes; the title may begin with it and `: `, for glasses from before there
+/// were tabs, which ignore the third part. An older Lens sends none.
 pub const FIELD_AGENT: u8 = 14;
+pub const SERVER_BYTES: usize = 40;
 /// What agent `index` last said. Sent when the wearer opens that agent.
 pub const FIELD_AGENT_REPLY: u8 = 15;
 /// Dictated text waiting for the wearer to send or discard.

@@ -26,7 +26,7 @@ fi
 before(async () => {
   child = spawn(process.execPath, ["server.mjs"], {
     cwd: relay,
-    env: { ...process.env, GLASSES_RELAY_PORT: String(port), GLASSES_DATA_DIR: data, GLASSES_HERDR: herdr },
+    env: { ...process.env, GLASSES_RELAY_PORT: String(port), GLASSES_DATA_DIR: data, GLASSES_ORCA: "/nonexistent", GLASSES_HERDR: herdr },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";

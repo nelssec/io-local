@@ -159,6 +159,9 @@ enum GlassesWire {
         return ([String(second(now))] + rows).joined(separator: separator)
     }
 
+    /// The most bytes of the name of an agent's server. The glasses make a tab of each; older ones ignore it.
+    static let serverBytes = 40
+
     /// The answers to an agent that is waiting, by the number each has on the wire.
     static let answers = ["yes", "continue", "no", "stop"]
     /// The most bytes of what an agent is waiting on that the glasses keep.

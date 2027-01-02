@@ -395,9 +395,11 @@ struct Relay: Sendable {
         return GlanceMemory.shared.take(whole, from: from) ?? whole
     }
 
-    /// Whether the relay has Herdr, whether that runs, and how many agents are in it. Numbers only.
+    /// Whether the relay has Herdr, whether that runs, whether it has Orca, and how many agents are in
+    /// both. Numbers only. An older relay says nothing of Orca.
     struct AgentsState: Decodable, Sendable, Equatable {
         let herdr: Bool
+        let orca: Bool?
         let running: Bool
         let agents: Int
         let needsYou: Int
@@ -405,6 +407,34 @@ struct Relay: Sendable {
     }
 
     func agentsState() async throws -> AgentsState { try await send(request("/api/agents/state"), timeout: 20) }
+
+    /// An Orca whose agents the relay shows: the one on its own computer, or one it is paired with.
+    struct OrcaServer: Decodable, Sendable, Equatable, Identifiable {
+        let id: String
+        let name: String
+        let local: Bool
+        let online: Bool
+        let agents: Int
+        let needsYou: Int
+        let working: Int
+    }
+
+    struct OrcaServers: Decodable, Sendable, Equatable {
+        let orca: Bool
+        let servers: [OrcaServer]
+    }
+
+    func orcaServers() async throws -> OrcaServers { try await send(request("/api/agents/servers"), timeout: 30) }
+
+    /// Pairs the relay's Orca with another one. `link` lets whoever has it in, so it is not kept here.
+    func addOrcaServer(name: String, link: String) async throws -> OrcaServers {
+        let (request, body) = try json("/api/agents/servers", ["name": name, "link": link])
+        return try await send(request, body: body, timeout: 75)
+    }
+
+    func removeOrcaServer(_ id: String) async throws -> OrcaServers {
+        try await send(request("/api/agents/servers/\(id)", method: "DELETE"), timeout: 75)
+    }
 
     func agents() async throws -> [AgentInfo] {
         struct Reply: Decodable, Sendable { let agents: [AgentInfo] }
