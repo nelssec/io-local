@@ -7,6 +7,8 @@ import { known } from "./agents.mjs";
 export const NEEDS_MAX = 240; // bytes: what the glasses hold for one field
 
 const RULE = /^[\s╭╮╰╯┌┐└┘├┤─━═╌╍┄┈]*[─━═╌╍┄┈]{8,}[\s╭╮╰╯┌┐└┘├┤─━═╌╍┄┈]*$/;
+// A solid line starts a dialog. Claude Code also draws dashed ones inside it, round the command.
+const SOLID = /[─━═]{8,}/;
 const OPTION = /^\s*(?:[❯›>▶▸→●]\s*)?(\d{1,2})[.)]\s+(\S.*)$/;
 // The line under a menu that says which keys work it.
 const FOOTER = /\b(esc|enter|tab|ctrl\+\w|shift\+tab)\b|[↑↓]|\bnavigate\b|\bto (select|confirm|cancel|amend|explain)\b/i;
@@ -43,8 +45,15 @@ function unframed(line) {
 export function promptBlock(screen) {
   const lines = String(screen ?? "").split("\n").map((line) => line.replace(/\s+$/, ""));
   while (lines.length && (!lines.at(-1).trim() || RULE.test(lines.at(-1)))) lines.pop();
-  const rule = lines.findLastIndex((line) => RULE.test(line));
-  const after = lines.slice(rule + 1).map(unframed).filter((line) => line.trim());
+  let rule = lines.findLastIndex((line) => RULE.test(line));
+  const below = (from) => lines.slice(from + 1).filter((line) => !RULE.test(line)).map(unframed).filter((line) => line.trim());
+  let after = below(rule);
+  // "Do you want to proceed?" right under a dashed line: what it is about stands above that line, and without it
+  // the wearer would say yes to a command they cannot see.
+  if (rule >= 0 && !SOLID.test(lines[rule]) && GENERIC.test((after[0] || "").trim())) {
+    const start = lines.findLastIndex((line, at) => at < rule && RULE.test(line) && SOLID.test(line));
+    if (start >= 0) [rule, after] = [start, below(start)];
+  }
   return rule >= 0 && after.length <= 40 ? after : after.slice(-16);
 }
 

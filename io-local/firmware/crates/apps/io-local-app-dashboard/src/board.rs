@@ -178,7 +178,10 @@ pub struct MeetingNote {
 #[derive(Debug, Clone, Default)]
 pub struct Agent {
     pub status: String<12>,
+    /// Without its server: the phone puts that in front for glasses that have no tabs.
     pub title: String<48>,
+    /// The name of the computer it runs on, or empty if the phone did not say.
+    pub server: String<24>,
     pub reply: String<300>,
     /// The command or question it is waiting on the wearer for, or empty.
     needs: String<NEEDS_BYTES>,
@@ -466,6 +469,7 @@ impl Board {
                 Agent {
                     status: String::new(),
                     title: String::new(),
+                    server: String::new(),
                     reply: String::new(),
                     needs: String::new(),
                     needs_answers: 0,
@@ -601,9 +605,13 @@ impl Board {
                     let mut row = parts(text);
                     let status = row.next().unwrap_or("");
                     let title = row.next().unwrap_or("");
+                    let server = row.next().unwrap_or("");
+                    // It has a tab of its own: the title need not say it again.
+                    let bare = title.strip_prefix(server).and_then(|rest| rest.strip_prefix(": "));
+                    let title = bare.filter(|bare| !server.is_empty() && !bare.is_empty()).unwrap_or(title);
                     let agent = &mut self.agents[at];
                     // A different agent in this row: what the old one said is not this one's reply.
-                    if agent.title.as_str() != clip(title, 48) {
+                    if agent.title.as_str() != clip(title, 48) || agent.server.as_str() != clip(server, 24) {
                         agent.reply.clear();
                         agent.clear_needs();
                     }
@@ -613,6 +621,7 @@ impl Board {
                     }
                     set(&mut agent.status, status);
                     set(&mut agent.title, title);
+                    set(&mut agent.server, server);
                 }
             }
             FIELD_NAV => {

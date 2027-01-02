@@ -9,6 +9,7 @@
 //! A question or a prompt is spoken to the glasses' own microphone. The phone takes it down: it is
 //! asked to, says what was heard, and sends that or lets it go. Ask is a conversation: see `talk`.
 
+mod agents;
 mod board;
 pub mod focus;
 pub mod fresh;
@@ -696,7 +697,7 @@ impl DashboardApp {
             made::Act::Todos => (View::Todos, 0),
             made::Act::Agenda => (View::Meetings, 0),
             made::Act::Agent(at) => (View::Agents, at),
-            made::Act::Agents => (View::Agents, 0),
+            made::Act::Agents => (View::Agents, agents::first()),
             made::Act::Cards => (View::Live, 0),
             made::Act::Notice(at) => (View::Notices, at),
             made::Act::Notices => (View::Notices, 0),
@@ -1087,7 +1088,8 @@ impl DashboardApp {
         // At the end of a page this is asked first; anything else is a move on it.
         let at_end = match self.view {
             View::Menu => back && self.menu_at == 0,
-            View::Todos | View::Meetings | View::Agents | View::Notices | View::Add => back && self.at == 0,
+            View::Todos | View::Meetings | View::Notices | View::Add => back && self.at == 0,
+            View::Agents => back && self.on_first_agent(),
             // Once an answer is sent there is nothing left to choose.
             View::Agent => back && (self.option == 0 || self.sent.is_some()),
             View::Notice => back && self.reading.at_start(),
@@ -1123,13 +1125,13 @@ impl DashboardApp {
                 }
             }
             View::Menu => self.menu_at = stepped(self.menu_at, back, MENU.len()),
-            View::Todos | View::Meetings | View::Agents | View::Add => {
+            View::Agents => self.turn_agents(back),
+            View::Todos | View::Meetings | View::Add => {
                 let count = match self.view {
                     View::Todos => board().todo_rows(),
                     View::Add => board().quick().count() + 1,
                     // The day's agenda comes first, then each meeting written up.
-                    View::Meetings => board().meetings().len() + 1,
-                    _ => board().agents().len(),
+                    _ => board().meetings().len() + 1,
                 };
                 self.show_actions = false;
                 self.at = stepped(self.at, back, count);
@@ -1346,11 +1348,8 @@ impl DashboardApp {
 
         let following = self.following();
         if stage != Stage::Idle && !following {
-            let target = if self.view == View::Ask {
-                "ASK"
-            } else {
-                board.agents().get(self.agent as usize).map_or("AGENT", |a| a.title.as_str())
-            };
+            let title = agents::whole_title(self.agent);
+            let target = if self.view == View::Ask { "ASK" } else { title.as_str() };
             push_clipped(&mut screen.header, if stage == Stage::Asked { "" } else { "SPEAK - " });
             push_clipped(&mut screen.header, target);
             match stage {
@@ -1488,20 +1487,9 @@ impl DashboardApp {
                     }
                 }
                 View::Agents => {
-                    let agents = board.agents();
-                    let _ = write!(screen.header, "AGENTS - {}", agents.len());
+                    let _ = write!(screen.header, "AGENTS - {}", board.agents().len());
                     fresh::add_words(fresh::About::Agents, &mut screen.header);
-                    if agents.is_empty() {
-                        wrap(&mut screen.lines, "No agents running.", Tone::Dim, 1, measure);
-                        hint = "Turn up: home";
-                    } else {
-                        list(&mut screen.lines, agents.len(), self.at as usize, measure, |row, out| {
-                            push_clipped(out, &agents[row].title);
-                            push_clipped(out, " - ");
-                            push_clipped(out, status_words(&agents[row].status));
-                        });
-                        hint = "Press: open - turn up: home";
-                    }
+                    hint = agents::compose(&mut screen.lines, self.at, measure);
                 }
                 View::Agent => match board.agents().get(self.agent as usize) {
                     None => {
@@ -1511,7 +1499,7 @@ impl DashboardApp {
                     }
                     Some(agent) if agent.needs().is_some() => {
                         let needs = agent.needs().unwrap_or(Needs { text: "", answers: 0, tag: 0 });
-                        push_clipped(&mut screen.header, &agent.title);
+                        push_clipped(&mut screen.header, &agents::whole_title(self.agent));
                         push_clipped(&mut screen.header, " - Needs you:");
                         // The very thing being approved, as the agent put it. The words only:
                         // the lens draws a long one smaller, so that all of it shows (see `render`).
@@ -1556,7 +1544,7 @@ impl DashboardApp {
                         });
                     }
                     Some(agent) => {
-                        push_clipped(&mut screen.header, &agent.title);
+                        push_clipped(&mut screen.header, &agents::whole_title(self.agent));
                         push_clipped(&mut screen.header, " - ");
                         push_clipped(&mut screen.header, status_words(&agent.status));
                         let reply = if agent.reply.is_empty() {
@@ -1594,8 +1582,7 @@ impl DashboardApp {
                 },
                 View::Output => {
                     let rows = board.output();
-                    let title = board.agents().get(self.agent as usize).map_or("AGENT", |agent| agent.title.as_str());
-                    push_clipped(&mut screen.header, title);
+                    push_clipped(&mut screen.header, &agents::whole_title(self.agent));
                     if rows.is_empty() {
                         wrap(&mut screen.lines, "Reading its window...", Tone::Dim, 1, measure);
                     } else {
@@ -2044,6 +2031,9 @@ impl IoLocalApp for DashboardApp {
         if let Some(DashboardView::Notice(banner)) = sys.launch_view {
             self.open_banner(banner);
         }
+        if self.view == View::Agents {
+            self.at = agents::first();
+        }
         self.launched = sys.launch_view.is_some();
         if self.view == View::Ask {
             self.talk.opened(sys.now_ms);
@@ -2335,6 +2325,10 @@ impl IoLocalApp for DashboardApp {
             let x = if title.is_empty() { TEXT_X } else { TEXT_X + painter.measure_text(title, SMALL_SIZE).0 + 12.0 };
             painter.draw_text(&paused, x, HEADER_Y, SMALL_SIZE, luma::BRIGHT, 255, TextAlign::Left);
         }
+        if self.view == View::Agents && self.stage() == Stage::Idle && !board().agents().is_empty() {
+            agents::draw(painter, self.at);
+            return;
+        }
         if let (View::Agent, Stage::Idle, Some(needs)) = (self.view, self.stage(), self.open_needs()) {
             let mut rows: Vec<Line, BODY_LINES> = Vec::new();
             {
@@ -2550,6 +2544,8 @@ fn draw_drive<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, screen: &Scr
     map::small(painter, &screen.footer, 10.0, 204.0, luma::DIM, TextAlign::Left);
 }
 
+#[cfg(test)]
+mod agents_tests;
 #[cfg(test)]
 mod fit_tests;
 #[cfg(test)]

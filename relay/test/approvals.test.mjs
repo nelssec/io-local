@@ -103,3 +103,12 @@ test("what is shown fits the glasses, cut between characters", () => {
   assert.ok(!long.text.includes("\ufffd"));
   assert.equal(fitBytes("short  and\nplain"), "short and plain");
 });
+
+test("the command between dashed lines is shown, and another command is another prompt", () => {
+  const drawn = screen("claude-bash-dashed");
+  const asked = promptOn(drawn, "claude");
+  assert.equal(asked.text, "Bash command · Remove the old build · rm -rf build");
+  assert.deepEqual(asked.keys, { yes: ["1"], no: ["4"], stop: ["esc"] });
+  const other = promptOn(drawn.replaceAll("rm -rf build", "rm -rf src"), "claude");
+  assert.notEqual(fingerprint("w1:p1", 1, asked.block), fingerprint("w1:p1", 1, other.block));
+});

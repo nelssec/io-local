@@ -108,7 +108,7 @@ list for the firmware.
 | Now playing | A dashboard that you made can show what the iPhone plays and control it. The built-in dashboard does not show it. | Not proven |
 | Mirror | Lens or your computer shows live what the glasses show. It is off until you start it, and it ends by itself. | Not proven |
 | Your own voice | The glasses mark loud speech as yours. "Mark my own voice" adds the bone-conduction pickup. It is off, and it costs battery. | The pickup is not proven. |
-| Agents | The glasses show the coding agents on the desktop, and you can answer them. This needs a relay and Herdr. Without them, Agents is not in the menu. See [Coding agents](relay/README.md#coding-agents). | In use. I have no test record. |
+| Agents | The glasses show the coding agents on the desktop, and you can answer them. This needs a relay, and Herdr or Orca. With Orca, the agents on your other servers show too. Without them, Agents is not in the menu. See [Coding agents](relay/README.md#coding-agents). | In use. I have no test record. |
 | Hosted apps | You write a small app in JavaScript. It runs on the iPhone and the glasses draw it. It can have a form in Lens, and reach your own devices at home or over Tailscale when you allow it. See [examples/hosted/README.md](examples/hosted/README.md). | Not proven |
 | Install from the iPhone | Lens makes the install package on the iPhone. It needs no computer. | Not proven |
 | Maintenance | Lens updates the glasses and shows how they are. "Look at the record area" reads 16 places in their memory and says which are empty. It writes nothing. | The look at the record area is not proven. |

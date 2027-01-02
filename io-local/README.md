@@ -257,7 +257,7 @@ Agents, Day. It opens on Dashboard, in the middle. A turn of the head of 32 degr
 there. The crown also goes round the ends of the row. If you do nothing for 8 seconds, the menu goes back to
 the dashboard.
 
-Agents is in the row only when there are coding agents to show. The relay looks for the `herdr` program,
+Agents is in the row only when there are coding agents to show. The relay looks for the `herdr` or `orca` program,
 and Lens tells the glasses. The glasses save this (key 16 in `io-local-storage/src/saved_log.rs`). Glasses
 that were never told have no Agents, and neither do glasses with Lens without a relay. The row is then
 Navigation, Apps, Teleprompter, Settings, Ask, Dashboard, To-dos, Live, Translate, Day, and it also opens on
@@ -270,7 +270,7 @@ shows the next time you open it.
 | Look around | On the dashboard, turn your head about 10 degrees to a side to see the page there. Look back to go home. |
 | More | Turn down past the last to-do. Notifications, Ask, Translate and a pause of 30 minutes are here. |
 | Ask, Translate | See [Ask, Hey Claude and Translate](#ask-hey-claude-and-translate). |
-| To-dos, Live, Agents, Day | Pages of the dashboard. To-dos ends with "Add". Live has the cards and the other lines that Lens brings up by itself. Agents shows the coding agents on the desktop. You can read one, answer it, or speak a prompt. It needs Herdr: see [Coding agents](../relay/README.md#coding-agents). |
+| To-dos, Live, Agents, Day | Pages of the dashboard. To-dos ends with "Add". Live has the cards and the other lines that Lens brings up by itself. Agents shows the coding agents on the desktop. You can read one, answer it, or speak a prompt. It needs Herdr or Orca: see [Coding agents](../relay/README.md#coding-agents) and [the Agents page](#the-agents-page). |
 | Teleprompter | Scripts that you write in Lens. See [Teleprompter](#teleprompter). |
 | Navigation | The streets around you, or the route. See [Navigation](#navigation). |
 | Apps | Apps whose JavaScript runs on the phone. See [Hosted apps](#hosted-apps). |
@@ -297,6 +297,14 @@ later". It works with the phone away too, for up to 8 items. The glasses keep th
 added over a restart. This is not proven on the glasses.
 
 A small microphone shows on the display whenever Lens listens.
+
+### The Agents page
+
+With agents on more than one computer, each computer has a tab with its name and how many agents it has. A "!"
+means that one of them waits for you. The page opens on the first agent that waits for you. In each tab those
+that wait come first, then those that are done, those that work, and the idle ones. With one computer there are
+no tabs. Turn the crown for the next agent. After the last one of a computer comes the first of the next. This is
+not proven on the glasses.
 
 ### Navigation
 

@@ -28,7 +28,7 @@ before(async () => {
   ]));
   child = spawn(process.execPath, ["server.mjs"], {
     cwd: relay, stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, GLASSES_RELAY_PORT: String(port), GLASSES_DATA_DIR: data, GLASSES_HERDR: "/nonexistent" },
+    env: { ...process.env, GLASSES_RELAY_PORT: String(port), GLASSES_DATA_DIR: data, GLASSES_ORCA: "/nonexistent", GLASSES_HERDR: "/nonexistent" },
   });
   let output = "";
   child.stdout.on("data", (chunk) => { output += chunk; });

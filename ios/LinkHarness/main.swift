@@ -435,6 +435,22 @@ await test("an agent can be opened and answered with one press") {
     try await shows("sent") { $0.last == "Sent: Continue" || $0.last == "Sent to firmware." }
 }
 
+await test("agents on two servers have a tab each, and the crown goes from one to the other") {
+    let before = await desktop.agentList
+    await desktop.setAgents(before + [AgentInfo(pane: "orca:lab:term_1", status: "idle", title: "lab: site", folder: "site", agent: "claude", server: "lab")])
+    await wearer("open", "agents")
+    try await shows("who waits, in the first tab") { $0[1] == "AGENTS - 3" && $0[2] == "[Other 2!]  lab 1" && $0[3] == "> relay - needs you" }
+    await wearer("down", "down")
+    try await shows("the second tab") { $0[2] == "Other 2!  [lab 1]" && $0[3] == "> site - idle" }
+    await wearer("press")
+    try await shows("its page") { $0[1] == "lab: site - idle" && $0[2] == "Summary for orca:lab:term_1: all 14 tests pass." }
+    await desktop.setAgents(before)
+    // As the tests after this one expect it: on the second agent, with Continue chosen.
+    await wearer("open", "agents")
+    try await shows("no tabs again") { $0[1] == "AGENTS - 2" && $0[2] == "> relay - needs you" }
+    await wearer("down", "press", "down", "down")
+}
+
 await test("an agent's window can be opened and scrolled") {
     // Still on the firmware agent with Continue chosen: Output is three steps further.
     await wearer("down", "down", "down", "press")

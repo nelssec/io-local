@@ -485,12 +485,28 @@ fn main() {
     step("01_home", &[], &mut shell, &mut apps);
     step("02_app_menu", &[Press], &mut shell, &mut apps);
     step("03_todos", &[Turn(1), Press], &mut shell, &mut apps);
-    step("04_day", &[Hold, Release, Press, Turn(4), Press], &mut shell, &mut apps);
+    step("04_day", &[Hold, Release, Press, Turn(5), Press], &mut shell, &mut apps);
     step("05_meeting", &[Turn(1)], &mut shell, &mut apps);
     step("06_meeting_actions", &[Press], &mut shell, &mut apps);
-    step("07_agents", &[Hold, Release, Press, Turn(3), Press], &mut shell, &mut apps);
+    step("07_agents", &[Hold, Release, Press, Turn(4), Press], &mut shell, &mut apps);
     step("08_agent", &[Press], &mut shell, &mut apps);
     step("08a_agent_past_the_top", &[Turn(-1)], &mut shell, &mut apps);
+    // The same page with agents on three computers, and the crown turned to the next of them.
+    rows(
+        dashboard::FIELD_AGENT,
+        2,
+        &[
+            "blocked\x1frelay\x1fThis computer",
+            "working\x1fglasses firmware\x1fThis computer",
+            "done\x1foffice: Move the data to the new disk\x1foffice",
+            "idle\x1foffice: site\x1foffice",
+            "working\x1foffice: docs\x1foffice",
+            "blocked\x1flab: nightly build\x1flab",
+        ],
+    );
+    step("08b_agents_on_servers", &[Hold, Release, Press, Turn(4), Press], &mut shell, &mut apps);
+    step("08c_the_next_server", &[Turn(1), Turn(1)], &mut shell, &mut apps);
+    step("08d_opened", &[Press], &mut shell, &mut apps);
     dashboard::update_feed(dashboard::FIELD_LIVE, b"200\x1fh\x1f54200\x1fso the plan is to ship the relay first");
     dashboard::update_feed(dashboard::FIELD_LIVE, b"201\x1fc\x1f54205\x1fIdempotent: doing it twice has the same effect as doing it once.");
     dashboard::update_feed(dashboard::FIELD_LIVE, b"202\x1ft\x1f54210\x1fSam: send the deck by Thursday");

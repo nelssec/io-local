@@ -170,7 +170,7 @@ async function start() {
   output = "";
   const env = Object.fromEntries(["PATH", "HOME", "XDG_RUNTIME_DIR"].filter((name) => process.env[name]).map((name) => [name, process.env[name]]));
   child = spawn(process.execPath, ["server.mjs"], { cwd: relayDir, stdio: ["ignore", "pipe", "pipe"], env: {
-    ...env, GLASSES_RELAY_PORT: String(port), GLASSES_DATA_DIR: data, GLASSES_HERDR: "/nonexistent", GLASSES_LOCAL_CONFIG: path.join(data, "none.json"),
+    ...env, GLASSES_RELAY_PORT: String(port), GLASSES_DATA_DIR: data, GLASSES_ORCA: "/nonexistent", GLASSES_HERDR: "/nonexistent", GLASSES_LOCAL_CONFIG: path.join(data, "none.json"),
     GLASSES_VOICE_MODELS: path.join(data, "no-models"), GLASSES_TURN_QUIET_MS: String(QUIET),
     GLASSES_WHISPER_URL: `http://127.0.0.1:${whisper.address().port}`, ANTHROPIC_BASE_URL: `http://127.0.0.1:${claude.address().port}`, ANTHROPIC_API_KEY: "test-key-not-real",
   } });
